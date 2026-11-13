@@ -20,7 +20,7 @@ Las rutas son relativas a `src/cpu/vector_engine/` salvo las de Minor.
 
 | Capacidad (fase del hito 3) | Estado actual | Dónde | Qué hay que ampliar | Responsable |
 | --- | --- | --- | --- | --- |
-| Disponibilidad por rangos y chaining (3.3) | Activo sólo a nivel de registro: el scoreboard reserva el grupo completo (el contenedor en LMUL fraccional) y lo libera al terminar el comando; un consumidor espera a todo su productor | `frontend/vector_scoreboard.hh` (`VectorScoreboard`), `frontend/ara_sequencer.cc` (`blockersFor`, `scoreboard.release`) | Publicar rangos de elementos o bytes válidos ligados a la identidad del productor (`TaskKey`, `VrfAccessKey`) y emitir tareas consumidoras por rango. WAR por rangos (recomendado, sección 5); WAW puede seguir siendo conservador | Frontend y VRF |
+| Disponibilidad por rangos y chaining (3.3) | Activo sólo a nivel de registro: el scoreboard reserva el grupo completo (el contenedor en LMUL fraccional) y lo libera al terminar el comando; un consumidor espera a todo su productor | `frontend/vector_scoreboard.hh` (`VectorScoreboard`), `frontend/ara_sequencer.cc` (`blockersFor`, `scoreboard.release`) | Publicar rangos de elementos o bytes válidos ligados a la identidad del productor (`TaskKey`, `VrfAccessKey`) y emitir tareas consumidoras por rango. Granularidad: palabra del VRF por lane; WAR por rangos y WAW conservador (decidido, sección 5) | Frontend y VRF |
 | Predicación (3.2) | Preparado: `VectorConfig::masked`, `OperandRole::Predicate`, `ElementFormat::Mask`. La admisión rechaza `masked` | `common/vector_types.hh`, `common/operand_types.hh`, `common/vector_support.cc` (`!config.masked`) | Leer `v0` como operando con su propia dependencia, escrituras parciales por elemento, `mu/ma`, y transporte de la máscara a lanes y red | Minor (decode `vm`), soporte, lanes, VRF |
 | Tercer operando y acumulador (3.1; AXPY) | Ausente en los comandos: `ArithmeticCommand` tiene `vectorSource` y `secondOperand`. Preparado en descriptores: `OperandRole::Accumulator`, `OperandAccess::ReadWrite` | `interface/vector_command.hh`, `common/operand_types.hh` | Leer el destino como fuente (`vfmacc`), escalar FP capturado en el comando, FP64 en la FPU, y reservar su lectura en el scoreboard | Minor, contratos, FPU |
 | Resultados escalares (3.1, 3.6) | Preparado: `ScalarResult` en `VectorCompletion` y `ScalarDestination`. `CpuVectorInterface::completed` rechaza (`panic`) una finalización con resultado escalar | `interface/vector_completion.hh`, `common/operand_types.hh`, `interface/cpu_vector_interface.cc` | Productor en la VPU, escritura del registro en Minor al retirar y dependencia escalar para las instrucciones posteriores | Minor, interfaz, unidad productora |
@@ -124,30 +124,29 @@ completo, slides, rechazos, retry y faults) tienen su propia
 Conviene cubrir los de anchos y LMUL antes que la cadena productor--consumidor,
 que los usa.
 
-## 5. Decisiones abiertas para las propuestas del hito 3
+## 5. Decisiones para las propuestas del hito 3
 
-- Granularidad de la disponibilidad: elemento, palabra por lane o
-  fragmento de tarea.
-- Si WAR y WAW siguen siendo conservadores o se introduce renombramiento.
-  **Recomendación** (añadida tras el estudio de conflictos de bancos):
-  resolver WAR por rangos en 3.3, con el mismo mecanismo de
-  disponibilidad, y dejar WAW conservador. No requiere renombramiento, y es
-  lo que más influye en cuánto se acerca Pathfinder a Ara: unos 45--65
-  ciclos por strip con WAR por rangos frente a 105--120 con WAR
-  conservador. Son estimaciones, no medidas.
-- Estructura de las colas por operando de 3.1: número de entradas, si la
-  lectura del destino tiene cola propia y cómo se reparten los créditos.
-- Política inicial del árbitro del VRF en 3.3: qué clases tienen
-  prioridad y cómo se evita que una clase se quede sin acceso. La
-  propuesta de partida es la de Ara: ALU y MFPU antes que máscara, VLSU y
-  slides.
-- Política load/store inicial: orden total, por direcciones o por bloque.
-- Dónde vive el estado colectivo y quién lo libera.
-- Si la máscara viaja como operando del VRF o como dato de la red.
+Decididas por el usuario el 13 de noviembre de 2026. Fijan la dirección de
+cada propuesta de fase; los detalles (interfaces, parámetros, pruebas) se
+concretan y aprueban en esa propuesta.
+
+| Decisión | Elección | Fase | Motivo y alcance |
+| --- | --- | --- | --- |
+| Granularidad de la disponibilidad | Palabra del VRF por lane (8 B) | 3.3 | Es la unidad de acceso al VRF y la granularidad con la que encadena Ara. Encaja con `VrfAccessKey`; los elementos se deducen de la palabra. |
+| WAR y WAW | WAR por rangos; WAW conservador; sin renombramiento | 3.3 | El escritor sólo espera a que el lector haya leído cada palabra que va a sobrescribir, con el mismo mecanismo de rangos. Es lo que más influye en Pathfinder: unos 45--65 ciclos por strip frente a 105--120 con WAR conservador (estimaciones, no medidas). |
+| Colas por operando | Una cola por operando, también para la lectura del destino | 3.1 | Cada operando pide el VRF a su ritmo y llena su cola; la unidad consume cuando tiene todos los que necesita. Entradas por cola como parámetro y créditos por cola. Ampliar `operand_entries_per_source` sin desacoplar ya se midió: −14 %, con los conflictos intactos. |
+| Árbitro del VRF | Round-robin y prioridad fija como Ara, ambos en la misma fase; round-robin por defecto | 3.3 | La prioridad de Ara pone ALU y FPU por delante de máscara, VLSU y slides. Por defecto se conservan los tiempos del hito 2 como referencia; la política de Ara se activa por parámetro. Ninguna clase puede quedarse sin acceso indefinidamente. |
+| Orden load/store | Como Ara, con la comparación de rangos que exige RVV | 3.4 | Un único generador de direcciones en orden de programa y colas separadas de loads y stores, como el addrgen, la VLDU y la VSTU de Ara. Si un load posterior puede llegar a memoria antes que los datos de un store anterior solapado, se compara su rango de bytes y se conserva el orden, porque RVV exige que los accesos vectoriales de un hart parezcan en orden de programa. Con la memoria escalar, las reglas del modo consistente de CVA6 (`acc_dispatcher.sv`): un load escalar espera a los stores vectoriales pendientes, un store escalar a los loads y stores vectoriales, y la memoria vectorial a los stores escalares pendientes. |
+| Ventana de Minor | Retirar al aceptar, como CVA6 con Ara | 3.5 | La aritmética y las slides se retiran cuando la VPU las acepta, y la memoria cuando se sabe que ninguna de sus direcciones falla. La ventana deja de retener instrucciones terminadas; limitan la capacidad de la VPU y la cola de entrega. Quedan para la propuesta de 3.5: cuándo se ven los flags FP (en Ara llegan después, de forma asíncrona), las instrucciones con resultado escalar, que esperan a ese resultado, y los errores de acceso que la memoria devuelva después de retirar. |
+
+Abiertas hasta la propuesta de su fase, porque dependen de mecanismos que
+aún no existen:
+
 - Cómo se publica un resultado joven cuando una memoria anterior aún puede
-  fallar.
-- Si la ventana de Minor pasa a contar comandos activos en lugar de
-  posiciones.
+  fallar (3.5). La decisión de la ventana lo acota: la memoria sólo se
+  retira cuando sabe que no falla.
+- Si la máscara viaja como operando del VRF o como dato de la red (3.2).
+- Dónde vive el estado colectivo y quién lo libera (3.6).
 
 [plan-f8]: <Plan de cierre de la fase 8.md>
 [hito3]: <../Plan de evolución - Hitos 2 a 5.md#hito-3-solapamiento-escalar-vectorial-chaining-y-memoria-concurrente>

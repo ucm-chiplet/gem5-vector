@@ -582,7 +582,12 @@ Desarrollar primero concurrencia entre cargas independientes y después la
 convivencia con stores. Definir orden entre memoria escalar y vectorial,
 restricciones de alias, traducciones, páginas y reintentos. Cuando no pueda
 probarse independencia, se conserva el orden; no se necesita especular con
-direcciones para admitir más de una instrucción.
+direcciones para admitir más de una instrucción. Decisión del 13 de
+noviembre de 2026 ([entrega al hito 3][entrega-h3], sección 5): como en
+Ara, un generador de direcciones en orden de programa y colas separadas de
+loads y stores, más la comparación de rangos de bytes donde gem5 pudiera
+adelantar un load a un store solapado, y las reglas escalar--vector del
+modo consistente de CVA6.
 
 La cola de stores debe separar datos disponibles de permiso para producir
 efectos externos. El cierre exige al menos dos instrucciones de memoria del
@@ -661,7 +666,11 @@ La propuesta de implementación debe concretar:
   cuando una instrucción anterior aún puede fallar. Comparar retirada
   temprana de clases seguras con ejecución y retención de resultados hasta
   retirada; elegir y dimensionar la solución junto con esta fase 3.5.
-  No se prescribe retirada temprana general, ROB ni renombramiento.
+  No se prescribe ROB ni renombramiento. Decisión del 13 de noviembre de
+  2026 ([entrega al hito 3][entrega-h3], sección 5): se adopta la
+  retirada de CVA6 con Ara. La aritmética y las slides se retiran al ser
+  aceptadas por la VPU, y la memoria cuando ninguna de sus direcciones
+  puede fallar.
 
 El cierre exige una secuencia mixta en la que progrese trabajo escalar y
 se despache un nuevo comando que use sus resultados mientras otro comando
@@ -1480,6 +1489,7 @@ de modificar código. No se reabre el baseline cerrado como fase preliminar.
 [diseno-h2]: <hito2/Hito 2 - Concurrencia, FPU, anchos e interconexión.md>
 [cierre-h2]: <hito2/Hito 2 - Concurrencia, FPU, anchos e interconexión.md#153-criterios-de-cierre-del-hito>
 [conflictos-vrf]: <hito2/Pathfinder - conflictos de bancos del VRF.md>
+[entrega-h3]: <hito2/Entrega al hito 3 - Contratos y campaña.md>
 [manual-rvv]: https://riscv.github.io/riscv-unified-db/manual/html/isa/isa_20240411/chapters/v-st-ext.html
 [rvv]: https://github.com/riscvarchive/riscv-v-spec/blob/v1.0/v-spec.adoc
 [rivec]: https://arxiv.org/abs/2111.01949
