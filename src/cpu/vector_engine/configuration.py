@@ -55,16 +55,17 @@ class ExecutionConfiguration:
 
     width_bytes limita los bytes de cada bundle y se mantiene igual a la
     palabra del VRF. capacity cuenta bundles aceptados sin resultado
-    entregado, por instancia. operand_entries_per_source y result_entries
-    son los buffers que la lane reserva para esta clase; una clase ocupada
-    no retiene los de la otra, como las colas por unidad de Ara. Los buffers
-    de cada fuente se reservan por parejas; el escalar ocupa un RHS
-    replicado sin leer VRF. Un resultado se reserva hasta WriteAck.
+    entregado, por instancia. operand_entries_per_source son las entradas
+    de la cola de cada operando de esta clase en cada lane: cada operando
+    se lee con su propio flujo, como AluA/AluB en Ara, y una clase ocupada
+    no retiene las colas de la otra. El escalar ocupa una entrada RHS
+    replicada sin leer VRF. result_entries son los resultados reservados
+    hasta WriteAck.
     """
 
     width_bytes: int = 0  # Cero usa el tamaño de palabra del VRF.
     capacity: int = 1
-    operand_entries_per_source: int = 1
+    operand_entries_per_source: int = 2
     result_entries: int = 1
 
 

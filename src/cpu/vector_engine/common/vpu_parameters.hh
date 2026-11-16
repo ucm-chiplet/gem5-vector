@@ -71,15 +71,17 @@ struct OperationTiming
  * widthBytes son los bytes de cada bundle; se mantiene igual a la palabra
  * del VRF. capacity cuenta bundles aceptados sin resultado entregado, por
  * instancia de ALU o en el pipeline de suma/multiplicación de la FPU.
- * operandEntriesPerSource y resultEntries son los buffers que la lane
- * reserva para esta clase: una clase ocupada no retiene los de la otra,
- * como las colas de operandos y resultados propias de cada unidad en Ara.
+ * operandEntriesPerSource son las entradas de la cola de cada operando,
+ * que la lane llena con un flujo de lectura propio por operando;
+ * resultEntries son los resultados reservados hasta WriteAck. Una clase
+ * ocupada no retiene los de la otra, como las colas de operandos y
+ * resultados propias de cada unidad en Ara.
  */
 struct ExecutionParameters
 {
     uint32_t widthBytes = 0;
     uint32_t capacity = 1;
-    uint32_t operandEntriesPerSource = 1;
+    uint32_t operandEntriesPerSource = 2;
     uint32_t resultEntries = 1;
 
     /** Exige capacidad y buffers positivos y la anchura de una palabra. */

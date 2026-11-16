@@ -122,7 +122,7 @@ parser.add_argument(
     "--vpu-alu-operand-entries",
     type=int,
     default=AluConfiguration.operand_entries_per_source,
-    help="ALU-class operand buffers per source and lane",
+    help="ALU-class entries per operand queue and lane",
 )
 parser.add_argument(
     "--vpu-alu-result-entries",
@@ -134,7 +134,7 @@ parser.add_argument(
     "--vpu-fpu-operand-entries",
     type=int,
     default=FpuConfiguration.operand_entries_per_source,
-    help="FPU-class operand buffers per source and lane",
+    help="FPU-class entries per operand queue and lane",
 )
 parser.add_argument(
     "--vpu-fpu-result-entries",

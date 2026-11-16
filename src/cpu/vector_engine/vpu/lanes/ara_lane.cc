@@ -19,12 +19,13 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
                                         const ExecutionParameters &parameters)
     : statistics::Group(parent, name.c_str()),
       parameters(parameters),
-      lhsBuffers(this, "lhsBuffers", "reserved LHS buffers"),
-      rhsBuffers(this, "rhsBuffers", "reserved RHS buffers"),
+      lhsBuffers(this, "lhsBuffers", "held LHS operand queue entries"),
+      rhsBuffers(this, "rhsBuffers", "held RHS operand queue entries"),
       resultBuffers(this, "resultBuffers", "reserved result buffers"),
       operandWaitCycles(this, "operandWaitCycles",
                         statistics::units::Cycle::get(),
-                        "Fragment-cycles waiting for operand buffer pairs"),
+                        "Stream-cycles with a fragment to read but a full "
+                        "operand queue"),
       resultWaitCycles(this, "resultWaitCycles",
                        statistics::units::Cycle::get(),
                        "Issue head cycles waiting for result space"),
@@ -32,6 +33,16 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
                        statistics::units::Count::get(),
                        "Bundle attempts rejected by every unit of the class")
 {}
+
+ModuleStats &
+AraLane::UnitClassState::buffers(AccessRole role)
+{
+    if (role == AccessRole::Lhs) {
+        return lhsBuffers;
+    }
+    panic_if(role != AccessRole::Rhs, "Operand queue for a non-source role");
+    return rhsBuffers;
+}
 
 AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
                  const LaneParameters &parameters, LaneId lane_id,
@@ -72,7 +83,7 @@ AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
     fatal_if(!wakeVrf || !sendCompletion,
              "AraLane requires VRF wakeup and completion endpoints");
     fatal_if(parameters.taskEntries > contexts.max_size() ||
-                 uint64_t{parameters.taskEntries} * 3 >
+                 uint64_t{parameters.taskEntries} + 4 >
                      std::vector<VrfRequestPort>().max_size(),
              "Lane context or port count exceeds host container capacity");
     fatal_if(parameters.alusPerLane > alus.max_size(),
@@ -98,10 +109,16 @@ AraLane::~AraLane()
 bool
 AraLane::isIdle() const
 {
+    const auto streams_idle = [](const UnitClassState &pool) {
+        return std::all_of(pool.streams.begin(), pool.streams.end(),
+                           [](const OperandStream &stream) {
+                               return !stream.held && !stream.offer;
+                           });
+    };
     return std::none_of(contexts.begin(), contexts.end(),
                         [](const auto &state) { return state.has_value(); }) &&
-           !aluClass.operandBundles && !aluClass.resultBundles &&
-           !fpuClass.operandBundles && !fpuClass.resultBundles &&
+           streams_idle(aluClass) && !aluClass.resultBundles &&
+           streams_idle(fpuClass) && !fpuClass.resultBundles &&
            std::all_of(alus.begin(), alus.end(),
                        [](const auto &alu) { return alu->isIdle(); }) &&
            fpu.isIdle() && !progressEvent.scheduled();
@@ -110,28 +127,76 @@ AraLane::isIdle() const
 std::vector<VrfRequestPort>
 AraLane::vrfPorts()
 {
+    // Lecturas: un puerto por flujo, con el nombre del peticionario de Ara
+    // equivalente. Escrituras: un puerto por contexto.
     std::vector<VrfRequestPort> ports;
-    ports.reserve(contexts.size() * 3);
-    for (std::size_t i = 0; i < contexts.size(); ++i) {
-        for (const auto role :
-             {AccessRole::Lhs, AccessRole::Rhs, AccessRole::Destination}) {
-            ports.push_back({[this, i, role] { return peekAccess(i, role); },
-                             [this, i, role](const VrfAccessKey &key) {
-                                 recvVrfGrant(i, role, key);
-                             }});
+    ports.reserve(contexts.size() + 4);
+    const std::array<std::pair<ExecutionClass, const char *>, 2> classes{
+        {{ExecutionClass::IntegerAlu, "Alu"},
+         {ExecutionClass::FloatingPoint, "Fpu"}}};
+    for (const auto &[unit_class, prefix] : classes) {
+        const auto unit = unit_class;
+        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+            const char *suffix = role == AccessRole::Lhs ? "A" : "B";
+            VrfRequestPort port;
+            port.peek = [this, unit, role] { return peekStream(unit, role); };
+            port.granted = [this, unit, role](const VrfAccessKey &key) {
+                recvStreamGrant(unit, role, key);
+            };
+            port.name = std::string(prefix) + suffix;
+            ports.push_back(std::move(port));
         }
+    }
+    for (std::size_t i = 0; i < contexts.size(); ++i) {
+        ports.push_back({[this, i] { return peekWriteback(i); },
+                         [this, i](const VrfAccessKey &key) {
+                             recvWritebackGrant(i, key);
+                         },
+                         "Dst" + std::to_string(i)});
     }
     return ports;
 }
 
 std::optional<VrfOffer>
-AraLane::peekAccess(std::size_t context, AccessRole role) const
+AraLane::peekStream(ExecutionClass unit, AccessRole role) const
+{
+    const auto &stream =
+        unitClass(unit).streams[static_cast<std::size_t>(role)];
+    if (!stream.offer) {
+        return std::nullopt;
+    }
+    return VrfOffer{&stream.offer->request, stream.offer->eligibleAt,
+                    stream.offer->publishedAt};
+}
+
+void
+AraLane::recvStreamGrant(ExecutionClass unit, AccessRole role,
+                         const VrfAccessKey &key)
+{
+    const auto index = static_cast<std::size_t>(role);
+    auto &stream = unitClass(unit).streams[index];
+    panic_if(!stream.offer || stream.offer->eligibleAt > curTick() ||
+                 vrfAccess(stream.offer->request).key != key ||
+                 !contexts[stream.offerContext],
+             "Unknown or duplicate lane operand grant");
+    auto &state = *contexts[stream.offerContext];
+    panic_if(state.inFlight[index] || state.ready[index],
+             "Lane operand granted twice");
+    state.inFlight[index] = key;
+    stream.offer.reset();
+    ++vrfReads;
+    // El LRF ya tomó su copia de la petición: el flujo puede publicar la
+    // lectura siguiente, que será elegible en el ciclo siguiente.
+    advanceStream(unit, role);
+}
+
+std::optional<VrfOffer>
+AraLane::peekWriteback(std::size_t context) const
 {
     if (!contexts[context]) {
         return std::nullopt;
     }
-    const auto &slot =
-        contexts[context]->pending[static_cast<std::size_t>(role)];
+    const auto &slot = contexts[context]->writeback;
     if (!slot || slot->granted) {
         return std::nullopt;
     }
@@ -139,20 +204,15 @@ AraLane::peekAccess(std::size_t context, AccessRole role) const
 }
 
 void
-AraLane::recvVrfGrant(std::size_t context, AccessRole role,
-                      const VrfAccessKey &key)
+AraLane::recvWritebackGrant(std::size_t context, const VrfAccessKey &key)
 {
     panic_if(!contexts[context], "VRF grant without a lane context");
-    auto &slot = contexts[context]->pending[static_cast<std::size_t>(role)];
+    auto &slot = contexts[context]->writeback;
     panic_if(!slot || slot->granted || slot->eligibleAt > curTick() ||
                  vrfAccess(slot->request).key != key,
              "Unknown or duplicate lane VRF grant");
     slot->granted = true;
-    if (role == AccessRole::Destination) {
-        ++vrfWrites;
-    } else {
-        ++vrfReads;
-    }
+    ++vrfWrites;
 }
 
 void
@@ -270,6 +330,17 @@ AraLane::orderedContexts() const
     return order;
 }
 
+const AraLane::UnitClassState &
+AraLane::unitClass(ExecutionClass unit) const
+{
+    if (unit == ExecutionClass::FloatingPoint) {
+        return fpuClass;
+    }
+    panic_if(unit != ExecutionClass::IntegerAlu,
+             "Lane fragment has no lane execution class");
+    return aluClass;
+}
+
 AraLane::UnitClassState &
 AraLane::unitClass(ExecutionClass unit)
 {
@@ -281,58 +352,121 @@ AraLane::unitClass(ExecutionClass unit)
     return aluClass;
 }
 
-void
-AraLane::prepareOperands(LaneFragmentState &state)
+std::optional<std::size_t>
+AraLane::nextStreamTarget(ExecutionClass unit, AccessRole role) const
 {
-    auto &pool = unitClass(state.unit);
-    if (pool.operandBundles == pool.parameters.operandEntriesPerSource) {
-        ++pool.operandWaitCycles;
-        return;
-    }
-    const auto &task = state.task;
-    ++pool.operandBundles;
-    state.operandsReserved = true;
-    pool.lhsBuffers.accept(task.elements.elementCount,
-                           task.destinationRange.size);
-    pool.rhsBuffers.accept(task.elements.elementCount,
-                           task.destinationRange.size);
-    // Pair acquisition prevents two contexts each retaining only one source.
-    // A scalar is replicated in its reserved RHS buffer without a VRF read.
-    // LHS is vs2 and RHS is vs1 or rs1, so vd = lhs op rhs keeps RVV order.
-    state.bundle = ExecutionBundle{task.key,
-                                   task.arithmetic.operation,
-                                   task.arithmetic.signedness,
-                                   task.sewBits,
-                                   task.elements,
-                                   task.arithmetic.destination,
-                                   task.destinationRange,
-                                   ByteBuffer(task.destinationRange.size),
-                                   ByteBuffer(task.destinationRange.size),
-                                   task.fpContext,
-                                   targetByteOrder,
-                                   task.lmul};
-    const auto eligible = vpuClockEdge(owner, Cycles(1));
-    state.pending[0] = PendingVrfAccess{
-        VrfReadRequest{makeAccess(task.key, AccessRole::Lhs, laneId,
-                                  task.arithmetic.vectorSource,
-                                  task.vectorSourceRange)},
-        eligible, curTick()};
-    if (const auto *source =
-            std::get_if<VectorRegRef>(&task.arithmetic.secondOperand)) {
-        state.pending[1] = PendingVrfAccess{
-            VrfReadRequest{makeAccess(task.key, AccessRole::Rhs, laneId,
-                                      *source, *task.secondVectorSourceRange)},
-            eligible, curTick()};
-    } else {
-        const auto scalar = std::get<RegVal>(task.arithmetic.secondOperand);
-        for (uint32_t i = 0; i < task.elements.elementCount; ++i) {
-            ElementCodec::write(state.bundle.rhs, i, task.sewBits, scalar,
-                                targetByteOrder);
+    // El fragmento más antiguo de la clase al que el flujo aún no ha
+    // reservado entrada. Los flujos avanzan en orden de admisión.
+    const auto index = static_cast<std::size_t>(role);
+    for (const auto i : orderedContexts()) {
+        const auto &state = *contexts[i];
+        if (state.unit == unit && !state.requested[index]) {
+            return i;
         }
-        state.rhsReady = true;
     }
-    state.phase = Phase::Read;
-    wakeVrf();
+    return std::nullopt;
+}
+
+bool
+AraLane::streamCanAdvance(ExecutionClass unit, AccessRole role) const
+{
+    const auto &pool = unitClass(unit);
+    const auto &stream = pool.streams[static_cast<std::size_t>(role)];
+    return !stream.offer &&
+           stream.held < pool.parameters.operandEntriesPerSource &&
+           nextStreamTarget(unit, role).has_value();
+}
+
+void
+AraLane::advanceStream(ExecutionClass unit, AccessRole role)
+{
+    auto &pool = unitClass(unit);
+    const auto index = static_cast<std::size_t>(role);
+    auto &stream = pool.streams[index];
+    // Un escalar ocupa su entrada sin leer el VRF, así que el flujo puede
+    // reservar varias en el mismo ciclo; una lectura del VRF, sólo una.
+    while (!stream.offer) {
+        const auto target = nextStreamTarget(unit, role);
+        if (!target) {
+            return;
+        }
+        if (stream.held == pool.parameters.operandEntriesPerSource) {
+            return;
+        }
+        auto &state = *contexts[*target];
+        const auto &task = state.task;
+        ++stream.held;
+        state.requested[index] = true;
+        state.held[index] = true;
+        pool.buffers(role).accept(task.elements.elementCount,
+                                  task.destinationRange.size);
+        if (state.phase == Phase::Prepare) {
+            // El bundle se crea al reservar el primer operando. LHS es vs2
+            // y RHS es vs1 o rs1, así que vd = lhs op rhs respeta RVV.
+            state.bundle = ExecutionBundle{
+                task.key,
+                task.arithmetic.operation,
+                task.arithmetic.signedness,
+                task.sewBits,
+                task.elements,
+                task.arithmetic.destination,
+                task.destinationRange,
+                ByteBuffer(task.destinationRange.size),
+                ByteBuffer(task.destinationRange.size),
+                task.fpContext,
+                targetByteOrder,
+                task.lmul};
+            state.phase = Phase::Read;
+        }
+
+        const VectorRegRef *source = &task.arithmetic.vectorSource;
+        ByteRange range = task.vectorSourceRange;
+        if (role == AccessRole::Rhs) {
+            source = std::get_if<VectorRegRef>(&task.arithmetic.secondOperand);
+            if (!source) {
+                // Escalar replicado en la entrada RHS, sin lectura.
+                const auto scalar =
+                    std::get<RegVal>(task.arithmetic.secondOperand);
+                for (uint32_t i = 0; i < task.elements.elementCount; ++i) {
+                    ElementCodec::write(state.bundle.rhs, i, task.sewBits,
+                                        scalar, targetByteOrder);
+                }
+                state.ready[index] = true;
+                if (state.ready[0] && state.ready[1]) {
+                    state.phase = Phase::Execute;
+                }
+                continue;
+            }
+            range = *task.secondVectorSourceRange;
+        }
+        stream.offer = PendingVrfAccess{
+            VrfReadRequest{makeAccess(task.key, role, laneId, *source, range)},
+            vpuClockEdge(owner, Cycles(1)), curTick()};
+        stream.offerContext = *target;
+        wakeVrf();
+    }
+}
+
+bool
+AraLane::operandsHeld(const LaneFragmentState &state) const
+{
+    return state.held[0] || state.held[1];
+}
+
+void
+AraLane::releaseOperands(LaneFragmentState &state)
+{
+    // La unidad ya copió los operandos: libera una entrada de cada flujo.
+    auto &pool = unitClass(state.unit);
+    for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+        const auto index = static_cast<std::size_t>(role);
+        auto &stream = pool.streams[index];
+        panic_if(!state.held[index] || !state.ready[index] || !stream.held,
+                 "Missing operand entry at execution admission");
+        --stream.held;
+        pool.buffers(role).complete();
+        state.held[index] = false;
+    }
 }
 
 TransferResult
@@ -379,12 +513,7 @@ AraLane::tryExecute(LaneFragmentState &state)
     }
     panic_if(accepted != TransferResult::Accepted,
              "Invalid execution unit transfer result");
-    panic_if(!state.operandsReserved || !pool.operandBundles,
-             "Missing operand reservation at execution admission");
-    state.operandsReserved = false;
-    --pool.operandBundles;
-    pool.lhsBuffers.complete();
-    pool.rhsBuffers.complete();
+    releaseOperands(state);
     // The FU owns its bounded copy until result delivery. Release lane bytes
     // rather than keeping an unaccounted second operand buffer in each slot.
     ByteBuffer().swap(state.bundle.lhs);
@@ -394,12 +523,17 @@ AraLane::tryExecute(LaneFragmentState &state)
 void
 AraLane::wakeup()
 {
-    const bool ready =
+    bool ready =
         std::any_of(contexts.begin(), contexts.end(), [](const auto &state) {
-            return state && (state->phase == Phase::Prepare ||
-                             state->phase == Phase::Execute ||
+            return state && (state->phase == Phase::Execute ||
                              state->phase == Phase::Finish);
         });
+    for (const auto unit :
+         {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
+        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+            ready = ready || streamCanAdvance(unit, role);
+        }
+    }
     if (ready && !progressEvent.scheduled()) {
         owner.schedule(progressEvent, vpuClockEdge(owner, Cycles(1)));
     }
@@ -413,12 +547,21 @@ AraLane::evaluate()
             finish(i);
         }
     }
-    const auto order = orderedContexts();
-    for (const auto i : order) {
-        if (contexts[i]->phase == Phase::Prepare) {
-            prepareOperands(*contexts[i]);
+    // Cada flujo publica, como mucho, una lectura por ciclo.
+    for (const auto unit :
+         {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
+        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+            advanceStream(unit, role);
+            // Espera de capacidad: hay fragmento que leer y la cola llena.
+            auto &pool = unitClass(unit);
+            const auto &stream = pool.streams[static_cast<std::size_t>(role)];
+            if (!stream.offer && nextStreamTarget(unit, role) &&
+                stream.held == pool.parameters.operandEntriesPerSource) {
+                ++pool.operandWaitCycles;
+            }
         }
     }
+    const auto order = orderedContexts();
     // Start at most one bundle per class and edge. ALU work is evaluated
     // first; the order between classes has no effect because they share
     // no buffers or units.
@@ -457,27 +600,26 @@ AraLane::recvVrfReadResponse(const ReadResponse &response)
             continue;
         }
         auto &state = *context;
-        for (std::size_t role = 0; role < 2; ++role) {
-            auto &slot = state.pending[role];
-            if (!slot || vrfAccess(slot->request).key != response.key) {
+        for (std::size_t index = 0; index < SourceRoles; ++index) {
+            if (state.inFlight[index] != response.key) {
                 continue;
             }
-            panic_if(!slot->granted || state.phase != Phase::Read ||
-                         !state.operandsReserved ||
-                         response.data.size() !=
-                             vrfAccess(slot->request).range.size,
+            const auto expected = index == 0
+                                      ? state.task.vectorSourceRange.size
+                                      : state.task.secondVectorSourceRange
+                                            ->size;
+            panic_if(state.phase != Phase::Read || !state.requested[index] ||
+                         state.ready[index] ||
+                         response.data.size() != expected,
                      "Lane operand response has wrong phase or size");
-            if (role == 0) {
-                panic_if(state.lhsReady, "Lane LHS already received");
+            if (index == 0) {
                 state.bundle.lhs = response.data;
-                state.lhsReady = true;
             } else {
-                panic_if(state.rhsReady, "Lane RHS already received");
                 state.bundle.rhs = response.data;
-                state.rhsReady = true;
             }
-            slot.reset();
-            if (state.lhsReady && state.rhsReady) {
+            state.inFlight[index].reset();
+            state.ready[index] = true;
+            if (state.ready[0] && state.ready[1]) {
                 state.phase = Phase::Execute;
             }
             wakeup();
@@ -498,7 +640,7 @@ AraLane::recvExecutionResult(const ExecutionResult &result)
     auto &state = **found;
     const auto &task = state.task;
     panic_if(state.phase != Phase::WaitExecution || !state.resultReserved ||
-                 state.operandsReserved || result.sewBits != task.sewBits ||
+                 result.sewBits != task.sewBits ||
                  result.elements != task.elements ||
                  result.destination != task.arithmetic.destination ||
                  result.destinationRange != task.destinationRange ||
@@ -506,13 +648,13 @@ AraLane::recvExecutionResult(const ExecutionResult &result)
                  result.byteOrder != targetByteOrder ||
                  result.emul != task.lmul || !validFpFlags(result.fpFlags) ||
                  (!task.fpContext && result.fpFlags != 0) || state.result ||
-                 state.pending[0] || state.pending[1] || state.pending[2] ||
-                 !state.lhsReady || !state.rhsReady,
+                 operandsHeld(state) || state.writeback || !state.ready[0] ||
+                 !state.ready[1],
              "Lane result does not match its reserved fragment");
     // Transfer the retained result bytes into the persistent write request.
     // The metadata keeps flags; one output credit covers both until WriteAck.
     state.result = result;
-    state.pending[2] = PendingVrfAccess{
+    state.writeback = PendingVrfAccess{
         VrfWriteRequest{makeAccess(task.key, AccessRole::Destination, laneId,
                                    task.arithmetic.destination,
                                    task.destinationRange),
@@ -527,16 +669,16 @@ void
 AraLane::recvVrfWriteAck(const WriteAck &ack)
 {
     for (auto &context : contexts) {
-        if (!context || !context->pending[2] ||
-            vrfAccess(context->pending[2]->request).key != ack.key) {
+        if (!context || !context->writeback ||
+            vrfAccess(context->writeback->request).key != ack.key) {
             continue;
         }
         auto &state = *context;
         auto &pool = unitClass(state.unit);
-        panic_if(state.phase != Phase::Write || !state.pending[2]->granted ||
+        panic_if(state.phase != Phase::Write || !state.writeback->granted ||
                      !state.resultReserved || !pool.resultBundles,
                  "Lane WriteAck without a granted writeback reservation");
-        state.pending[2].reset();
+        state.writeback.reset();
         state.resultReserved = false;
         --pool.resultBundles;
         pool.resultBuffers.complete();
@@ -553,9 +695,8 @@ AraLane::finish(std::size_t context)
 {
     auto &state = contexts[context];
     panic_if(!state || state->phase != Phase::Finish || !state->result ||
-                 state->operandsReserved || state->resultReserved ||
-                 std::any_of(state->pending.begin(), state->pending.end(),
-                             [](const auto &entry) { return bool(entry); }),
+                 operandsHeld(*state) || state->resultReserved ||
+                 state->writeback || state->inFlight[0] || state->inFlight[1],
              "Cannot finish a lane fragment with pending obligations");
     const LaneCompletion completion{state->task.key,
                                     UnitCompletionStatus::Success,

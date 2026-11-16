@@ -164,7 +164,7 @@ VectorEngine::makeConfiguration(const Params &params)
             size *= factor;
         }
     };
-    check_extent({config.vrf.numLanes, config.lane.taskEntries, 3,
+    check_extent({config.vrf.numLanes, uint64_t{config.lane.taskEntries} + 4,
                   sizeof(VrfRequestPort)});
     check_extent({config.vrf.numLanes, config.vlsu.vrfInputsPerLane,
                   sizeof(VrfRequestPort)});
@@ -396,22 +396,24 @@ VectorEngine::VectorEngine(const Params &params)
             sequencer->recvCompletion(completion);
         });
 
-    // Context/role indices precede the VLSU inputs, then the slide inputs;
-    // the order is stable. Each lane receives its network packets through
-    // its slide agent.
+    // Lane inputs (operand streams, then one writeback per context) precede
+    // the VLSU inputs, then the slide inputs; the order is stable. Each lane
+    // receives its network packets through its slide agent.
     for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
         for (auto &port : lanes[lane_id]->vrfPorts()) {
             registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
         for (uint32_t input = 0; input < vpuParameters.vlsu.vrfInputsPerLane;
              ++input) {
-            registerFiles[lane_id]->bindRequestPort(
-                vlsu->vrfPort(lane_id, input));
+            auto port = vlsu->vrfPort(lane_id, input);
+            port.name = "Vlsu" + std::to_string(input);
+            registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
         for (uint32_t input = 0; input < vpuParameters.slide.vrfInputsPerLane;
              ++input) {
-            registerFiles[lane_id]->bindRequestPort(
-                slideUnit->vrfPort(lane_id, input));
+            auto port = slideUnit->vrfPort(lane_id, input);
+            port.name = "Slide" + std::to_string(input);
+            registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
         network->bindReceiver(lane_id, slideUnit->receiver(lane_id));
     }

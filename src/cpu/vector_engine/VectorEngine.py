@@ -65,7 +65,9 @@ class VectorEngine(ClockedObject):
     alu_width_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alu_capacity = Param.UInt32(1, "Pending bundles per ALU instance")
     alu_operand_entries_per_source = Param.UInt32(
-        1, "ALU-class buffers per source and lane, including scalars"
+        2,
+        "ALU-class entries in each operand queue per lane, including "
+        "scalars; each operand is read by its own stream",
     )
     alu_result_entries = Param.UInt32(
         1, "ALU-class result credits per lane, until WriteAck"
@@ -98,7 +100,9 @@ class VectorEngine(ClockedObject):
         1, "Pending bundles in the FPU add/multiply pipeline"
     )
     fpu_operand_entries_per_source = Param.UInt32(
-        1, "FPU-class buffers per source and lane"
+        2,
+        "FPU-class entries in each operand queue per lane; each operand "
+        "is read by its own stream",
     )
     fpu_result_entries = Param.UInt32(
         1, "FPU-class result credits per lane, until WriteAck"

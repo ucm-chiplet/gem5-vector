@@ -32,12 +32,23 @@ namespace gem5::vector_engine
  * orden, así que la admisión coincide con la antigüedad del fragmento.
  *
  * Cada fragmento pertenece a una clase de unidad (grupo de ALUs o FPU),
- * según la ficha de su operación. Cada clase tiene sus buffers de
- * operandos y resultados, como las colas por unidad de Ara: una división
- * FP retenida no ocupa los créditos de las ALUs. Reserva conjuntamente
- * ambos buffers de operandos de su clase antes de publicar las lecturas y
- * reserva un resultado antes de enviar a una unidad. El escalar capturado
- * ocupa su buffer replicado, pero no solicita un puerto de lectura al VRF.
+ * según la ficha de su operación. Cada clase tiene sus colas de operandos
+ * y sus buffers de resultados, como las colas por unidad de Ara: una
+ * división FP retenida no ocupa los créditos de las ALUs.
+ *
+ * Lectura desacoplada (fase 3.1, como AluA/AluB en Ara): cada operando de
+ * cada clase tiene un flujo de lectura propio con una cola de
+ * operandEntriesPerSource entradas. Cada flujo recorre los fragmentos de su
+ * clase en orden de admisión, reserva una entrada y publica su lectura al
+ * VRF, con a lo sumo una oferta abierta; al concederse, publica la del
+ * fragmento siguiente para el ciclo siguiente. Así un operando puede ir
+ * por delante del otro cuando ambos chocan en un banco. Un fragmento pasa
+ * a ejecutarse cuando tiene todos sus operandos, y libera sus entradas al
+ * entrar en la unidad. No puede bloquearse: los flujos sirven y la unidad
+ * consume en el mismo orden, así que lo que le falta al fragmento más
+ * antiguo de la clase siempre se puede leer. El escalar capturado ocupa
+ * su entrada de RHS replicado, sin leer el VRF. Un resultado se reserva
+ * antes de enviar a una unidad.
  *
  * En cada ciclo se inicia como máximo un bundle por clase, en orden de
  * admisión dentro de la clase: un fragmento joven no adelanta a otro de su
@@ -46,8 +57,9 @@ namespace gem5::vector_engine
  * sequencer. Un bundle ALU va a la instancia de menor índice que lo acepte.
  * Contextos, puertos del VRF y writeback siguen siendo compartidos.
  *
- * Los accesos se presentan persistentemente al LRF por contexto y papel.
- * Cada retorno se localiza por su clave, nunca por orden de llegada.
+ * El LRF ve un puerto por flujo de lectura (AluA, AluB, FpuA, FpuB) y un
+ * puerto de escritura por contexto. Cada retorno se localiza por su clave,
+ * nunca por orden de llegada.
  * Sólo WriteAck permite completar el fragmento y liberar su resultado.
  * Las fuentes de cada fragmento se leen antes de escribir su destino; los
  * rangos de otros fragmentos de la tarea son disjuntos, incluso con alias
@@ -97,6 +109,8 @@ class AraLane
         Rhs = 1,
         Destination = 2
     };
+    // Operandos con flujo de lectura propio (índice en los arrays).
+    static constexpr std::size_t SourceRoles = 2;
     struct PendingVrfAccess
     {
         VrfRequest request;
@@ -105,7 +119,19 @@ class AraLane
         bool granted = false;
     };
     /**
-     * Buffers y esperas de una clase de unidad en esta lane. Los contadores
+     * Flujo de lectura de un operando de una clase. held cuenta las
+     * entradas de su cola ocupadas (lectura publicada, en vuelo o dato
+     * esperando a la unidad). offer es la única lectura publicada y aún no
+     * concedida, del fragmento en offerContext.
+     */
+    struct OperandStream
+    {
+        uint32_t held = 0;
+        std::optional<PendingVrfAccess> offer;
+        std::size_t offerContext = 0;
+    };
+    /**
+     * Colas y esperas de una clase de unidad en esta lane. Los contadores
      * separan la espera de operandos (lectura), de resultados (writeback)
      * y los rechazos de la unidad (cálculo).
      */
@@ -121,8 +147,10 @@ class AraLane
         statistics::Scalar operandWaitCycles;
         statistics::Scalar resultWaitCycles;
         statistics::Scalar executionRetries;
-        uint32_t operandBundles = 0;
+        std::array<OperandStream, SourceRoles> streams;
         uint32_t resultBundles = 0;
+
+        ModuleStats &buffers(AccessRole role);
     };
     struct LaneFragmentState
     {
@@ -133,12 +161,17 @@ class AraLane
         ExecutionClass unit = ExecutionClass::IntegerAlu;
         Phase phase = Phase::Prepare;
         ExecutionBundle bundle;
-        bool lhsReady = false;
-        bool rhsReady = false;
-        bool operandsReserved = false;
+        // Por operando: su flujo ya lo atendió (requested, no vuelve a
+        // false), ocupa una entrada de la cola (held, hasta entrar en la
+        // unidad), la lectura concedida espera respuesta (inFlight) o el
+        // dato está en el bundle (ready).
+        std::array<bool, SourceRoles> requested{};
+        std::array<bool, SourceRoles> held{};
+        std::array<std::optional<VrfAccessKey>, SourceRoles> inFlight;
+        std::array<bool, SourceRoles> ready{};
         bool resultReserved = false;
         std::optional<ExecutionResult> result;
-        std::array<std::optional<PendingVrfAccess>, 3> pending;
+        std::optional<PendingVrfAccess> writeback;
     };
 
     ModuleStats stats;
@@ -169,14 +202,22 @@ class AraLane
                                 const ByteRange &range);
     std::vector<std::size_t> orderedContexts() const;
     UnitClassState &unitClass(ExecutionClass unit);
-    void prepareOperands(LaneFragmentState &state);
+    const UnitClassState &unitClass(ExecutionClass unit) const;
     void issue(const std::vector<std::size_t> &order, ExecutionClass unit);
     void tryExecute(LaneFragmentState &state);
     TransferResult sendToUnit(const LaneFragmentState &state);
-    std::optional<VrfOffer> peekAccess(std::size_t context,
+    bool operandsHeld(const LaneFragmentState &state) const;
+    std::optional<std::size_t>
+    nextStreamTarget(ExecutionClass unit, AccessRole role) const;
+    bool streamCanAdvance(ExecutionClass unit, AccessRole role) const;
+    void advanceStream(ExecutionClass unit, AccessRole role);
+    void releaseOperands(LaneFragmentState &state);
+    std::optional<VrfOffer> peekStream(ExecutionClass unit,
                                        AccessRole role) const;
-    void recvVrfGrant(std::size_t context, AccessRole role,
-                      const VrfAccessKey &key);
+    void recvStreamGrant(ExecutionClass unit, AccessRole role,
+                         const VrfAccessKey &key);
+    std::optional<VrfOffer> peekWriteback(std::size_t context) const;
+    void recvWritebackGrant(std::size_t context, const VrfAccessKey &key);
     void evaluate();
     void recvExecutionResult(const ExecutionResult &result);
     void finish(std::size_t context);

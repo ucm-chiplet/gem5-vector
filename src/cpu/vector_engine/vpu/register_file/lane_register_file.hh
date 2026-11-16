@@ -73,6 +73,10 @@ class LaneRegisterFile
         MappedVrfFragment mapping;
         bool write;
         bool granted = false;
+        // Copia para la traza: tras conceder, el productor puede publicar
+        // otra petición en la misma oferta.
+        VrfAccessKey key;
+        uint16_t firstReg = 0;
     };
 
     ModuleStats stats;

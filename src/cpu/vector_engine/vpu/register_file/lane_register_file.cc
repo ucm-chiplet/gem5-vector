@@ -219,8 +219,10 @@ LaneRegisterFile::arbitrate()
             panic_if(write->data.size() != access.range.size,
                      "LRF write data does not match its byte range");
         }
-        candidates[i] =
-            Candidate{*offer, std::move(mapping), isVrfWrite(*offer->request)};
+        candidates[i] = Candidate{*offer,      std::move(mapping),
+                                  isVrfWrite(*offer->request),
+                                  false,       access.key,
+                                  static_cast<uint16_t>(access.reg.firstReg)};
     }
     for (BankId bank = 0; bank < banks.size(); ++bank) {
         auto &resource = *banks[bank];
@@ -249,29 +251,32 @@ LaneRegisterFile::arbitrate()
     }
     if (debug::VrfArbitration) {
         // Una línea por candidato elegible: entrada, banco, fila, sentido,
-        // comando y si se concedió. Las entradas siguen el orden de
-        // bindRequestPort (contextos x {lhs, rhs, dst}, VLSU, slide).
+        // peticionario, puerto, comando y si se concedió. Las entradas
+        // siguen el orden de bindRequestPort (flujos de lectura y
+        // escrituras de la lane, VLSU, slide).
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             if (!candidates[i]) {
                 continue;
             }
             const auto &c = *candidates[i];
-            const auto &access = vrfAccess(*c.offer.request);
+            const char *kind = "slide";
+            if (c.key.requester.kind == VrfRequesterKind::Lane) {
+                kind = "lane";
+            } else if (c.key.requester.kind == VrfRequesterKind::Vlsu) {
+                kind = "vlsu";
+            }
+            const std::string &port_name =
+                inputs[i].name.empty() ? std::string("-") : inputs[i].name;
             DPRINTF(VrfArbitration,
                     "lane=%d cycle=%llu in=%d bank=%d row=%llu %s req=%s "
-                    "cmd=%llu reg=%d granted=%d\n",
+                    "port=%s cmd=%llu reg=%d granted=%d\n",
                     (int)laneId,
                     (unsigned long long)(curTick() / owner.clockPeriod()),
-                    (int)i,
-                    (int)c.mapping.bankId, (unsigned long long)c.mapping.row,
-                    c.write ? "W" : "R",
-                    access.key.requester.kind == VrfRequesterKind::Lane
-                        ? "lane"
-                        : access.key.requester.kind == VrfRequesterKind::Vlsu
-                              ? "vlsu"
-                              : "slide",
-                    (unsigned long long)access.key.task.command.commandId,
-                    (int)access.reg.firstReg, (int)c.granted);
+                    (int)i, (int)c.mapping.bankId,
+                    (unsigned long long)c.mapping.row, c.write ? "W" : "R",
+                    kind, port_name,
+                    (unsigned long long)c.key.task.command.commandId,
+                    (int)c.firstReg, (int)c.granted);
         }
     }
     for (std::size_t i = 0; i < candidates.size(); ++i) {

@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <string>
 #include <variant>
 
 #include "base/logging.hh"
@@ -89,6 +90,9 @@ struct VrfRequestPort
 
     Peek peek;
     Grant granted;
+    // Nombre del peticionario para trazas (AluA, Dst0, Vlsu0...); no
+    // interviene en el arbitraje.
+    std::string name;
 };
 
 } // namespace gem5::vector_engine
