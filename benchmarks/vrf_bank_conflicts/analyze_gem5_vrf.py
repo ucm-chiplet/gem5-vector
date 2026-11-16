@@ -42,8 +42,10 @@ de Ara:
   de una lane: entrada, banco, fila, R/W, peticionario, comando y si se
   concedió. Un banco está en conflicto si lo piden dos o más candidatos en
   el mismo ciclo; un ciclo con conflicto cuenta una vez.
-- Las entradas siguen el orden de bindRequestPort: por cada contexto de la
-  lane {Lhs, Rhs, Destination}, después la VLSU y después la SLDU.
+- Desde la fase 3.1 cada línea nombra el puerto (AluA, AluB, FpuA, FpuB,
+  DstN, VlsuN, SlideN). En trazas anteriores, sin puerto, las entradas
+  siguen el orden de bindRequestPort: por cada contexto de la lane {Lhs,
+  Rhs, Destination}, después la VLSU y después la SLDU.
 """
 
 import argparse
@@ -55,7 +57,7 @@ from pathlib import Path
 
 ARB = re.compile(
     r"^\s*(\d+): \S+: lane=(\d+) cycle=(\d+) in=(\d+) bank=(\d+) row=(\d+) "
-    r"([RW]) req=(\w+) cmd=(\d+) reg=(\d+) granted=(\d)"
+    r"([RW]) req=(\w+) (?:port=(\S+) )?cmd=(\d+) reg=(\d+) granted=(\d)"
 )
 DISPATCH = re.compile(r"^\s*(\d+): \S+: dispatch cmd=(\d+) pc=(0x[0-9a-f]+)")
 START = re.compile(r"^\s*(\d+): \S+: start cmd=(\d+)")
@@ -64,6 +66,10 @@ M5OP = re.compile(r"^\s*(\d+): system\.cpu: T0 : \S+ @\S+\s+: M5Op")
 
 # Equivalencia con los peticionarios de Ara (operand_requester.sv).
 ARA_NAME = {
+    "AluA": "AluA",
+    "AluB": "AluB",
+    "FpuA": "MulFPUA",
+    "FpuB": "MulFPUB",
     "Lhs": "AluA",
     "Rhs": "AluB",
     "Dst": "wr_ALU",
@@ -74,9 +80,19 @@ ARA_NAME = {
 }
 
 
-def requester(req, kind, index):
+def requester(req, kind, index, port):
+    """Peticionario a partir del puerto de la traza.
+
+    Las trazas con port= (lectura desacoplada, fase 3.1) nombran el flujo
+    (AluA, FpuB...) o la escritura de un contexto (DstN). Las anteriores
+    sólo dan el índice: contextos x {Lhs, Rhs, Destination}.
+    """
     if req == "lane":
-        return ("Lhs", "Rhs", "Dst")[index % 3]
+        if port is None:
+            return ("Lhs", "Rhs", "Dst")[index % 3]
+        if port.startswith("Dst"):
+            return "Dst"
+        return port
     return f"{req}_{kind}"
 
 
@@ -145,11 +161,24 @@ def analyse(run_dir, dump, nr_banks):
     rows = []
     for lane in lanes:
         per = collections.defaultdict(lambda: collections.defaultdict(list))
-        for tick, ln, cyc, inp, bank, row, kind, req, cmd, reg, gnt in arb:
+        for (
+            tick,
+            ln,
+            cyc,
+            inp,
+            bank,
+            row,
+            kind,
+            req,
+            port,
+            cmd,
+            reg,
+            gnt,
+        ) in arb:
             cyc = int(cyc)
             if int(ln) != lane or not first <= cyc <= last:
                 continue
-            name = requester(req, kind, int(inp))
+            name = requester(req, kind, int(inp), port)
             per[cyc][int(bank)].append(
                 {
                     "requester": name,

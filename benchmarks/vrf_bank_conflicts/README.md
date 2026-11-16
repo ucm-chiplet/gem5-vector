@@ -34,6 +34,20 @@ Todos usan `--vlen 4096 --vpu-set vrf.num_lanes=4 --vpu-set supported_lmuls=0,2
 | `banks8_ports2` | `banks8` y `--vpu-set bank.read_write_ports=2 --vpu-set bank.access_entries=2` | 12.816 |
 | `banks8_opnd2` | `banks8` y `--vpu-alu-operand-entries 2 --vpu-alu-result-entries 2` | 11.952 |
 
-Los comandos completos están en el documento.
+Los comandos completos están en el documento. Son tiempos del hito 2.
+
+Con la lectura desacoplada de operandos de la fase 3.1-A (2 entradas por
+cola por defecto), los escenarios `f31_*` dan:
+
+| Escenario | Opciones adicionales | Ciclos del kernel |
+| --- | --- | --- |
+| `f31_banks8` | `--vpu-set vrf.banks_per_lane=8` | 12.835 |
+| `f31_banks8_q1` | `f31_banks8` y 1 entrada por cola | 13.969 |
+| `f31_banks8_ports2` | `f31_banks8` y 2 puertos por banco | 12.817 |
+| `f31_banks2` | ninguna | 13.393 |
+| `f31_banks8_res2` | `f31_banks8` y 2 resultados por clase | 12.241 |
+
+Ver [Fase 3.1-A][f31].
 
 [doc]: <../../documentacion/hito2/Pathfinder - conflictos de bancos del VRF.md>
+[f31]: <../../documentacion/hito3/Fase 3.1-A - Lectura desacoplada de operandos.md>
