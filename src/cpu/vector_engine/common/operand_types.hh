@@ -70,18 +70,35 @@ struct CapturedScalar
     uint64_t bits = 0;
 };
 
-/** Registro escalar donde guardar un resultado en una ampliación futura. */
+/**
+ * Registro escalar donde guardar un resultado (preparado, sin productor).
+ * Lo produce describeOperands para las operaciones que devuelvan un escalar
+ * (hitos 4 y 5); el valor llega en ScalarResult.
+ */
 struct ScalarDestination
 {
     RegIndex index = 0;
+    ScalarRegisterClass registerClass = ScalarRegisterClass::Integer;
 };
 
 /**
  * Descripción de un dato leído o escrito, obtenida a partir del comando.
- * eewBits es el ancho del elemento y emul el tamaño del grupo de registros.
- * Un valor escalar no tiene grupo (EMUL Invalid); una dirección tampoco es
- * un elemento vectorial (EEW=0). Acumuladores, predicados y destinos escalares
- * están reservados para operaciones futuras.
+ * Es el esquema común de fuentes tipadas (fase 3.1-D): cada operando tiene
+ * papel, acceso, formato, EEW y EMUL propios, de modo que una familia no
+ * queda forzada a dos fuentes vectoriales del mismo tipo.
+ *
+ * - Grupos vectoriales: eewBits es el ancho del elemento y emul el tamaño
+ *   del grupo. Hoy coinciden con SEW/LMUL; widening, narrowing y cargas
+ *   indexadas tendrán EEW/EMUL distintos por operando (hitos 4 y 5).
+ * - Acumulador (Accumulator/ReadWrite): vd leído y escrito (vmacc,
+ *   vfmacc; activo desde la fase 3.1-B).
+ * - Predicado (Predicate/Read, formato Mask): v0 con un bit por elemento,
+ *   eewBits = 1 y un único registro (emul M1, ver RVV 1.0, Mask Register
+ *   Layout). Se declara si el comando es enmascarado; la admisión rechaza
+ *   todavía vm=0 hasta la fase 3.2.
+ * - Escalares capturados: sin grupo (emul Invalid); una dirección tampoco
+ *   es un elemento vectorial (eewBits = 0).
+ * - Destino escalar (ScalarDestination): preparado, sin productor.
  */
 struct OperandDescriptor
 {

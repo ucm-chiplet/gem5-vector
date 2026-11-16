@@ -109,6 +109,8 @@ const OperationTraits *operationTraits(SlideOperation operation);
 /**
  * Enumera qué lee y qué escribe un comando ya validado. Incluye el ancho
  * de cada elemento (EEW) y el tamaño de su grupo de registros (EMUL).
+ * Si el comando es enmascarado, añade v0 como Predicate (formato Mask).
+ * Los consumidores no deben suponer que todos los grupos usan SEW/LMUL.
  * La lista se construye a partir del comando y pertenece a quien la pide;
  * no se mantiene una segunda copia que haya que actualizar por separado.
  */

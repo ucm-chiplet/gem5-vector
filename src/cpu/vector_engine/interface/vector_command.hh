@@ -81,8 +81,12 @@ operator!=(const UnitStrideAddress &, const UnitStrideAddress &)
 }
 
 /**
- * Describe una separación entre elementos para una ampliación futura.
- * Admisión reconoce la variante, pero la rechaza en la versión inicial.
+ * Separación en bytes entre elementos consecutivos, x[rs2] capturado por
+ * CPU (RVV 1.0, edición 20240411, Vector Strided Instructions). Se trata
+ * como entero con signo de XLEN bits: puede ser negativa o cero. El ancho
+ * de los datos es MemoryCommand::elementWidthBits (EEW de la instrucción).
+ * Preparado: admisión reconoce la variante, pero la rechaza hasta el
+ * hito 4.
  */
 struct StridedAddress
 {
@@ -102,19 +106,28 @@ operator!=(const StridedAddress &lhs, const StridedAddress &rhs)
 }
 
 /**
- * Describe registros de índices y orden para una ampliación futura.
- * Admisión rechaza esta variante; AraVLSU aún no ejecuta accesos indexados.
+ * Registro de índices, su ancho y el orden de un acceso indexado (RVV 1.0,
+ * edición 20240411, Vector Indexed Instructions). En RVV los datos usan
+ * SEW/LMUL y los índices el EEW de la instrucción (indexEewBits), con
+ * EMUL = (indexEewBits / SEW) * LMUL; por eso index tiene su propio grupo.
+ * Los índices son desplazamientos en bytes sin signo; si indexEewBits
+ * supera XLEN se truncan a XLEN. ordering distingue vluxei (Unordered) de
+ * vloxei/vsoxei (Ordered).
+ * Preparado: admisión rechaza la variante; AraVLSU no ejecuta accesos
+ * indexados hasta el hito 5.
  */
 struct IndexedAddress
 {
     VectorRegRef index;
     MemoryOrdering ordering = MemoryOrdering::NotApplicable;
+    uint16_t indexEewBits = 0;
 };
 
 constexpr bool
 operator==(const IndexedAddress &lhs, const IndexedAddress &rhs)
 {
-    return lhs.index == rhs.index && lhs.ordering == rhs.ordering;
+    return lhs.index == rhs.index && lhs.ordering == rhs.ordering &&
+           lhs.indexEewBits == rhs.indexEewBits;
 }
 
 constexpr bool
@@ -138,6 +151,17 @@ using MemoryAddressing =
  * Carga o store descrito por MinorCPU con base escalar ya capturada.
  * AraSequencer lo copia a MemoryTask; AraVLSU usa dataReg como destino de
  * las cargas o fuente de los stores.
+ *
+ * Esquema de la fase 3.1-D para las familias de los hitos 4 y 5:
+ * - elementWidthBits es el EEW de los datos: el de la instrucción en
+ *   unit-stride y strided, y SEW en indexed (allí el ancho codificado es
+ *   el de los índices, en IndexedAddress::indexEewBits).
+ * - fieldCount (NFIELDS, 1--8) describe los segmentados: el campo f usa el
+ *   grupo que empieza en dataReg.firstReg + f * dataReg.regCount, y
+ *   fieldCount * EMUL no puede superar 8 registros (RVV 1.0, Vector
+ *   Load/Store Segment Instructions). Así un comando expresa varios grupos
+ *   de destino sin campos nuevos. Admisión exige hoy fieldCount = 1.
+ * - faultOnlyFirst describe vle*ff; admisión lo rechaza.
  */
 struct MemoryCommand
 {

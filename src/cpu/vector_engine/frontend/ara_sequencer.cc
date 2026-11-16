@@ -177,11 +177,20 @@ AraSequencer::makeTask(const VectorCommand &command) const
     const TaskKey key{command.command, TaskId{0}};
 
     // Comprobar todos los registros que lee o escribe la operación. El
-    // escalar y la dirección ya capturados no son grupos del VRF.
+    // escalar y la dirección ya capturados no son grupos del VRF. La
+    // máscara no usa el grupo del comando: es v0, un único registro con
+    // un bit por elemento, que siempre cabe en él.
     for (const auto &operand : describeOperands(command)) {
-        if (const auto *reg = std::get_if<VectorRegRef>(&operand.value)) {
-            check_register(*reg);
+        const auto *reg = std::get_if<VectorRegRef>(&operand.value);
+        if (!reg) {
+            continue;
         }
+        if (operand.role == OperandRole::Predicate) {
+            panic_if(reg->firstReg != 0 || reg->regCount != 1,
+                     "Mask operand must be v0");
+            continue;
+        }
+        check_register(*reg);
     }
 
     if (const auto *arithmetic =

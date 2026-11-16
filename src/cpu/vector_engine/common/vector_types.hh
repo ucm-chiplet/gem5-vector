@@ -182,6 +182,20 @@ enum class MemoryOrdering : uint8_t
 };
 
 /**
+ * Banco de registros escalares de la CPU al que pertenece un escalar
+ * devuelto por la VPU: x (enteros) o f (coma flotante). Lo transportan
+ * ScalarDestination y ScalarResult; ninguna operación lo produce todavía.
+ * Ejemplos de las familias de los hitos 4 y 5 según RVV 1.0 (edición
+ * 20240411): vmv.x.s, vcpop.m y vfirst.m escriben x[rd]; vfmv.f.s escribe
+ * f[rd]. Las reducciones escriben vd[0], no un registro escalar.
+ */
+enum class ScalarRegisterClass : uint8_t
+{
+    Integer,
+    FloatingPoint,
+};
+
+/**
  * AraSequencer usa este valor para indicar la unidad responsable de la tarea.
  * Lanes corresponde al reparto aritmético; Vlsu, a las operaciones de
  * memoria; Slide, a los movimientos entre elementos de SlideUnit.

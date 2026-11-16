@@ -7,6 +7,7 @@
 #include "base/types.hh"
 #include "cpu/vector_engine/common/command_key.hh"
 #include "cpu/vector_engine/common/fp_types.hh"
+#include "cpu/vector_engine/common/vector_types.hh"
 
 namespace gem5::vector_engine
 {
@@ -25,12 +26,27 @@ enum class CompletionStatus : uint8_t
 };
 
 /**
- * Resultado escalar reservado para futuras instrucciones de la VPU.
- * MinorCPU sería su consumidor; vsetvli se resuelve en CPU y no usa este tipo.
+ * Resultado escalar de un comando VPU hacia MinorCPU (contrato de la fase
+ * 3.1-D; preparado, sin productor). vsetvli se resuelve en CPU y no lo usa.
+ *
+ * Contrato previsto:
+ * - Viaja en la única VectorCompletion del comando, identificada por su
+ *   CommandKey; no hay mensajes escalares sueltos ni por fragmento.
+ * - destination y registerClass repiten el registro que Minor decodificó;
+ *   la VPU no los elige. value lleva XLEN bits (x) o FLEN bits ya
+ *   NaN-boxed (f), listos para escribirse sin otra adaptación.
+ * - Minor escribe el registro al retirar la instrucción, en el mismo punto
+ *   seguro en que aplica fpFlags. Hasta entonces las instrucciones que leen
+ *   ese registro esperan: una instrucción con resultado escalar no puede
+ *   retirarse al ser aceptada (decisión del 13 de noviembre de 2026).
+ * - Con fault o cancelación no hay resultado escalar.
+ * CpuVectorInterface::completed rechaza todavía este campo hasta que una
+ * operación lo produzca (hitos 4 y 5).
  */
 struct ScalarResult
 {
     RegIndex destination = 0;
+    ScalarRegisterClass registerClass = ScalarRegisterClass::Integer;
     RegVal value = 0;
 };
 
