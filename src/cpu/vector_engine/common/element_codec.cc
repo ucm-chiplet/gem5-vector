@@ -115,4 +115,33 @@ ElementCodec::normalizeScalar(uint64_t value, unsigned xlen,
     return value & mask(element_bits);
 }
 
+uint64_t
+ElementCodec::unboxFloatScalar(uint64_t value, unsigned flen,
+                               uint16_t element_bits)
+{
+    panic_if(flen != 32 && flen != 64, "Invalid FP register width");
+    panic_if(!validWidth(element_bits) || element_bits < 16 ||
+                 element_bits > flen,
+             "Invalid FP element width for a scalar operand");
+    value &= mask(flen);
+    if (element_bits == flen) {
+        return value;
+    }
+    // Bits del registro por encima del elemento: deben ser todos unos.
+    const uint64_t upper = value & ~mask(element_bits);
+    const uint64_t boxed = mask(flen) & ~mask(element_bits);
+    if (upper == boxed) {
+        return value & mask(element_bits);
+    }
+    // NaN canónica: exponente a unos y el bit más alto de la mantisa.
+    switch (element_bits) {
+        case 16:
+            return 0x7e00;
+        case 32:
+            return 0x7fc00000;
+        default:
+            panic("Invalid NaN-boxed FP element width");
+    }
+}
+
 } // namespace gem5::vector_engine

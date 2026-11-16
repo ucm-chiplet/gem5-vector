@@ -164,7 +164,8 @@ VectorEngine::makeConfiguration(const Params &params)
             size *= factor;
         }
     };
-    check_extent({config.vrf.numLanes, uint64_t{config.lane.taskEntries} + 4,
+    check_extent({config.vrf.numLanes,
+                  uint64_t{config.lane.taskEntries} + AraLane::ReadStreamPorts,
                   sizeof(VrfRequestPort)});
     check_extent({config.vrf.numLanes, config.vlsu.vrfInputsPerLane,
                   sizeof(VrfRequestPort)});
@@ -175,8 +176,8 @@ VectorEngine::makeConfiguration(const Params &params)
     check_extent(
         {config.vrf.numLanes, config.slide.sourceBuffersPerLane, word_bytes});
     for (const auto *unit : {&alu.unit, &fpu.unit}) {
-        check_extent({config.vrf.numLanes, unit->operandEntriesPerSource, 2,
-                      word_bytes});
+        check_extent({config.vrf.numLanes, unit->operandEntriesPerSource,
+                      AraLane::SourceRoles, word_bytes});
         check_extent({config.vrf.numLanes, unit->resultEntries, word_bytes});
     }
     check_extent({config.vrf.numLanes, config.lane.alusPerLane,

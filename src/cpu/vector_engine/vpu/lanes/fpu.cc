@@ -93,17 +93,21 @@ isNan32(uint64_t bits)
 }
 
 /**
- * Calcula vd = lhs op rhs para un elemento, con lhs = vs2 y rhs = vs1;
- * en la división, vs2 es el dividendo. Debe llamarse dentro de un
- * SoftFloatScope, que fija el redondeo y acumula los flags del bundle.
+ * Calcula vd = lhs op rhs para un elemento, con lhs = vs2 y rhs = vs1 o el
+ * escalar FP replicado; en la división, vs2 es el dividendo. En
+ * FloatMultiplyAdd, accumulator es el valor previo de vd y el resultado es
+ * +(vs1 * vs2) + vd con un único redondeo (FMA); las demás operaciones lo
+ * ignoran. Debe llamarse dentro de un SoftFloatScope, que fija el redondeo
+ * y acumula los flags del bundle.
  * Referencia: RVV 1.0, edición 20240411, Vector Floating-Point
  * Instructions, Vector Single-Width Floating-Point Add/Subtract
- * Instructions y Vector Single-Width Floating-Point Multiply/Divide
+ * Instructions, Vector Single-Width Floating-Point Multiply/Divide
+ * Instructions y Vector Single-Width Floating-Point Fused Multiply-Add
  * Instructions; los resultados siguen IEEE 754 como en la extensión F.
  */
 uint64_t
 computeFloat(ArithmeticOperation operation, uint16_t sew_bits, uint64_t lhs,
-             uint64_t rhs)
+             uint64_t rhs, uint64_t accumulator)
 {
     if (sew_bits == 16) {
         panic_if(operation != ArithmeticOperation::FloatAdd,
@@ -130,6 +134,13 @@ computeFloat(ArithmeticOperation operation, uint16_t sew_bits, uint64_t lhs,
         case ArithmeticOperation::FloatDivide:
             value = f32_div(a, b).v;
             break;
+        case ArithmeticOperation::FloatMultiplyAdd: {
+            // f32_mulAdd redondea una sola vez a * b + c. El producto es
+            // vs1 * vs2; su orden no cambia el resultado ni los flags.
+            const float32_t c{static_cast<uint32_t>(accumulator)};
+            value = f32_mulAdd(b, a, c).v;
+            break;
+        }
         default:
             panic("Unsupported operation in an admitted FPU bundle");
     }
@@ -154,6 +165,10 @@ Fpu::Fpu(ClockedObject &owner, LaneId lane_id, ResultSender send_result,
       divide32Elements(&stats, "divide32Elements",
                        statistics::units::Count::get(),
                        "Admitted elements of binary32 divisions"),
+      multiplyAdd32Elements(&stats, "multiplyAdd32Elements",
+                            statistics::units::Count::get(),
+                            "Admitted elements of binary32 fused "
+                            "multiply-adds"),
       inexactBundles(&stats, "inexactBundles", statistics::units::Count::get(),
                      "Completed bundles reporting inexact"),
       underflowBundles(&stats, "underflowBundles",
@@ -209,6 +224,11 @@ Fpu::validateBundle(const ExecutionBundle &bundle) const
         uint64_t{bundle.elements.firstElement} * element_bytes;
     const uint64_t size =
         uint64_t{bundle.elements.elementCount} * element_bytes;
+    // El acumulador sólo viaja si la operación lee el destino previo.
+    uint64_t accumulator_size = 0;
+    if (operationTraits(bundle.operation)->readsDestination) {
+        accumulator_size = size;
+    }
     panic_if(!bundle.key.valid() || !bundle.elements.valid() ||
                  !isValid(bundle.emul) ||
                  !bundle.destination.naturallyAligned() ||
@@ -217,6 +237,7 @@ Fpu::validateBundle(const ExecutionBundle &bundle) const
                  bundle.destinationRange.size != size ||
                  size > parameters.unit.widthBytes ||
                  bundle.lhs.size() != size || bundle.rhs.size() != size ||
+                 bundle.accumulator.size() != accumulator_size ||
                  (bundle.byteOrder != ByteOrder::little &&
                   bundle.byteOrder != ByteOrder::big),
              "Invalid FP execution bundle");
@@ -244,6 +265,9 @@ Fpu::countElements(const ExecutionBundle &bundle)
             break;
         case ArithmeticOperation::FloatDivide:
             divide32Elements += count;
+            break;
+        case ArithmeticOperation::FloatMultiplyAdd:
+            multiplyAdd32Elements += count;
             break;
         default:
             panic("Unsupported operation in an admitted FPU bundle");
@@ -318,15 +342,21 @@ Fpu::compute(ExecutionState &state) const
     // ejecución posterior, incluso si el receptor admite trabajo. Los flags
     // reúnen sólo los elementos de este bundle, todos ellos ejecutados.
     const SoftFloatScope scope(bundle.fpContext->roundingMode);
+    const bool has_accumulator = !bundle.accumulator.empty();
     for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
         const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                             bundle.byteOrder);
         const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,
                                             bundle.byteOrder);
-        ElementCodec::write(
-            state.result.values, i, bundle.sewBits,
-            computeFloat(bundle.operation, bundle.sewBits, lhs, rhs),
-            bundle.byteOrder);
+        uint64_t accumulator = 0;
+        if (has_accumulator) {
+            accumulator = ElementCodec::read(bundle.accumulator, i,
+                                             bundle.sewBits, bundle.byteOrder);
+        }
+        ElementCodec::write(state.result.values, i, bundle.sewBits,
+                            computeFloat(bundle.operation, bundle.sewBits,
+                                         lhs, rhs, accumulator),
+                            bundle.byteOrder);
     }
     state.result.fpFlags =
         static_cast<FpExceptionFlags>(softfloat_exceptionFlags);

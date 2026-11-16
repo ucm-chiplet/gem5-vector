@@ -84,11 +84,23 @@ operator!=(const VectorConfig &lhs, const VectorConfig &rhs)
  * operando (ArithmeticCommand::vectorSource) es vs2 y el segundo es vs1 o
  * el escalar rs1. El orden importa en Divide, Remainder y FloatDivide.
  *
+ * Las de multiplicación-acumulación leen además el destino previo como
+ * tercer operando: vd[i] = (vs1[i] | rs1) * vs2[i] + vd[i]. La ficha
+ * (OperationTraits::readsDestination) indica qué operaciones lo hacen;
+ * el comando no lleva un campo propio porque en RVV ese acumulador es
+ * siempre vd.
+ *
  * - Add, Multiply: enteros; Multiply conserva los SEW bits bajos.
  * - Divide, Remainder: enteros; el signo viaja en ElementSignedness.
  * - Minimum: entero, sólo .vv; Signed es vmin y Unsigned es vminu.
+ * - MultiplyAdd: vmacc.vv/.vx; entero, conserva los SEW bits bajos.
  * - FloatAdd: binary16 interno y binary32 desde CPU.
  * - FloatMultiply, FloatDivide: binary32.
+ * - FloatMultiplyAdd: vfmacc.vv/.vf binary32, fusionada (un redondeo).
+ *
+ * Referencias: RVV 1.0, edición 20240411, Vector Single-Width Integer
+ * Multiply-Add Instructions y Vector Single-Width Floating-Point Fused
+ * Multiply-Add Instructions.
  *
  * La ficha de OperationTraits decide la unidad y los anchos admitidos;
  * que un valor exista aquí no implica que la CPU lo genere.
@@ -104,6 +116,8 @@ enum class ArithmeticOperation : uint8_t
     FloatMultiply,
     FloatDivide,
     Minimum,
+    MultiplyAdd,
+    FloatMultiplyAdd,
 };
 
 /**

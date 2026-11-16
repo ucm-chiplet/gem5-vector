@@ -69,6 +69,11 @@ using OperationWidths = std::array<uint16_t, IntegerElementWidths.size()>;
  * con el de una fuente vectorial. vslide1up lo prohíbe: RVV reserva esa
  * codificación. La unidad que lo admite debe conservar las fuentes que
  * todavía tenga que leer. La ficha no indica si la unidad está libre.
+ *
+ * readsDestination indica que la operación lee el valor previo de vd como
+ * acumulador (vmacc, vfmacc). Entonces vd es a la vez fuente y destino:
+ * describeOperands lo declara Accumulator/ReadWrite, el scoreboard lo
+ * cuenta como lectura y la lane lo pide con un tercer flujo de lectura.
  */
 struct OperationTraits
 {
@@ -82,6 +87,7 @@ struct OperationTraits
     bool mayMemoryFault;
     OperationWidths offloadWidths;
     bool destinationMayOverlapSource;
+    bool readsDestination;
 
     /** Indica si esta operación admite elementos de ese número de bits. */
     bool supportsWidth(uint16_t bits) const;

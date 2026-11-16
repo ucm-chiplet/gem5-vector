@@ -88,6 +88,10 @@ struct LaneTask
 
     // Ausente para vadd.vx: el escalar viaja en arithmetic.secondOperand.
     std::optional<ByteRange> secondVectorSourceRange;
+    // Presente sólo si la ficha lee el destino previo (vmacc, vfmacc):
+    // rango de vd que se lee como acumulador antes de escribir el mismo
+    // rango. Hoy coincide siempre con destinationRange.
+    std::optional<ByteRange> accumulatorRange;
     std::optional<FpExecutionContext> fpContext = std::nullopt;
     // Tamaño del grupo de registros que usa este fragmento, también si es
     // fraccional. En las operaciones actuales coincide para ambos operandos.

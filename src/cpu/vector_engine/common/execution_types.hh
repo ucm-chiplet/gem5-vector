@@ -37,6 +37,10 @@ struct ExecutionBundle
     std::optional<FpExecutionContext> fpContext = std::nullopt;
     ByteOrder byteOrder = ByteOrder::little;
     VectorLmul emul = VectorLmul::Invalid;
+    // Valor previo de vd, con el tamaño de lhs, si la operación lo lee
+    // (OperationTraits::readsDestination); vacío en las demás. Va al final
+    // para no alterar la inicialización por posición de los campos previos.
+    ByteBuffer accumulator;
 };
 
 /**

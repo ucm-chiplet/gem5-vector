@@ -114,24 +114,33 @@ integerMinimum(ElementSignedness signedness, uint64_t lhs, uint64_t rhs,
 
 /**
  * Calcula vd = lhs op rhs para un elemento, con lhs = vs2 y rhs = vs1 o
- * el escalar normalizado por CPU. Los operandos llegan con sus SEW bits;
- * el resultado puede tener bits altos, que ElementCodec::write descarta.
+ * el escalar normalizado por CPU. En MultiplyAdd, accumulator es el valor
+ * previo de vd; las demás operaciones lo ignoran. Los operandos llegan con
+ * sus SEW bits; el resultado puede tener bits altos, que
+ * ElementCodec::write descarta.
  *
- * Suma y multiplicación usan uint64_t, que es aritmética módulo 2^64 sin
- * overflow con signo del host; sus SEW bits bajos no dependen del signo.
+ * Suma, multiplicación y multiplicación-acumulación usan uint64_t, que es
+ * aritmética módulo 2^64 sin overflow con signo del host; sus SEW bits
+ * bajos no dependen del signo.
  * Referencia: RVV 1.0, edición 20240411, Vector Single-Width Integer Add
  * and Subtract, Vector Single-Width Integer Multiply Instructions, Vector
- * Integer Divide Instructions (casos extremos de la extensión M) y Vector
- * Integer Min/Max Instructions.
+ * Integer Divide Instructions (casos extremos de la extensión M), Vector
+ * Integer Min/Max Instructions y Vector Single-Width Integer Multiply-Add
+ * Instructions.
  */
 uint64_t
-computeInteger(const ExecutionBundle &bundle, uint64_t lhs, uint64_t rhs)
+computeInteger(const ExecutionBundle &bundle, uint64_t lhs, uint64_t rhs,
+               uint64_t accumulator)
 {
     switch (bundle.operation) {
         case ArithmeticOperation::Add:
             return lhs + rhs;
         case ArithmeticOperation::Multiply:
             return lhs * rhs;
+        case ArithmeticOperation::MultiplyAdd:
+            // vmacc: vd = vs1 * vs2 + vd. Los SEW bits bajos no dependen
+            // del signo; write descarta los bits altos del producto.
+            return rhs * lhs + accumulator;
         case ArithmeticOperation::Divide:
         case ArithmeticOperation::Remainder:
             if (bundle.signedness == ElementSignedness::Signed) {
@@ -192,6 +201,9 @@ Alu::Alu(ClockedObject &owner, LaneId lane_id, std::size_t instance,
       minimumElements(&stats, "minimumElements",
                       statistics::units::Count::get(),
                       "Admitted elements of integer minimums"),
+      multiplyAddElements(&stats, "multiplyAddElements",
+                          statistics::units::Count::get(),
+                          "Admitted elements of integer multiply-adds"),
       capacityStalls(&stats, "capacityStalls", statistics::units::Count::get(),
                      "Bundle attempts blocked by execution capacity"),
       intervalStalls(&stats, "intervalStalls", statistics::units::Count::get(),
@@ -234,6 +246,9 @@ Alu::timing(ArithmeticOperation operation, uint16_t sew_bits) const
         case ArithmeticOperation::Add:
             return parameters.add;
         case ArithmeticOperation::Multiply:
+        // vmacc usa el multiplicador: sin perfil propio mientras no haya
+        // una referencia que lo calibre por separado.
+        case ArithmeticOperation::MultiplyAdd:
             return parameters.multiply;
         case ArithmeticOperation::Minimum:
             return parameters.minimum;
@@ -286,6 +301,9 @@ Alu::countElements(const ExecutionBundle &bundle)
         case ArithmeticOperation::Minimum:
             minimumElements += count;
             break;
+        case ArithmeticOperation::MultiplyAdd:
+            multiplyAddElements += count;
+            break;
         default:
             panic("Unsupported operation in an admitted ALU bundle");
     }
@@ -315,6 +333,11 @@ Alu::acceptBundle(const ExecutionBundle &bundle)
         uint64_t{bundle.elements.firstElement} * element_bytes;
     const uint64_t size =
         uint64_t{bundle.elements.elementCount} * element_bytes;
+    // El acumulador sólo viaja si la operación lee el destino previo.
+    uint64_t accumulator_size = 0;
+    if (traits->readsDestination) {
+        accumulator_size = size;
+    }
     panic_if(!bundle.key.valid() || !bundle.elements.valid() ||
                  !isValid(bundle.emul) ||
                  !bundle.destination.naturallyAligned() ||
@@ -323,6 +346,7 @@ Alu::acceptBundle(const ExecutionBundle &bundle)
                  bundle.destinationRange.size != size ||
                  size > parameters.unit.widthBytes ||
                  bundle.lhs.size() != size || bundle.rhs.size() != size ||
+                 bundle.accumulator.size() != accumulator_size ||
                  (bundle.byteOrder != ByteOrder::little &&
                   bundle.byteOrder != ByteOrder::big),
              "Invalid integer ALU execution bundle");
@@ -398,15 +422,23 @@ Alu::execute()
         auto state = std::move(*ready);
         pending.erase(ready);
         const auto &bundle = state.bundle;
-        // Interpretar cada par de elementos usando el orden de bytes del
-        // objetivo. lhs es vs2 y rhs es vs1 o el escalar replicado.
+        // Interpretar cada elemento usando el orden de bytes del objetivo.
+        // lhs es vs2, rhs es vs1 o el escalar replicado y el acumulador,
+        // si la operación lo lee, el valor previo de vd.
+        const bool has_accumulator = !bundle.accumulator.empty();
         for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
             const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                                 bundle.byteOrder);
             const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,
                                                 bundle.byteOrder);
+            uint64_t accumulator = 0;
+            if (has_accumulator) {
+                accumulator = ElementCodec::read(bundle.accumulator, i,
+                                                 bundle.sewBits,
+                                                 bundle.byteOrder);
+            }
             ElementCodec::write(state.result.values, i, bundle.sewBits,
-                                computeInteger(bundle, lhs, rhs),
+                                computeInteger(bundle, lhs, rhs, accumulator),
                                 bundle.byteOrder);
         }
         auto result = std::move(state.result);

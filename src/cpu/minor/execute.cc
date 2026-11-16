@@ -197,20 +197,35 @@ Execute::buildVectorCommand(MinorVectorState &state,
 
         // As secondOperand: ArithmeticOperand = std::variant<VectorRegRef,
         // RegVal, int64_t>;
+        bool float_scalar = false;
         if (auto *reg_idx = std::get_if<RegIndex>(&arith_op->secondOperand)) {
             arithmetic.secondOperand = make_ref(*reg_idx);
         } else if (auto *scalar = std::get_if<ScalarOperandRef>(
                        &arith_op->secondOperand)) {
-            // Valor del registro escalar rs1; x0 se lee como 0.
+            // Valor del registro escalar: x[rs1], con x0 leído como 0, o
+            // los FLEN bits de f[rs1] en las formas .vf.
             arithmetic.secondOperand = readScalarSource(
                 thread, state.inst->staticInst, scalar->sourceOperandIndex);
+            float_scalar = scalar->floatRegister;
         }
 
         // Adaptar el escalar una sola vez. Si el envío debe esperar, el
         // comando conserva este valor y no vuelve a leer el registro CPU.
-        if (auto *value = std::get_if<RegVal>(&arithmetic.secondOperand);
-            value &&
-            vector_engine::ElementCodec::validWidth(command.config.sewBits)) {
+        // Un escalar FP sigue el NaN-boxing de RVV 1.0 (edición 20240411,
+        // Vector Floating-Point Instructions): gem5 guarda los registros f
+        // con FLEN = 64 bits. Con SEW > FLEN la codificación es reservada;
+        // el valor se deja sin adaptar y la admisión rechaza ese ancho.
+        constexpr unsigned flen = 64;
+        auto *value = std::get_if<RegVal>(&arithmetic.secondOperand);
+        if (value && float_scalar) {
+            const auto sew = command.config.sewBits;
+            if (vector_engine::ElementCodec::validWidth(sew) && sew >= 16 &&
+                sew <= flen) {
+                *value = vector_engine::ElementCodec::unboxFloatScalar(
+                    *value, flen, sew);
+            }
+        } else if (value && vector_engine::ElementCodec::validWidth(
+                                command.config.sewBits)) {
             auto *isa = dynamic_cast<RiscvISA::ISA *>(thread->getIsaPtr());
             panic_if(!isa, "RVV scalar normalization requires RISC-V ISA");
             unsigned xlen = 64;

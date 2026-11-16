@@ -54,10 +54,14 @@ enum class VectorExecutionClass : uint8_t
  * Decode identifica una fuente escalar por su índice en StaticInst.
  * Execute usa ese índice para leer el operando cuando esté disponible.
  * No es el número de un registro arquitectónico ni su valor capturado.
+ * floatRegister indica que la fuente es un registro f (formas .vf): Execute
+ * aplica entonces el NaN-unboxing de RVV en lugar de la normalización
+ * entera de x[rs1].
  */
 struct ScalarOperandRef
 {
     uint32_t sourceOperandIndex = std::numeric_limits<uint32_t>::max();
+    bool floatRegister = false;
 };
 
 /**

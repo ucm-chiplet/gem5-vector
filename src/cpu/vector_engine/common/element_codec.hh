@@ -73,6 +73,17 @@ class ElementCodec
      */
     static uint64_t normalizeScalar(uint64_t value, unsigned xlen,
                                     uint16_t element_bits);
+    /**
+     * Extrae de un registro f (FLEN bits) el escalar FP de SEW bits que usa
+     * una forma .vf, según RVV 1.0, edición 20240411, Vector Floating-Point
+     * Instructions: si FLEN > SEW, se usan los SEW bits bajos sólo si el
+     * valor está NaN-boxed (todos los bits superiores a uno); si no, se usa
+     * la NaN canónica de SEW bits. Si FLEN == SEW, se usa el valor tal cual.
+     * SEW > FLEN es una codificación reservada: el llamador debe rechazarla
+     * antes. Se hace una vez al crear el comando, como normalizeScalar.
+     */
+    static uint64_t unboxFloatScalar(uint64_t value, unsigned flen,
+                                     uint16_t element_bits);
 };
 
 } // namespace gem5::vector_engine

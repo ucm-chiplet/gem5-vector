@@ -58,8 +58,11 @@ class ExecutionConfiguration:
     entregado, por instancia. operand_entries_per_source son las entradas
     de la cola de cada operando de esta clase en cada lane: cada operando
     se lee con su propio flujo, como AluA/AluB en Ara, y una clase ocupada
-    no retiene las colas de la otra. El escalar ocupa una entrada RHS
-    replicada sin leer VRF. result_entries son los resultados reservados
+    no retiene las colas de la otra. Hay tres colas por clase: LHS, RHS y
+    el acumulador (vd previo de vmacc/vfmacc), todas con este tamaño. El
+    escalar ocupa una entrada RHS replicada sin leer VRF. La cola del
+    acumulador sólo la ocupan las operaciones que leen el destino.
+    result_entries son los resultados reservados
     hasta WriteAck.
     """
 

@@ -21,12 +21,14 @@ namespace gem5::vector_engine
  * FPU de una lane, dedicada sólo a coma flotante.
  *
  * Operaciones: FloatAdd binary16 (capacidad interna, sin offload FP16) y
- * FloatAdd, FloatMultiply y FloatDivide binary32, con el redondeo capturado
- * por CPU en cada bundle y los flags RVV agregados por bundle.
+ * FloatAdd, FloatMultiply, FloatDivide y FloatMultiplyAdd (FMA, lee el
+ * destino previo) binary32, con el redondeo capturado por CPU en cada
+ * bundle y los flags RVV agregados por bundle.
  *
  * Dos subrecursos independientes:
  * - Pipeline segmentado de suma/multiplicación, con parameters.unit.capacity
- *   entradas e intervalo de iniciación propio.
+ *   entradas e intervalo de iniciación propio. La FMA también lo usa, con
+ *   el mismo perfil temporal addMultiply.
  * - Divisor no segmentado, con un bundle como máximo hasta su resultado.
  * Una división larga no bloquea el pipeline ni las ALUs. Los resultados se
  * entregan por readyAt; la lane los localiza por clave.
@@ -70,6 +72,7 @@ class Fpu
     statistics::Scalar add32Elements;
     statistics::Scalar multiply32Elements;
     statistics::Scalar divide32Elements;
+    statistics::Scalar multiplyAdd32Elements;
     statistics::Scalar inexactBundles;
     statistics::Scalar underflowBundles;
     statistics::Scalar overflowBundles;

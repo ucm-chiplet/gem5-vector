@@ -48,11 +48,13 @@ containsWidth(const OperationWidths &widths, uint16_t bits)
 /**
  * Ficha común de las operaciones enteras de igual ancho: ALU, 8/16/32/64
  * bits, forma .vv, sin contexto FP y admisibles desde CPU en todos sus
- * anchos. Cambia si el comando debe declarar el signo y si la operación
- * admite también la forma .vx con el escalar capturado por CPU.
+ * anchos. Cambia si el comando debe declarar el signo, si la operación
+ * admite también la forma .vx con el escalar capturado por CPU y si lee
+ * el destino previo como acumulador.
  */
 constexpr OperationTraits
-integerTraits(bool requires_signedness, bool vector_scalar = true)
+integerTraits(bool requires_signedness, bool vector_scalar = true,
+              bool reads_destination = false)
 {
     return OperationTraits{ExecutionClass::IntegerAlu,
                            ElementFormat::Integer,
@@ -63,26 +65,31 @@ integerTraits(bool requires_signedness, bool vector_scalar = true)
                            requires_signedness,
                            false, // No accede a memoria.
                            IntegerElementWidths,
-                           true}; // Igual ancho: vd puede ser una fuente.
+                           true, // Igual ancho: vd puede ser una fuente.
+                           reads_destination};
 }
 
 /**
- * Ficha de coma flotante de igual ancho: FPU, sólo forma .vv, contexto de
+ * Ficha de coma flotante de igual ancho: FPU, forma .vv, contexto de
  * redondeo obligatorio y sin signo de comando (el signo es del formato).
+ * La forma .vf (escalar FP capturado por CPU) y la lectura del destino
+ * como acumulador se habilitan por operación.
  */
 constexpr OperationTraits
-floatTraits(OperationWidths widths, OperationWidths offload_widths)
+floatTraits(OperationWidths widths, OperationWidths offload_widths,
+            bool vector_scalar = false, bool reads_destination = false)
 {
     return OperationTraits{ExecutionClass::FloatingPoint,
                            ElementFormat::IeeeFloat,
                            widths,
-                           true,  // Dos fuentes vectoriales (.vv).
-                           false, // Las formas .vf quedan fuera del hito 2.
-                           true,  // Necesita el redondeo capturado.
-                           false, // Sin signo de comando.
-                           false, // No accede a memoria.
+                           true,          // Dos fuentes vectoriales (.vv).
+                           vector_scalar, // Vector y escalar FP (.vf).
+                           true,          // Necesita el redondeo capturado.
+                           false,         // Sin signo de comando.
+                           false,         // No accede a memoria.
                            offload_widths,
-                           true}; // Igual ancho: vd puede ser una fuente.
+                           true, // Igual ancho: vd puede ser una fuente.
+                           reads_destination};
 }
 
 /**
@@ -101,7 +108,8 @@ slideTraits(bool destination_may_overlap_source)
                            false, // Sin signo de comando.
                            false, // No accede a memoria.
                            IntegerElementWidths,
-                           destination_may_overlap_source};
+                           destination_may_overlap_source,
+                           false}; // No lee el destino previo.
 }
 
 } // anonymous namespace
@@ -134,9 +142,11 @@ operationTraits(ArithmeticOperation operation)
     // Referencias semánticas: RVV 1.0, edición 20240411, secciones Vector
     // Single-Width Integer Add and Subtract, Vector Single-Width Integer
     // Multiply Instructions, Vector Integer Divide Instructions, Vector
-    // Integer Min/Max Instructions, Vector Single-Width Floating-Point
-    // Add/Subtract Instructions y Vector Single-Width Floating-Point
-    // Multiply/Divide Instructions.
+    // Integer Min/Max Instructions, Vector Single-Width Integer
+    // Multiply-Add Instructions, Vector Single-Width Floating-Point
+    // Add/Subtract Instructions, Vector Single-Width Floating-Point
+    // Multiply/Divide Instructions y Vector Single-Width Floating-Point
+    // Fused Multiply-Add Instructions.
     static constexpr OperationTraits add = integerTraits(false);
     // vmul: bits bajos; idénticos con o sin signo, así que no se declara.
     static constexpr OperationTraits multiply = integerTraits(false);
@@ -146,10 +156,16 @@ operationTraits(ArithmeticOperation operation)
     // vmin/vminu: el signo decide la comparación. Las formas .vx quedan
     // fuera de esta entrega, así que sólo se admite .vv.
     static constexpr OperationTraits minimum = integerTraits(true, false);
+    // vmacc.vv/.vx: bits bajos de vs1*vs2 + vd, sin signo de comando.
+    static constexpr OperationTraits multiply_add =
+        integerTraits(false, true, true);
     // binary16 es una capacidad interna; CPU sólo puede pedir binary32.
     static constexpr OperationTraits float_add = floatTraits({16, 32}, {32});
     static constexpr OperationTraits float_multiply = floatTraits({32}, {32});
     static constexpr OperationTraits float_divide = floatTraits({32}, {32});
+    // vfmacc.vv/.vf binary32: única operación FP con forma .vf por ahora.
+    static constexpr OperationTraits float_multiply_add =
+        floatTraits({32}, {32}, true, true);
     switch (operation) {
         case ArithmeticOperation::Add:
             return &add;
@@ -161,12 +177,16 @@ operationTraits(ArithmeticOperation operation)
             return &remainder;
         case ArithmeticOperation::Minimum:
             return &minimum;
+        case ArithmeticOperation::MultiplyAdd:
+            return &multiply_add;
         case ArithmeticOperation::FloatAdd:
             return &float_add;
         case ArithmeticOperation::FloatMultiply:
             return &float_multiply;
         case ArithmeticOperation::FloatDivide:
             return &float_divide;
+        case ArithmeticOperation::FloatMultiplyAdd:
+            return &float_multiply_add;
         default:
             return nullptr;
     }
@@ -185,7 +205,8 @@ operationTraits(MemoryDirection direction)
         false,                // Sin signo de comando.
         true,                 // Puede fallar un acceso.
         IntegerElementWidths, // Admisible desde CPU en todos los anchos.
-        true};                // Sin segunda fuente vectorial.
+        true,                 // Sin segunda fuente vectorial.
+        false};               // Una carga no lee el valor previo.
     if (direction == MemoryDirection::Load ||
         direction == MemoryDirection::Store) {
         return &memory;
@@ -229,8 +250,15 @@ describeOperands(const VectorCommand &command)
             operands.push_back({role, access, traits->format, config.sewBits,
                                 config.lmul, reg});
         };
-        append(OperandRole::Destination, OperandAccess::Write,
-               arithmetic->destination);
+        // Con acumulador, vd se lee antes de escribirse: un único
+        // descriptor ReadWrite evita contar dos veces el mismo grupo.
+        if (traits->readsDestination) {
+            append(OperandRole::Accumulator, OperandAccess::ReadWrite,
+                   arithmetic->destination);
+        } else {
+            append(OperandRole::Destination, OperandAccess::Write,
+                   arithmetic->destination);
+        }
         append(OperandRole::Source, OperandAccess::Read,
                arithmetic->vectorSource);
         if (const auto *reg =

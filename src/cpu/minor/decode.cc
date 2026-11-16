@@ -50,6 +50,7 @@
 #include "base/logging.hh"
 #include "base/trace.hh"
 #include "cpu/minor/pipeline.hh"
+#include "cpu/vector_engine/common/operation_traits.hh"
 #include "debug/Decode.hh"
 
 namespace gem5
@@ -181,6 +182,14 @@ classifyVectorArithOp(const std::string_view name)
             return ArithmeticOpClassification{ArithmeticOperation::Remainder,
                                               ElementSignedness::Unsigned};
 
+        // Multiplicación-acumulación entera: vd = vs1 * vs2 + vd (fase
+        // 3.1-B). RVV 1.0, Vector Single-Width Integer Multiply-Add.
+        case hashString("vmacc_vv"):
+        case hashString("vmacc_vx"):
+            return ArithmeticOpClassification{
+                ArithmeticOperation::MultiplyAdd,
+                ElementSignedness::NotApplicable};
+
         // Mínimo entero con signo (Pathfinder, Fase 2.8) y sin signo.
         // RVV 1.0, sección 11.9: vminu compara como enteros naturales.
         case hashString("vmin_vv"):
@@ -202,6 +211,13 @@ classifyVectorArithOp(const std::string_view name)
         case hashString("vfdiv_vv"):
             return ArithmeticOpClassification{
                 ArithmeticOperation::FloatDivide,
+                ElementSignedness::NotApplicable};
+        // FMA FP32: vd = +(vs1 * vs2) + vd (fase 3.1-B). RVV 1.0, Vector
+        // Single-Width Floating-Point Fused Multiply-Add Instructions.
+        case hashString("vfmacc_vv"):
+        case hashString("vfmacc_vf"):
+            return ArithmeticOpClassification{
+                ArithmeticOperation::FloatMultiplyAdd,
                 ElementSignedness::NotApplicable};
 
         default:
@@ -249,9 +265,14 @@ tryDecodeArithmeticOp(const StaticInstPtr &static_inst,
         arithmetic.vectorSource = static_inst->srcRegIdx(1).index();
         arithmetic.secondOperand = static_inst->srcRegIdx(0).index();
     } else if (src1_is_vec && !src0_is_vec) {
-        // Formato vector-escalar (.vx): vs2 en src1, rs1 en src0
+        // Formato vector-escalar: vs2 en src1 y el escalar en src0, x[rs1]
+        // (.vx) o f[rs1] (.vf). Execute lo lee y adapta al crear el comando.
         arithmetic.vectorSource = static_inst->srcRegIdx(1).index();
-        arithmetic.secondOperand = ScalarOperandRef{0};
+        ScalarOperandRef scalar;
+        scalar.sourceOperandIndex = 0;
+        scalar.floatRegister =
+            static_inst->srcRegIdx(0).classValue() == FloatRegClass;
+        arithmetic.secondOperand = scalar;
     } else if (src0_is_vec && !src1_is_vec) {
         panic(
             "VPU arithmetic instruction '%s' has an unexpected operand layout",
@@ -260,6 +281,20 @@ tryDecodeArithmeticOp(const StaticInstPtr &static_inst,
 
     panic_if(arithmetic.vectorSource >= 32,
              "VPU arithmetic source is not an architectural register");
+
+    // Multiplicación-acumulación: gem5 registra el vd previo como tercera
+    // fuente (Vs3) de las operaciones fusionadas destructivas. La VPU lo
+    // lee del propio destino, así que basta comprobar que coinciden.
+    const auto *traits =
+        vector_engine::operationTraits(classification->operation);
+    if (traits && traits->readsDestination) {
+        panic_if(static_inst->numSrcRegs() < 3 ||
+                     static_inst->srcRegIdx(2).classValue() != VecRegClass ||
+                     static_inst->srcRegIdx(2).index() !=
+                         arithmetic.destination,
+                 "VPU multiply-add '%s' does not read its destination",
+                 static_inst->getName());
+    }
 
     if (auto *reg = std::get_if<RegIndex>(&arithmetic.secondOperand)) {
         panic_if(*reg >= 32, "VPU arithmetic second source is not an "

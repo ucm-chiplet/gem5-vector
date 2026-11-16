@@ -20,7 +20,9 @@ namespace gem5::vector_engine
 
 /**
  * Una instancia de ALU entera de 8/16/32/64 bits: suma, multiplicación de
- * bits bajos, división y resto con y sin signo, formas .vv y .vx.
+ * bits bajos, división y resto con y sin signo, mínimo y
+ * multiplicación-acumulación (vmacc, que también lee el destino previo).
+ * Formas .vv y .vx según la ficha de cada operación.
  *
  * Cada operación tiene su latencia e intervalo de iniciación (ciclos del
  * reloj VPU). Suma y multiplicación son segmentadas; división y resto usan
@@ -76,6 +78,7 @@ class Alu
     statistics::Scalar divideElements;
     statistics::Scalar remainderElements;
     statistics::Scalar minimumElements;
+    statistics::Scalar multiplyAddElements;
     statistics::Scalar capacityStalls;
     statistics::Scalar intervalStalls;
     ClockedObject &owner;

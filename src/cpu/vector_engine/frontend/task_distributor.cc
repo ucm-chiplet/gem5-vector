@@ -194,6 +194,11 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
         if (mappings.size() == 3) {
             fragment.secondVectorSourceRange = fragment_range;
         }
+        // El acumulador es vd: comparte el mapeo del destino, así que el
+        // corte por fronteras ya lo cubre y no añade otro mapeo.
+        if (operationTraits(arithmetic.operation)->readsDestination) {
+            fragment.accumulatorRange = fragment_range;
+        }
 
         state.fragments.push_back(FragmentState{std::move(fragment)});
         state.pendingByLane[lane].push_back(fragment_id);

@@ -21,6 +21,8 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
       parameters(parameters),
       lhsBuffers(this, "lhsBuffers", "held LHS operand queue entries"),
       rhsBuffers(this, "rhsBuffers", "held RHS operand queue entries"),
+      accBuffers(this, "accBuffers",
+                 "held accumulator (previous vd) operand queue entries"),
       resultBuffers(this, "resultBuffers", "reserved result buffers"),
       operandWaitCycles(this, "operandWaitCycles",
                         statistics::units::Cycle::get(),
@@ -37,11 +39,16 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
 ModuleStats &
 AraLane::UnitClassState::buffers(AccessRole role)
 {
-    if (role == AccessRole::Lhs) {
-        return lhsBuffers;
+    switch (role) {
+        case AccessRole::Lhs:
+            return lhsBuffers;
+        case AccessRole::Rhs:
+            return rhsBuffers;
+        case AccessRole::Acc:
+            return accBuffers;
+        default:
+            panic("Operand queue for a non-source role");
     }
-    panic_if(role != AccessRole::Rhs, "Operand queue for a non-source role");
-    return rhsBuffers;
 }
 
 AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
@@ -83,7 +90,7 @@ AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
     fatal_if(!wakeVrf || !sendCompletion,
              "AraLane requires VRF wakeup and completion endpoints");
     fatal_if(parameters.taskEntries > contexts.max_size() ||
-                 uint64_t{parameters.taskEntries} + 4 >
+                 uint64_t{parameters.taskEntries} + ReadStreamPorts >
                      std::vector<VrfRequestPort>().max_size(),
              "Lane context or port count exceeds host container capacity");
     fatal_if(parameters.alusPerLane > alus.max_size(),
@@ -130,14 +137,20 @@ AraLane::vrfPorts()
     // Lecturas: un puerto por flujo, con el nombre del peticionario de Ara
     // equivalente. Escrituras: un puerto por contexto.
     std::vector<VrfRequestPort> ports;
-    ports.reserve(contexts.size() + 4);
+    ports.reserve(contexts.size() + ReadStreamPorts);
     const std::array<std::pair<ExecutionClass, const char *>, 2> classes{
         {{ExecutionClass::IntegerAlu, "Alu"},
          {ExecutionClass::FloatingPoint, "Fpu"}}};
     for (const auto &[unit_class, prefix] : classes) {
         const auto unit = unit_class;
-        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
-            const char *suffix = role == AccessRole::Lhs ? "A" : "B";
+        for (const auto role : SourceRoleList) {
+            // A, B y C como los operandos de las colas de Ara.
+            const char *suffix = "A";
+            if (role == AccessRole::Rhs) {
+                suffix = "B";
+            } else if (role == AccessRole::Acc) {
+                suffix = "C";
+            }
             VrfRequestPort port;
             port.peek = [this, unit, role] { return peekStream(unit, role); };
             port.granted = [this, unit, role](const VrfAccessKey &key) {
@@ -230,6 +243,10 @@ AraLane::validateTask(const LaneTask &task) const
     panic_if(task.secondVectorSourceRange.has_value() !=
                  (second_source != nullptr),
              "Lane fragment has inconsistent second operand");
+    const bool reads_destination =
+        operationTraits(arithmetic.operation)->readsDestination;
+    panic_if(task.accumulatorRange.has_value() != reads_destination,
+             "Lane fragment has inconsistent accumulator operand");
 
     const auto element_bytes = VectorSupport::elementBytes(task.sewBits);
     const uint64_t offset =
@@ -240,9 +257,13 @@ AraLane::validateTask(const LaneTask &task) const
              "Lane fragment exceeds one word or its byte range overflows");
     const ByteRange expected{static_cast<uint32_t>(offset),
                              static_cast<uint32_t>(size)};
+    const bool second_matches =
+        !second_source || *task.secondVectorSourceRange == expected;
+    const bool accumulator_matches =
+        !reads_destination || *task.accumulatorRange == expected;
     panic_if(task.destinationRange != expected ||
-                 task.vectorSourceRange != expected ||
-                 (second_source && *task.secondVectorSourceRange != expected),
+                 task.vectorSourceRange != expected || !second_matches ||
+                 !accumulator_matches,
              "Lane byte ranges do not match their elements");
 
     // regCount describe el contenedor, no los bytes utilizables de un LMUL
@@ -272,9 +293,10 @@ AraLane::makeAccess(const LaneFragmentKey &fragment, AccessRole role,
                     LaneId lane, const VectorRegRef &reg,
                     const ByteRange &range)
 {
-    // Tres papeles por fragmento: el identificador se deriva de la clave
-    // del fragmento, sin contadores que reiniciar al cambiar de tarea.
-    constexpr VrfAccessId roles = 3;
+    // Cuatro papeles por fragmento (LHS, RHS, ACC y destino): el
+    // identificador se deriva de la clave del fragmento, sin contadores que
+    // reiniciar al cambiar de tarea.
+    constexpr VrfAccessId roles = 4;
     panic_if(fragment.fragmentId >= (InvalidVrfAccessId - roles) / roles,
              "Lane VRF access identifier is not representable");
     const auto access_id = static_cast<VrfAccessId>(
@@ -308,6 +330,15 @@ AraLane::acceptTask(const LaneTask &task)
     (*free)->admission = nextAdmission++;
     // validateTask ya comprobó la ficha; su clase fija buffers y unidad.
     (*free)->unit = operationTraits(task.arithmetic.operation)->execution;
+    // Un operando que el fragmento no usa se da por servido: su flujo lo
+    // salta y no ocupa entrada de la cola.
+    for (const auto role : SourceRoleList) {
+        if (!usesOperand(task, role)) {
+            const auto index = static_cast<std::size_t>(role);
+            (*free)->requested[index] = true;
+            (*free)->ready[index] = true;
+        }
+    }
     stats.accept(task.elements.elementCount, task.destinationRange.size);
     wakeup();
     return TransferResult::Accepted;
@@ -402,7 +433,12 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
                                   task.destinationRange.size);
         if (state.phase == Phase::Prepare) {
             // El bundle se crea al reservar el primer operando. LHS es vs2
-            // y RHS es vs1 o rs1, así que vd = lhs op rhs respeta RVV.
+            // y RHS es vs1 o rs1, así que vd = lhs op rhs respeta RVV. ACC
+            // sólo tiene espacio si la operación lee el destino previo.
+            ByteBuffer accumulator;
+            if (task.accumulatorRange) {
+                accumulator.resize(task.accumulatorRange->size);
+            }
             state.bundle = ExecutionBundle{
                 task.key,
                 task.arithmetic.operation,
@@ -415,7 +451,8 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
                 ByteBuffer(task.destinationRange.size),
                 task.fpContext,
                 targetByteOrder,
-                task.lmul};
+                task.lmul,
+                std::move(accumulator)};
             state.phase = Phase::Read;
         }
 
@@ -432,12 +469,16 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
                                         scalar, targetByteOrder);
                 }
                 state.ready[index] = true;
-                if (state.ready[0] && state.ready[1]) {
+                if (operandsReady(state)) {
                     state.phase = Phase::Execute;
                 }
                 continue;
             }
             range = *task.secondVectorSourceRange;
+        } else if (role == AccessRole::Acc) {
+            // El acumulador es el valor previo del propio destino.
+            source = &task.arithmetic.destination;
+            range = *task.accumulatorRange;
         }
         stream.offer = PendingVrfAccess{
             VrfReadRequest{makeAccess(task.key, role, laneId, *source, range)},
@@ -450,15 +491,45 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
 bool
 AraLane::operandsHeld(const LaneFragmentState &state) const
 {
-    return state.held[0] || state.held[1];
+    return std::any_of(state.held.begin(), state.held.end(),
+                       [](bool held) { return held; });
+}
+
+bool
+AraLane::usesOperand(const LaneTask &task, AccessRole role)
+{
+    // LHS y RHS existen siempre (RHS puede ser el escalar replicado); ACC
+    // sólo cuando la ficha lee el destino previo.
+    if (role == AccessRole::Acc) {
+        return task.accumulatorRange.has_value();
+    }
+    return true;
+}
+
+bool
+AraLane::operandsReady(const LaneFragmentState &state)
+{
+    return std::all_of(state.ready.begin(), state.ready.end(),
+                       [](bool ready) { return ready; });
+}
+
+bool
+AraLane::noReadsInFlight(const LaneFragmentState &state)
+{
+    return std::none_of(state.inFlight.begin(), state.inFlight.end(),
+                        [](const auto &key) { return key.has_value(); });
 }
 
 void
 AraLane::releaseOperands(LaneFragmentState &state)
 {
-    // La unidad ya copió los operandos: libera una entrada de cada flujo.
+    // La unidad ya copió los operandos: libera una entrada de cada flujo
+    // que el fragmento usa. Los operandos no usados no ocupan entrada.
     auto &pool = unitClass(state.unit);
-    for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+    for (const auto role : SourceRoleList) {
+        if (!usesOperand(state.task, role)) {
+            continue;
+        }
         const auto index = static_cast<std::size_t>(role);
         auto &stream = pool.streams[index];
         panic_if(!state.held[index] || !state.ready[index] || !stream.held,
@@ -518,6 +589,7 @@ AraLane::tryExecute(LaneFragmentState &state)
     // rather than keeping an unaccounted second operand buffer in each slot.
     ByteBuffer().swap(state.bundle.lhs);
     ByteBuffer().swap(state.bundle.rhs);
+    ByteBuffer().swap(state.bundle.accumulator);
 }
 
 void
@@ -530,7 +602,7 @@ AraLane::wakeup()
         });
     for (const auto unit :
          {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
-        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+        for (const auto role : SourceRoleList) {
             ready = ready || streamCanAdvance(unit, role);
         }
     }
@@ -550,7 +622,7 @@ AraLane::evaluate()
     // Cada flujo publica, como mucho, una lectura por ciclo.
     for (const auto unit :
          {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
-        for (const auto role : {AccessRole::Lhs, AccessRole::Rhs}) {
+        for (const auto role : SourceRoleList) {
             advanceStream(unit, role);
             // Espera de capacidad: hay fragmento que leer y la cola llena.
             auto &pool = unitClass(unit);
@@ -604,22 +676,26 @@ AraLane::recvVrfReadResponse(const ReadResponse &response)
             if (state.inFlight[index] != response.key) {
                 continue;
             }
-            const auto expected = index == 0
-                                      ? state.task.vectorSourceRange.size
-                                      : state.task.secondVectorSourceRange
-                                            ->size;
+            // Sólo hay lectura en vuelo de operandos que el fragmento usa,
+            // así que su rango existe.
+            const auto role = static_cast<AccessRole>(index);
+            uint32_t expected = state.task.vectorSourceRange.size;
+            ByteBuffer *target = &state.bundle.lhs;
+            if (role == AccessRole::Rhs) {
+                expected = state.task.secondVectorSourceRange->size;
+                target = &state.bundle.rhs;
+            } else if (role == AccessRole::Acc) {
+                expected = state.task.accumulatorRange->size;
+                target = &state.bundle.accumulator;
+            }
             panic_if(state.phase != Phase::Read || !state.requested[index] ||
                          state.ready[index] ||
                          response.data.size() != expected,
                      "Lane operand response has wrong phase or size");
-            if (index == 0) {
-                state.bundle.lhs = response.data;
-            } else {
-                state.bundle.rhs = response.data;
-            }
+            *target = response.data;
             state.inFlight[index].reset();
             state.ready[index] = true;
-            if (state.ready[0] && state.ready[1]) {
+            if (operandsReady(state)) {
                 state.phase = Phase::Execute;
             }
             wakeup();
@@ -648,8 +724,8 @@ AraLane::recvExecutionResult(const ExecutionResult &result)
                  result.byteOrder != targetByteOrder ||
                  result.emul != task.lmul || !validFpFlags(result.fpFlags) ||
                  (!task.fpContext && result.fpFlags != 0) || state.result ||
-                 operandsHeld(state) || state.writeback || !state.ready[0] ||
-                 !state.ready[1],
+                 operandsHeld(state) || state.writeback ||
+                 !operandsReady(state),
              "Lane result does not match its reserved fragment");
     // Transfer the retained result bytes into the persistent write request.
     // The metadata keeps flags; one output credit covers both until WriteAck.
@@ -696,7 +772,7 @@ AraLane::finish(std::size_t context)
     auto &state = contexts[context];
     panic_if(!state || state->phase != Phase::Finish || !state->result ||
                  operandsHeld(*state) || state->resultReserved ||
-                 state->writeback || state->inFlight[0] || state->inFlight[1],
+                 state->writeback || !noReadsInFlight(*state),
              "Cannot finish a lane fragment with pending obligations");
     const LaneCompletion completion{state->task.key,
                                     UnitCompletionStatus::Success,
