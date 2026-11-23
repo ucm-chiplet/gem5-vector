@@ -72,8 +72,11 @@ namespace gem5::vector_engine
  *   laneWordBytes bits de una palabra de v0: los bits de una palabra
  *   destino están siempre en una sola palabra de v0.
  * - Predicado: los bytes de v0 que contienen los bits de una palabra
- *   destino. Viajan sin reordenar, como TransferKind::Predicate, de la
- *   lane de v0 a la del destino; si coinciden, se entregan sin red.
+ *   destino. Viajan sin reordenar, como TransferKind::Predicate. Para la
+ *   aritmética van de la lane de v0 a la del destino, sin red si
+ *   coinciden. Para una slide (fase 3.2-B) van por un canal directo a
+ *   SlideUnit, otra unidad global, que reserva su recepción en el buffer
+ *   de ensamblado de la palabra destino.
  *
  * Recursos finitos y su ciclo de vida:
  *
@@ -88,7 +91,8 @@ namespace gem5::vector_engine
  * - La recepción la reserva la cola de predicados de la lane destino. Un
  *   predicado sin reserva se reintenta en el ciclo siguiente.
  *
- * Dependencias: con riesgos por rangos, una palabra de v0 sólo se lee
+ * Dependencias: si el comando está registrado en la disponibilidad por
+ * palabras (MaskTask::checkAvailability), una palabra de v0 sólo se lee
  * cuando ningún comando anterior tiene pendiente su escritura (RAW sobre
  * v0 resuelto por palabra, como el resto de operandos). Las esperas sólo
  * apuntan a comandos anteriores, que no dependen de esta unidad: la tarea
@@ -111,13 +115,18 @@ class MaskUnit
     using CompletionSender = std::function<void(const UnitCompletion &)>;
     // Cola de predicados de una lane, para las entregas sin red.
     using LocalReceiver = std::function<InterconnectReceiver &(LaneId)>;
+    // Receptor de una unidad global consumidora (SlideUnit), por el canal
+    // directo; recibe los mismos paquetes Predicate sin pasar por la red.
+    using UnitReceiver =
+        std::function<InterconnectReceiver &(VectorUnitClass)>;
 
     // availability puede estar vacía (sin riesgos por rangos).
     MaskUnit(ClockedObject &owner, const AddressMapper &mapper,
              const MaskParameters &parameters, VectorInterconnect &network,
              const std::vector<std::unique_ptr<WordAvailability>> &slices,
              ByteOrder target_byte_order, LocalReceiver local_receiver,
-             VrfWakeup wake_vrf, CompletionSender send_completion);
+             UnitReceiver unit_receiver, VrfWakeup wake_vrf,
+             CompletionSender send_completion);
     ~MaskUnit();
     MaskUnit(const MaskUnit &) = delete;
     MaskUnit &operator=(const MaskUnit &) = delete;
@@ -188,6 +197,7 @@ class MaskUnit
     statistics::Scalar v0Reads;
     statistics::Scalar predicatesLocal;
     statistics::Scalar predicatesRemote;
+    statistics::Scalar predicatesDirect;
     statistics::Scalar predicateBytes;
     statistics::Scalar predicateRetries;
     statistics::Scalar v0RangeWaitCycles;
@@ -198,6 +208,7 @@ class MaskUnit
     VectorInterconnect &network;
     const std::vector<std::unique_ptr<WordAvailability>> &slices;
     LocalReceiver localReceiver;
+    UnitReceiver unitReceiver;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     // De más antigua a más joven; sólo la primera avanza.

@@ -43,7 +43,8 @@ MaskUnit::MaskUnit(
     const MaskParameters &parameters, VectorInterconnect &network,
     const std::vector<std::unique_ptr<WordAvailability>> &slices,
     ByteOrder target_byte_order, LocalReceiver local_receiver,
-    VrfWakeup wake_vrf, CompletionSender send_completion)
+    UnitReceiver unit_receiver, VrfWakeup wake_vrf,
+    CompletionSender send_completion)
     : stats(&owner, "mask", "mask tasks"),
       v0Reads(&stats, "v0Reads", statistics::units::Count::get(),
               "v0 word reads granted by the VRF"),
@@ -54,6 +55,10 @@ MaskUnit::MaskUnit(
       predicatesRemote(&stats, "predicatesRemote",
                        statistics::units::Count::get(),
                        "Predicates accepted by the interconnect"),
+      predicatesDirect(&stats, "predicatesDirect",
+                       statistics::units::Count::get(),
+                       "Predicates delivered to a global unit (slides) by "
+                       "the direct channel"),
       predicateBytes(&stats, "predicateBytes", statistics::units::Byte::get(),
                      "v0 bytes carried by predicates, local and remote"),
       predicateRetries(&stats, "predicateRetries",
@@ -74,6 +79,7 @@ MaskUnit::MaskUnit(
       network(network),
       slices(slices),
       localReceiver(std::move(local_receiver)),
+      unitReceiver(std::move(unit_receiver)),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
       progressEvent([this] { evaluate(); }, owner.name() + ".mask", false,
@@ -82,7 +88,7 @@ MaskUnit::MaskUnit(
     fatal_if(!parameters.currentProfile(),
              "Mask unit requires positive VRF inputs, task entries and v0 "
              "buffers");
-    fatal_if(!localReceiver || !wakeVrf || !sendCompletion,
+    fatal_if(!localReceiver || !unitReceiver || !wakeVrf || !sendCompletion,
              "Mask unit requires local delivery, VRF and completion "
              "endpoints");
     fatal_if(network.capabilities().endpoints != mapper.geometry().numLanes,
@@ -121,6 +127,11 @@ MaskUnit::validateTask(const MaskTask &task) const
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Mask ||
                  unit.key.taskId != MaskTaskId || !config.masked,
              "Invalid mask task identity or unit");
+    panic_if(task.consumer != VectorUnitClass::Lanes &&
+                 task.consumer != VectorUnitClass::Slide,
+             "Mask task without a supported consumer");
+    panic_if(task.checkAvailability && slices.empty(),
+             "Mask task needs word availability that does not exist");
     panic_if(unit.elements.firstElement != config.vstart ||
                  unit.elements.end() != config.vl,
              "Mask task must cover the whole active range");
@@ -304,9 +315,9 @@ MaskUnit::publishReads(TaskState &state, std::vector<bool> &woken)
         }
         auto &word = state.words[state.nextRead];
         // RAW sobre v0 por palabra: un productor anterior aún escribe
-        // estos bytes. Sin riesgos por rangos no hay slices y el
-        // scoreboard ya ha esperado al productor completo.
-        if (!slices.empty() &&
+        // estos bytes. Si el comando no está registrado (sin riesgos por
+        // rangos, o una slide), el scoreboard ya esperó al productor.
+        if (state.task.checkAvailability &&
             !slices.at(word.mapping.laneId)->readable(command, word.mapping)) {
             ++v0RangeWaitCycles;
             break;
@@ -348,6 +359,19 @@ MaskUnit::deliver(TaskState &state, std::size_t index)
     packet.data.assign(first, first + destination.maskBytes.size);
     packet.byteEnable.assign(destination.maskBytes.size, 1);
 
+    // Slide: canal directo hacia la unidad global, sin red. Su receptor
+    // sólo acepta si la palabra destino ya tiene buffer de ensamblado.
+    if (state.task.consumer != VectorUnitClass::Lanes) {
+        auto &receiver = unitReceiver(state.task.consumer);
+        if (!receiver.reserveReception(
+                packet.key, packet.kind,
+                static_cast<uint32_t>(packet.data.size()))) {
+            return TransferResult::Retry;
+        }
+        receiver.receive(packet);
+        ++predicatesDirect;
+        return TransferResult::Accepted;
+    }
     if (packet.sourceLane != packet.destinationLane) {
         const auto result = network.send(packet);
         if (result == TransferResult::Accepted) {

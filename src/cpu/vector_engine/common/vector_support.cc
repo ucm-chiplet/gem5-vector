@@ -235,6 +235,11 @@ VectorSupport::checkStructure(const VectorCommand &command)
             slide->destination.firstReg == slide->vectorSource.firstReg) {
             return RejectionReason::InvalidRegisterGroup;
         }
+        // Misma regla de Vector Masking que en la aritmética: el destino
+        // de una slide enmascarada no puede solapar v0.
+        if (config.masked && slide->destination.firstReg == 0) {
+            return RejectionReason::InvalidRegisterGroup;
+        }
     } else {
         const auto &memory = std::get<MemoryCommand>(command.payload);
         // Primero revisar que los campos tienen sentido; después comprobar
@@ -308,12 +313,9 @@ VectorSupport::checkCommand(const VectorCommand &command, uint32_t vlen_bytes,
         }
     } else if (const auto *slide =
                    std::get_if<SlideCommand>(&command.payload)) {
-        // Slides enmascaradas: fase 3.2-B. Igual que en memoria, no se
-        // ejecutan como si todos los elementos estuvieran activos.
+        // Las slides enmascaradas se admiten desde la fase 3.2-B: SlideUnit
+        // recibe de MaskUnit los bits de cada palabra destino.
         const auto *traits = operationTraits(slide->operation);
-        if (config.masked) {
-            return RejectionReason::UnsupportedConfiguration;
-        }
         if (command.fpContext || !traits ||
             !traits->offloadsWidth(config.sewBits) ||
             !supportsSlide(*slide, config.sewBits)) {

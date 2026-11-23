@@ -89,11 +89,20 @@ struct SlideTask
 /**
  * AraSequencer la crea, junto a la tarea de la unidad, para un comando
  * enmascarado (fase 3.2). MaskUnit lee los bits [vstart, vl) de v0 y envía
- * a la lane de cada palabra de destinationRange los bits de sus elementos.
- * task.key usa MaskTaskId dentro del mismo CommandKey; task.unit es Mask.
- * destination y destinationRange son el grupo y los bytes que escribe la
- * operación enmascarada, con EEW destinationEewBits. Sólo hay consumidores
- * en las lanes: slides y memoria enmascaradas pertenecen a 3.2-B y 3.2-C.
+ * los bits de los elementos de cada palabra de destinationRange a quien la
+ * escribe. task.key usa MaskTaskId dentro del mismo CommandKey; task.unit
+ * es Mask. destination y destinationRange son el grupo y los bytes que
+ * escribe la operación enmascarada, con EEW destinationEewBits.
+ *
+ * consumer indica quién escribe el destino: Lanes (aritmética, 3.2-A),
+ * cuyos predicados viajan por la red a la cola de cada lane, o Slide
+ * (3.2-B), que los recibe por un canal directo, como la SLDU de Ara de la
+ * MASKU. La memoria enmascarada pertenece a 3.2-C.
+ *
+ * checkAvailability indica que el comando está registrado en la
+ * disponibilidad por palabras: MaskUnit espera entonces cada palabra de v0
+ * que escriba un comando anterior. Si no lo está, el scoreboard ya ha
+ * esperado a los productores de v0 completos.
  */
 struct MaskTask
 {
@@ -102,6 +111,8 @@ struct MaskTask
     VectorRegRef destination;
     ByteRange destinationRange;
     uint16_t destinationEewBits = 0;
+    VectorUnitClass consumer = VectorUnitClass::Invalid;
+    bool checkAvailability = false;
 };
 
 // La tarea de la unidad usa TaskId 0 y la de máscara este valor.

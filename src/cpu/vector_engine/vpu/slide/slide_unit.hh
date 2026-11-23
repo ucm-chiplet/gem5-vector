@@ -51,7 +51,7 @@ namespace gem5::vector_engine
 {
 
 /**
- * Ejecutor de vslide1up.vx y vslide1down.vx sin predicación (RVV 1.0,
+ * Ejecutor de vslide1up.vx y vslide1down.vx, con o sin máscara (RVV 1.0,
  * edición 20240411, Vector Slide Instructions). Es una unidad global, como
  * la SLDU de Ara, con un agente por lane: cada agente ofrece accesos a su
  * LRF y recibe los paquetes de la red dirigidos a esa lane. No es una SLDU
@@ -90,6 +90,19 @@ namespace gem5::vector_engine
  *
  * Las escrituras sólo habilitan los bytes de [vstart, vl): los elementos
  * anteriores y el tail se conservan, lo que también es válido con vta=1.
+ *
+ * Predicación (fase 3.2-B). En una slide enmascarada, el bit i de v0
+ * decide si se escribe el destino i, también el que recibe el escalar
+ * (0 en up, vl-1 en down); los inactivos conservan su valor, válido con
+ * mu y con ma. MaskUnit entrega los bits de cada palabra destino por un
+ * canal directo (predicateReceiver), sin red, como la MASKU de Ara a su
+ * SLDU. La recepción sólo se reserva en una palabra con buffer de
+ * ensamblado: no hace falta otro recurso. La escritura espera a su
+ * predicado y sólo habilita los bytes activos; una palabra sin activos se
+ * escribe sin bytes. Las fuentes se leen igual: la máscara se aplica al
+ * destino. Progreso: MaskUnit envía en orden de palabra y el ensamblado
+ * se reserva en ese mismo orden, así que la palabra más antigua sin
+ * escribir siempre puede recibir su predicado.
  * La tarea termina con el último WriteAck; recibir un paquete no completa
  * su escritura. Una sola tarea activa a la vez; otra recibe Retry.
  *
@@ -117,6 +130,8 @@ class SlideUnit
 
     // Copia la tarea si no hay otra activa; Accepted no indica finalización.
     TransferResult acceptTask(const SlideTask &task);
+    // Canal directo de MaskUnit para los predicados (fase 3.2-B).
+    InterconnectReceiver &predicateReceiver();
     // Entrada persistente input del LRF lane_id: ofrece el input-ésimo
     // acceso publicado y no concedido de esa lane.
     VrfRequestPort vrfPort(LaneId lane_id, uint32_t input);
@@ -147,6 +162,19 @@ class SlideUnit
       private:
         SlideUnit &unit;
         const LaneId lane;
+    };
+
+    /** Receptor de predicados de MaskUnit; reenvía a la unidad. */
+    class PredicateInput : public InterconnectReceiver
+    {
+      public:
+        explicit PredicateInput(SlideUnit &unit) : unit(unit) {}
+        bool reserveReception(TransferKey key, TransferKind kind,
+                              uint32_t bytes) override;
+        void receive(const InterconnectPacket &packet) override;
+
+      private:
+        SlideUnit &unit;
     };
 
     enum class AccessPhase
@@ -201,6 +229,11 @@ class SlideUnit
         // vd == vs2; deben estar leídas antes de publicar la escritura.
         std::size_t aliasFirst = 0;
         std::size_t aliasEnd = 0;
+        // Slide enmascarada: recepción reservada, predicado recibido y
+        // bytes de los elementos activos que habilita la escritura.
+        bool predicateReserved = false;
+        bool predicateReady = false;
+        ByteEnable writeEnable;
     };
     struct Piece
     {
@@ -253,6 +286,9 @@ class SlideUnit
     statistics::Scalar assemblyStalls;
     statistics::Scalar sourceBufferStalls;
     statistics::Scalar aliasWriteStalls;
+    statistics::Scalar predicatesReceived;
+    statistics::Scalar predicateWriteStalls;
+    statistics::Scalar inactiveElements;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const SlideParameters &parameters;
@@ -261,6 +297,7 @@ class SlideUnit
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     std::vector<std::unique_ptr<LaneReceiver>> receivers;
+    std::unique_ptr<PredicateInput> predicateInput;
     std::optional<TaskState> active;
     EventFunctionWrapper progressEvent;
 
@@ -284,6 +321,8 @@ class SlideUnit
     void releaseSourceIfDone(std::size_t source);
     bool reserveReception(LaneId lane, const TransferKey &key, uint32_t bytes);
     void receivePacket(LaneId lane, const InterconnectPacket &packet);
+    bool reservePredicate(const TransferKey &key, TransferKind kind);
+    void receivePredicate(const InterconnectPacket &packet);
     void evaluate();
     void finish();
 };

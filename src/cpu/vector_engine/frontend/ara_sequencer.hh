@@ -122,8 +122,9 @@ namespace gem5::vector_engine
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
  *
- * Un comando aritmético enmascarado (fase 3.2) tiene además una tarea de
- * MaskUnit (MaskTaskId) que reparte los bits de v0 a las lanes. Se envía
+ * Un comando aritmético (fase 3.2-A) o slide (3.2-B) enmascarado tiene
+ * además una tarea de MaskUnit (MaskTaskId) que reparte los bits de v0 a
+ * quien escribe su destino. Se envía
  * antes que la de las lanes del mismo comando y, como todas, en orden de
  * inicio; el comando se cierra cuando llegan ambas finalizaciones. La
  * dependencia de v0 está en el scoreboard como la de cualquier fuente.
@@ -266,7 +267,8 @@ class AraSequencer
 
     void evaluate();
     BackendTask makeTask(const VectorCommand &command) const;
-    // Tarea de MaskUnit de un comando enmascarado con rango no vacío.
+    // Tarea de MaskUnit de un comando enmascarado con rango no vacío;
+    // start() fija checkAvailability.
     MaskTask makeMaskTask(const BackendTask &task) const;
     static const UnitTask &taskOf(const detail::ActiveCommandState &state);
     static bool isMemory(const VectorCommand &command);

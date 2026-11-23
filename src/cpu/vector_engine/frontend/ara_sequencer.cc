@@ -268,18 +268,29 @@ AraSequencer::makeTask(const VectorCommand &command) const
 MaskTask
 AraSequencer::makeMaskTask(const BackendTask &task) const
 {
-    // Sólo la aritmética admite vm=0 (fase 3.2-A); slides y memoria
-    // enmascaradas se rechazan en la admisión hasta 3.2-B y 3.2-C.
-    const auto *arithmetic = std::get_if<ArithmeticTask>(&task);
-    panic_if(!arithmetic || !arithmetic->config.masked,
-             "Mask task for a command without lane predication");
+    // Aritmética (fase 3.2-A) y slides (3.2-B) admiten vm=0; la memoria
+    // enmascarada se rechaza en la admisión hasta 3.2-C. El destino usa
+    // SEW en ambas familias.
     MaskTask mask;
-    mask.task = UnitTask{TaskKey{arithmetic->task.key.command, MaskTaskId},
-                         VectorUnitClass::Mask, arithmetic->task.elements};
-    mask.config = arithmetic->config;
-    mask.destination = arithmetic->arithmetic.destination;
-    mask.destinationRange = arithmetic->destinationRange;
-    mask.destinationEewBits = arithmetic->config.sewBits;
+    const UnitTask *unit = nullptr;
+    if (const auto *arithmetic = std::get_if<ArithmeticTask>(&task)) {
+        unit = &arithmetic->task;
+        mask.config = arithmetic->config;
+        mask.destination = arithmetic->arithmetic.destination;
+        mask.destinationRange = arithmetic->destinationRange;
+        mask.consumer = VectorUnitClass::Lanes;
+    } else if (const auto *slide = std::get_if<SlideTask>(&task)) {
+        unit = &slide->task;
+        mask.config = slide->config;
+        mask.destination = slide->slide.destination;
+        mask.destinationRange = slide->destinationRange;
+        mask.consumer = VectorUnitClass::Slide;
+    }
+    panic_if(!unit || !mask.config.masked,
+             "Mask task for a command without predication support");
+    mask.task = UnitTask{TaskKey{unit->key.command, MaskTaskId},
+                         VectorUnitClass::Mask, unit->elements};
+    mask.destinationEewBits = mask.config.sewBits;
     return mask;
 }
 
@@ -478,6 +489,8 @@ AraSequencer::start(const VectorCommand &command)
     state.task = makeTask(command);
     if (command.config.masked) {
         state.maskTask = makeMaskTask(*state.task);
+        // Sólo un comando registrado espera v0 por palabra en MaskUnit.
+        state.maskTask->checkAvailability = registersRanges(command);
         ++maskedCommands;
     }
 }

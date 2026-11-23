@@ -94,6 +94,16 @@ SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
                        statistics::units::Count::get(),
                        "Complete destination words held until overlapping "
                        "source words were read (vd == vs2)"),
+      predicatesReceived(&stats, "predicatesReceived",
+                         statistics::units::Count::get(),
+                         "v0 predicates received for masked slides"),
+      predicateWriteStalls(&stats, "predicateWriteStalls",
+                           statistics::units::Count::get(),
+                           "Evaluations that found a complete masked "
+                           "destination word still without its predicate"),
+      inactiveElements(&stats, "inactiveElements",
+                       statistics::units::Count::get(),
+                       "Masked-off destination elements not written"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -116,6 +126,90 @@ SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
     for (LaneId lane = 0; lane < lanes; ++lane) {
         receivers.push_back(std::make_unique<LaneReceiver>(*this, lane));
     }
+    predicateInput = std::make_unique<PredicateInput>(*this);
+}
+
+InterconnectReceiver &
+SlideUnit::predicateReceiver()
+{
+    return *predicateInput;
+}
+
+bool
+SlideUnit::PredicateInput::reserveReception(TransferKey key, TransferKind kind,
+                                            uint32_t bytes)
+{
+    panic_if(!bytes, "Empty slide predicate");
+    return unit.reservePredicate(key, kind);
+}
+
+void
+SlideUnit::PredicateInput::receive(const InterconnectPacket &packet)
+{
+    unit.receivePredicate(packet);
+}
+
+bool
+SlideUnit::reservePredicate(const TransferKey &key, TransferKind kind)
+{
+    panic_if(kind != TransferKind::Predicate || !key.valid(),
+             "Slide predicate input got another transfer class");
+    // La slide puede no haber llegado aún (MaskUnit recibe su tarea
+    // antes): sin tarea activa de ese comando, la reserva no se hace.
+    if (!active || key.task.command != active->task.task.key.command) {
+        return false;
+    }
+    panic_if(!active->task.config.masked ||
+                 key.transferId >= active->destinations.size(),
+             "Slide predicate for an unknown destination word");
+    auto &word = active->destinations[key.transferId];
+    panic_if(word.predicateReserved,
+             "Duplicate predicate for a slide destination word");
+    // El buffer de ensamblado guarda también los bits de la palabra.
+    if (!word.allocated) {
+        return false;
+    }
+    word.predicateReserved = true;
+    return true;
+}
+
+void
+SlideUnit::receivePredicate(const InterconnectPacket &packet)
+{
+    panic_if(!active || packet.kind != TransferKind::Predicate ||
+                 packet.key.task.command != active->task.task.key.command ||
+                 packet.key.transferId >= active->destinations.size(),
+             "Slide predicate delivery for an unknown transfer");
+    const auto index = static_cast<std::size_t>(packet.key.transferId);
+    auto &word = active->destinations[index];
+    panic_if(!word.predicateReserved || word.predicateReady ||
+                 packet.destinationRange != word.access.range ||
+                 packet.data.size() != packet.sourceRange.size,
+             "Slide predicate does not match its reserved word");
+    // Un bit por elemento destino: el del elemento e es el bit
+    // e - 8 * sourceRange.offset de los bytes de v0 recibidos.
+    const auto eb = active->elementBytes;
+    const uint64_t first_bit = uint64_t{packet.sourceRange.offset} * 8;
+    word.writeEnable.assign(word.access.range.size, 0);
+    for (uint32_t offset = 0; offset < word.access.range.size; offset += eb) {
+        const uint64_t element = (word.access.range.offset + offset) / eb;
+        panic_if(element < first_bit ||
+                     (element - first_bit) / 8 >= packet.data.size(),
+                 "Slide predicate does not cover its word elements");
+        const uint64_t bit = element - first_bit;
+        if (!((packet.data[bit / 8] >> (bit % 8)) & 1)) {
+            ++inactiveElements;
+            continue;
+        }
+        std::fill_n(word.writeEnable.begin() + offset, eb, uint8_t{1});
+        if (active->scalarDestination && *active->scalarDestination == index &&
+            offset == active->scalarOffset) {
+            ++scalarInsertions;
+        }
+    }
+    word.predicateReady = true;
+    ++predicatesReceived;
+    wakeup();
 }
 
 SlideUnit::~SlideUnit()
@@ -152,8 +246,7 @@ SlideUnit::validateTask(const SlideTask &task) const
     const auto &slide = task.slide;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Slide,
              "Invalid slide task identity or unit");
-    // La admisión rechaza las slides enmascaradas hasta la fase 3.2-B.
-    panic_if(!VectorSupport::supportsConfiguration(config) || config.masked ||
+    panic_if(!VectorSupport::supportsConfiguration(config) ||
                  !VectorSupport::supportsSlide(slide, config.sewBits),
              "Unsupported configuration or operation in a slide task");
     // Una sola tarea cubre todo el rango activo: el escalar de down está en
@@ -406,11 +499,20 @@ SlideUnit::makeAccess(const TaskState &state, bool write,
     } else {
         range = state.sources[index].access.range;
     }
+    // Una escritura enmascarada habilita sólo los bytes de sus elementos
+    // activos (fase 3.2-B); el resto de accesos, todo su rango.
+    ByteEnable enable(range.size, 1);
+    if (write && state.task.config.masked) {
+        const auto &word = state.destinations[index];
+        panic_if(!word.predicateReady || word.writeEnable.size() != range.size,
+                 "Masked slide write without its predicate");
+        enable = word.writeEnable;
+    }
     return VrfAccess{
         VrfAccessKey{state.task.task.key,
                      VrfRequester{VrfRequesterKind::Slide, std::nullopt},
                      access_id},
-        reg, range, ByteEnable(range.size, 1)};
+        reg, range, std::move(enable)};
 }
 
 SlideUnit::WordAccess &
@@ -519,7 +621,10 @@ SlideUnit::allocateDestinations()
                                 state.scalarOffset / state.elementBytes,
                                 state.task.config.sewBits,
                                 state.task.slide.scalar, targetByteOrder);
-            ++scalarInsertions;
+            // Con máscara, sólo cuenta si su elemento resulta activo.
+            if (!state.task.config.masked) {
+                ++scalarInsertions;
+            }
         }
         ++state.nextAllocation;
         progress = true;
@@ -633,6 +738,11 @@ SlideUnit::publishWrites(std::vector<bool> &woken)
         }
         if (!aliasReady(word)) {
             ++aliasWriteStalls;
+            continue;
+        }
+        // Slide enmascarada: los bytes que se escriben dependen de v0.
+        if (state.task.config.masked && !word.predicateReady) {
+            ++predicateWriteStalls;
             continue;
         }
         publish(true, j, word.data, woken);

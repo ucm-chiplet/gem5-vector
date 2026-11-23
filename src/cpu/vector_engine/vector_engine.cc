@@ -506,6 +506,12 @@ VectorEngine::VectorEngine(const Params &params)
                      "VectorEngine received an invalid predicate lane");
             return lanes[lane_id]->predicateReceiver();
         },
+        // Canal directo hacia una unidad global consumidora (slides).
+        [this](VectorUnitClass unit) -> InterconnectReceiver & {
+            panic_if(unit != VectorUnitClass::Slide,
+                     "VectorEngine has no predicate input for that unit");
+            return slideUnit->predicateReceiver();
+        },
         [this](LaneId lane_id) {
             panic_if(lane_id >= registerFiles.size(),
                      "VectorEngine received an invalid VRF destination");
