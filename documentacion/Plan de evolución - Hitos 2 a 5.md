@@ -547,8 +547,12 @@ escalar, sólo documentado). La máscara viaja por `VectorInterconnect`
 con su propia clase de tráfico. La [3.2-A](<hito3/Fase 3.2-A - Unidad de máscaras y aritmética predicada.md>)
 , la [3.2-B](<hito3/Fase 3.2-B - Slides enmascaradas.md>) y la
 [3.2-C](<hito3/Fase 3.2-C - Memoria enmascarada.md>) están
-implementadas, compiladas y ejecutadas. 3.2-D sigue pendiente y la fase no
-está cerrada.
+implementadas, compiladas y ejecutadas: todas las instrucciones del hito 2
+admiten ya predicación. La
+[3.2-D](<hito3/Fase 3.2-D - Contrato del retorno escalar.md>) documenta
+el contrato del retorno escalar, sin código hasta la primera productora.
+El cierre de la fase queda pendiente de la evidencia que acuerde el
+equipo; las pruebas registradas son locales.
 
 ### Fase 3.3. Disponibilidad por rangos y chaining aritmético
 
