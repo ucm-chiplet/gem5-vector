@@ -185,12 +185,16 @@ class VlsuConfiguration:
     active_blocks son los bloques de una tarea en vuelo a la vez, desde su
     planificación hasta su cierre (fase 3.4-A); cada uno reserva su buffer
     de max_block_bytes. Con 1 se conserva el recorrido del hito 2.
+    task_entries son instrucciones de memoria aceptadas a la vez (fase
+    3.4-B); sus bloques se planifican en orden de programa y comparten
+    active_blocks. En 3.4-B sólo conviven cargas.
     """
 
     max_block_bytes: int = 64
     active_blocks: int = 1
     vrf_inputs_per_lane: int = 1
     predicate_entries: int = 0
+    task_entries: int = 1
 
 
 @dataclass(frozen=True)
@@ -352,6 +356,7 @@ class VpuConfiguration:
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
             "memory_predicate_entries": self.vlsu.predicate_entries,
+            "memory_task_entries": self.vlsu.task_entries,
             "address_bits": self.memory.address_bits,
             "memory_max_outstanding_packets": (
                 self.memory.max_outstanding_packets

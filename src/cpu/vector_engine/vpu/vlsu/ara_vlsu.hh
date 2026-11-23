@@ -41,10 +41,22 @@ namespace gem5::vector_engine
  * planMemoryBlock() a partir de las fronteras de línea y página que
  * proporciona el backend.
  *
+ * Varias instrucciones (fase 3.4-B). Acepta hasta taskEntries tareas de
+ * carga. Sus bloques se planifican en orden de programa, como en el addrgen
+ * de Ara: la tarea más antigua con elementos pendientes forma los suyos y
+ * las siguientes esperan; la capacidad de bloques es común. Los bloques de
+ * tareas distintas pueden estar en vuelo a la vez y las tareas pueden
+ * terminar en otro orden: una carga joven sólo traduce cuando las
+ * anteriores ya no pueden fallar por traducción. Los stores conviven con
+ * otras tareas desde la fase 3.4-C.
+ *
  * Faults. Si un bloque informa Fault, no se planifica ninguno más; los
  * anteriores terminan, los posteriores ya entregados vuelven Cancelled
  * del backend y los aún no entregados se descartan aquí sin efectos. La
- * tarea termina con el fault cuando sólo queda el bloque que falló.
+ * tarea termina con el fault cuando sólo queda el bloque que falló. Las
+ * tareas posteriores, y las que se acepten mientras ese fault siga
+ * abierto o lleguen marcadas por el sequencer, terminan con Cancelled
+ * tras recibir y descartar sus predicados.
  *
  * El propietario conecta los callbacks al backend, los LRF y el sequencer.
  * El backend copia los mensajes aceptados y puede responder dentro de la
@@ -119,7 +131,7 @@ class AraVLSU
     bool
     isIdle() const
     {
-        return !active && !progressEvent.scheduled();
+        return tasks.empty() && !progressEvent.scheduled();
     }
 
   private:
@@ -235,6 +247,8 @@ class AraVLSU
         // Bloques planificados y aún no cerrados, en orden de elementos.
         std::deque<BlockState> blocks;
         std::optional<FaultInfo> fault;
+        // Posterior a un fault (fase 3.4-B): no planifica ni tiene efectos.
+        bool cancelled = false;
         // Predicación: palabras del grupo de datos que enviará MaskUnit,
         // recibidas, reservadas y guardadas en orden creciente.
         uint32_t predicateWords = 0;
@@ -266,6 +280,8 @@ class AraVLSU
     statistics::Scalar predicateWaitCycles;
     statistics::Scalar predicateRetries;
     statistics::Scalar discardedPredicates;
+    statistics::Scalar cancelledTasks;
+    statistics::Scalar peakTasks;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const VlsuParameters &parameters;
@@ -274,7 +290,8 @@ class AraVLSU
     BoundaryQuery queryBoundaries;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
-    std::optional<TaskState> active;
+    // Tareas aceptadas, en orden de programa.
+    std::deque<TaskState> tasks;
     PredicateInput predicateInput;
     // Un solo evento evita duplicar reintentos y no depende de actividad CPU.
     EventFunctionWrapper progressEvent;
@@ -285,7 +302,12 @@ class AraVLSU
                                AccessPhase phase);
     void recvVrfGrant(const VrfAccessKey &key);
     void validateTask(const MemoryTask &task) const;
-    PrepareResult prepareBlock();
+    TaskState *findTask(CommandKey command);
+    std::size_t blocksInFlight() const;
+    std::size_t predicatesInUse() const;
+    // Tarea que forma bloques: la más antigua con elementos por planificar.
+    std::optional<std::size_t> planner() const;
+    PrepareResult prepareBlock(TaskState &state);
     bool predicatesCover(const TaskState &state, uint32_t first_byte,
                          uint32_t end_byte) const;
     bool elementActive(const TaskState &state, uint32_t element) const;
@@ -298,12 +320,14 @@ class AraVLSU
     bool stepBlock(BlockState &block);
     bool hasReadyWork() const;
     bool canPlan() const;
-    bool canFinish() const;
+    bool canFinish(const TaskState &state) const;
     void evaluate();
     void handleMemoryTransfer(BlockState &block, TransferResult result);
-    void cancelAfterFault();
+    void cancelAfterFault(TaskState &faulted);
+    void cancelBlock(BlockState &block);
     void closeBlock(const BlockState &block);
-    void finish();
+    // Construye la finalización; el llamante elimina la tarea y notifica.
+    UnitCompletion finish(TaskState &state);
 };
 
 } // namespace gem5::vector_engine

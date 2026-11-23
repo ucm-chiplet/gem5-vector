@@ -168,6 +168,17 @@ CommandQueue::front() const
     return state.commands.front();
 }
 
+std::vector<CommandKey>
+CommandQueue::pendingKeys() const
+{
+    std::vector<CommandKey> keys;
+    keys.reserve(state.commands.size());
+    for (const auto &command : state.commands) {
+        keys.push_back(command.command);
+    }
+    return keys;
+}
+
 void
 CommandQueue::markStarted(CommandKey command)
 {

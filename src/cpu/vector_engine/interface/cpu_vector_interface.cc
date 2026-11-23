@@ -136,6 +136,12 @@ CpuVectorInterface::completed(const VectorCompletion &completion)
     if (completion.status == CompletionStatus::Success) {
         panic_if(completion.fault || completion.finalVstart != 0,
                  "Invalid successful completion");
+    } else if (completion.status == CompletionStatus::Cancelled) {
+        // Fase 3.4-B: posterior a un fault de memoria anterior. No tiene
+        // efectos que aplicar: ni fault, ni flags, ni vstart propio.
+        panic_if(completion.fault || completion.finalVstart != 0 ||
+                     completion.fpFlags,
+                 "Invalid cancelled completion");
     } else {
         const auto *memory = std::get_if<MemoryCommand>(&command.payload);
         panic_if(

@@ -33,6 +33,10 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                     "Commands completed without creating a backend task"),
       maskedCommands(&stats, "maskedCommands", statistics::units::Count::get(),
                      "Masked commands started with a mask unit task"),
+      cancelledCommands(&stats, "cancelledCommands",
+                        statistics::units::Count::get(),
+                        "Commands closed without effects after an older "
+                        "memory fault"),
       overlappedStarts(&stats, "overlappedStarts",
                        statistics::units::Count::get(),
                        "Commands started while another command was active"),
@@ -147,6 +151,13 @@ bool
 AraSequencer::isMemory(const VectorCommand &command)
 {
     return std::holds_alternative<MemoryCommand>(command.payload);
+}
+
+bool
+AraSequencer::isStore(const VectorCommand &command)
+{
+    const auto *memory = std::get_if<MemoryCommand>(&command.payload);
+    return memory && memory->direction == MemoryDirection::Store;
 }
 
 bool
@@ -307,26 +318,30 @@ AraSequencer::blockersFor(const VectorCommand &command) const
 
     blockers.capacity = active.size() >= maxActiveCommands;
 
-    // La memoria actúa como barrera (diseño, sección 7.1): una carga o un
-    // store no se solapa con aritmética ni con otra instrucción de memoria.
+    // La memoria actúa como barrera frente a lo que no es memoria (diseño,
+    // sección 7.1): una carga o un store no se solapa con aritmética ni con
+    // slides; eso pertenece a la fase 3.5. Desde la 3.4-B varias cargas
+    // pueden estar activas a la vez: la VLSU las ordena y limita. Un store
+    // sigue empezando solo y nada empieza a su lado hasta la 3.4-C.
     // Un comando con vstart != 0 reanuda una instrucción interrumpida y se
-    // ejecuta aislado (sección 7). Ambas reglas se aplican en los dos
+    // ejecuta aislado (sección 7). Las reglas se aplican en los dos
     // sentidos: al comando que quiere iniciar y a los ya activos.
+    const bool memory = isMemory(command);
     for (const auto &state : active) {
-        if (isMemory(state.command)) {
+        const bool active_memory = isMemory(state.command);
+        const bool both_loads = memory && active_memory && !isStore(command) &&
+                                !isStore(state.command);
+        const bool mixed = memory != active_memory;
+        const bool any_memory = memory || active_memory;
+        if (mixed || (any_memory && !both_loads)) {
             blockers.memoryBarrier = true;
         }
         if (state.command.config.vstart != 0) {
             blockers.isolation = true;
         }
     }
-    if (!active.empty()) {
-        if (isMemory(command)) {
-            blockers.memoryBarrier = true;
-        }
-        if (command.config.vstart != 0) {
-            blockers.isolation = true;
-        }
+    if (!active.empty() && command.config.vstart != 0) {
+        blockers.isolation = true;
     }
 
     blockers.hazards = scoreboard.hazards(VectorScoreboard::footprint(command),
@@ -501,6 +516,60 @@ AraSequencer::start(const VectorCommand &command)
     }
 }
 
+void
+AraSequencer::startCancelled(const VectorCommand &command)
+{
+    cancelQueued.erase(command.command);
+    queue.markStarted(command.command);
+    noteOccupancyChange();
+    active.emplace_back();
+    auto &state = active.back();
+    state.command = command;
+    state.cancelled = true;
+    // No reservó registros: no hay nada que liberar en el scoreboard.
+    state.reserved = false;
+    state.completion =
+        UnitCompletion{TaskKey{command.command, TaskId{0}},
+                       UnitCompletionStatus::Cancelled, std::nullopt};
+}
+
+void
+AraSequencer::cancelYounger(std::size_t index)
+{
+    // Los activos posteriores son cargas (la barrera no deja convivir la
+    // memoria con otra cosa). Ninguno puede tener efectos: la VLSU traduce
+    // en orden y no traduce nada posterior a un fault.
+    for (std::size_t i = index + 1; i < active.size(); ++i) {
+        auto &state = active[i];
+        panic_if(!isMemory(state.command),
+                 "Non-memory command active after a memory fault");
+        if (state.completion || state.cancelled) {
+            continue;
+        }
+        state.cancelled = true;
+        if (state.task && state.taskAccepted) {
+            // La VLSU ya lo tiene: lo cancela ella y responde Cancelled.
+            continue;
+        }
+        if (state.maskTask && state.maskAccepted) {
+            // MaskUnit enviará sus predicados: la VLSU debe recibir la tarea
+            // para descartarlos, sin acceder a memoria ni al VRF.
+            std::get<MemoryTask>(*state.task).cancelled = true;
+            continue;
+        }
+        // Nada entregado todavía: se cierra aquí, sin tareas.
+        state.task.reset();
+        state.maskTask.reset();
+        state.completion =
+            UnitCompletion{TaskKey{state.command.command, TaskId{0}},
+                           UnitCompletionStatus::Cancelled, std::nullopt};
+    }
+    // Los que aún esperan en la cola se cerrarán sin empezar.
+    for (const auto &key : queue.pendingKeys()) {
+        cancelQueued.insert(key);
+    }
+}
+
 bool
 AraSequencer::sendPendingTasks()
 {
@@ -591,10 +660,16 @@ AraSequencer::evaluate()
     const auto head = queue.front();
     StartBlockers blockers;
     if (head && !finished) {
-        blockers = blockersFor(*head);
-        if (!blockers.any()) {
-            start(*head);
+        if (cancelQueued.count(head->command)) {
+            // Posterior a un fault: se cierra sin efectos ni bloqueos.
+            startCancelled(*head);
             started = true;
+        } else {
+            blockers = blockersFor(*head);
+            if (!blockers.any()) {
+                start(*head);
+                started = true;
+            }
         }
     }
     // Si hubo cierres, la cabeza no se evaluó y su espera sigue abierta con
@@ -659,6 +734,15 @@ AraSequencer::recvCompletion(const UnitCompletion &completion)
                      "Successful completion contains a fault");
             break;
 
+        case UnitCompletionStatus::Cancelled:
+            // Sólo la VLSU cancela, tras un fault de una tarea anterior. Su
+            // respuesta puede llegar antes de que aquí se cierre ese fault.
+            panic_if(task.unit != VectorUnitClass::Vlsu || completion.fault ||
+                         completion.fpFlags,
+                     "Unexpected cancelled task");
+            found->cancelled = true;
+            break;
+
         case UnitCompletionStatus::MemoryFault: {
             panic_if(task.unit != VectorUnitClass::Vlsu,
                      "Arithmetic task reported a memory fault");
@@ -697,7 +781,8 @@ AraSequencer::finish(std::size_t index)
     if (state.task) {
         panic_if(!state.taskAccepted, "Cannot finish before task completion");
     } else {
-        panic_if(state.command.config.vstart < state.command.config.vl,
+        panic_if(!state.cancelled &&
+                     state.command.config.vstart < state.command.config.vl,
                  "Nonempty command has no task");
     }
 
@@ -707,16 +792,24 @@ AraSequencer::finish(std::size_t index)
     completion.finalVstart = 0;
     completion.fpFlags = state.completion->fpFlags;
 
+    bool fault = false;
     if (state.completion->status == UnitCompletionStatus::MemoryFault) {
         completion.status = CompletionStatus::MemoryFault;
         completion.fault = state.completion->fault;
         completion.finalVstart = *completion.fault->elementIndex;
+        fault = true;
+    } else if (state.completion->status == UnitCompletionStatus::Cancelled) {
+        panic_if(!state.cancelled, "Cancelled task of a live command");
+        completion.status = CompletionStatus::Cancelled;
+        ++cancelledCommands;
     }
 
     // La unidad ya confirmó todos sus writebacks: los registros quedan
     // libres para los comandos posteriores, y sus palabras ya no tienen
-    // lecturas ni escrituras pendientes.
-    scoreboard.release(completion.command);
+    // lecturas ni escrituras pendientes. Un cancelado en cola no reservó.
+    if (state.reserved) {
+        scoreboard.release(completion.command);
+    }
     if (state.rangesOpen) {
         rangeChaining.close(completion.command);
     }
@@ -729,6 +822,11 @@ AraSequencer::finish(std::size_t index)
     queue.release(completion.command);
 
     noteOccupancyChange();
+    // Tras un fault, nada posterior puede tener efectos (fase 3.4-B). Se
+    // marca antes de eliminar la entrada: los índices siguen siendo válidos.
+    if (fault) {
+        cancelYounger(index);
+    }
     active.erase(active.begin() + index);
 }
 

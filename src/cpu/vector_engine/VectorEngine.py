@@ -180,6 +180,9 @@ class VectorEngine(ClockedObject):
     memory_active_blocks = Param.UInt32(
         1, "VLSU blocks in flight per task, from planning to close"
     )
+    memory_task_entries = Param.UInt32(
+        1, "Vector memory instructions accepted by the VLSU at once"
+    )
     memory_predicate_entries = Param.UInt32(
         0,
         "VLSU predicate entries for masked memory; zero resolves to the "

@@ -77,6 +77,11 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                           statistics::units::Count::get(),
                           "Predicates received after a memory fault and "
                           "discarded"),
+      cancelledTasks(&stats, "cancelledTasks", statistics::units::Count::get(),
+                     "Memory tasks closed without effects after an older "
+                     "fault"),
+      peakTasks(&stats, "peakTasks", statistics::units::Count::get(),
+                "Most memory tasks accepted at once"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -164,19 +169,32 @@ TransferResult
 AraVLSU::acceptTask(const MemoryTask &task)
 {
     // Retry no reserva recursos ni conserva referencias a la tarea recibida.
-    if (active) {
+    if (tasks.size() >= parameters.taskEntries) {
         ++stats.retries;
         return TransferResult::Retry;
     }
     validateTask(task);
+    for (const auto &state : tasks) {
+        panic_if(state.task.task.key == task.task.key,
+                 "Duplicate memory task in the VLSU");
+        // Hasta la fase 3.4-C sólo conviven cargas: el orden de un store
+        // frente a otros accesos aún no se comprueba entre instrucciones.
+        panic_if(state.task.memory.direction != MemoryDirection::Load ||
+                     task.memory.direction != MemoryDirection::Load,
+                 "Concurrent memory tasks must be loads until phase 3.4-C");
+    }
     // Las fronteras pertenecen al contexto y no cambian durante la tarea:
     // se consultan una vez, antes de formar el primer bloque.
     const auto boundaries = queryBoundaries(task.task.key.command.contextId);
     panic_if(!boundaries.valid(), "VLSU received invalid memory boundaries");
-    active.emplace();
-    active->task = task;
-    active->limits = {parameters.maxBlockBytes, boundaries, addressMask};
-    active->elementBytes =
+    tasks.emplace_back();
+    if (tasks.size() > peakTasks.value()) {
+        peakTasks = tasks.size();
+    }
+    auto &state = tasks.back();
+    state.task = task;
+    state.limits = {parameters.maxBlockBytes, boundaries, addressMask};
+    state.elementBytes =
         VectorSupport::elementBytes(task.memory.elementWidthBits);
     if (task.memory.direction == MemoryDirection::Load) {
         ++loadTasks;
@@ -184,16 +202,56 @@ AraVLSU::acceptTask(const MemoryTask &task)
         ++storeTasks;
     }
     stats.accept(task.task.elements.elementCount, task.dataRange.size);
-    active->nextElement = task.task.elements.firstElement;
+    state.nextElement = task.task.elements.firstElement;
     // MaskUnit envía un predicado por palabra del grupo de datos, con el
     // mismo corte del mapper que usa aquí.
     if (task.config.masked) {
         const auto words = mapper.map(task.memory.dataReg, task.dataRange,
                                       ByteEnable(task.dataRange.size, 1));
-        active->predicateWords = static_cast<uint32_t>(words.size());
+        state.predicateWords = static_cast<uint32_t>(words.size());
+    }
+    // Cancelada por el sequencer tras un fault anterior, o aceptada
+    // mientras otra tarea de la VLSU tiene un fault sin cerrar: no tendrá
+    // efectos. Sólo recibe y descarta sus predicados.
+    const bool older_fault =
+        std::any_of(tasks.begin(), std::prev(tasks.end()),
+                    [](const TaskState &older) { return older.fault; });
+    if (task.cancelled || older_fault) {
+        state.cancelled = true;
     }
     wakeup();
     return TransferResult::Accepted;
+}
+
+AraVLSU::TaskState *
+AraVLSU::findTask(CommandKey command)
+{
+    for (auto &state : tasks) {
+        if (state.task.task.key.command == command) {
+            return &state;
+        }
+    }
+    return nullptr;
+}
+
+std::size_t
+AraVLSU::blocksInFlight() const
+{
+    std::size_t count = 0;
+    for (const auto &state : tasks) {
+        count += state.blocks.size();
+    }
+    return count;
+}
+
+std::size_t
+AraVLSU::predicatesInUse() const
+{
+    std::size_t count = 0;
+    for (const auto &state : tasks) {
+        count += state.predicates.size() + state.predicatesReserved;
+    }
+    return count;
 }
 
 InterconnectReceiver &
@@ -223,19 +281,23 @@ AraVLSU::reservePredicate(const TransferKey &key, TransferKind kind)
              "VLSU predicate input got another transfer class");
     // MaskUnit recibe su tarea antes: la carga o el store pueden no haber
     // llegado todavía. Sin tarea de ese comando no se reserva nada.
-    if (!active || key.task.command != active->task.task.key.command) {
+    auto *found = findTask(key.task.command);
+    if (!found) {
         ++predicateRetries;
         return false;
     }
-    auto &state = *active;
+    auto &state = *found;
     panic_if(!state.task.config.masked ||
                  key.transferId !=
                      state.predicatesReceived + state.predicatesReserved ||
                  key.transferId >= state.predicateWords,
              "VLSU predicate out of order or for an unknown word");
-    // Tras un fault los predicados se aceptan y se descartan al recibirlos.
-    const auto in_use = state.predicates.size() + state.predicatesReserved;
-    if (!state.fault && in_use >= parameters.predicateEntries) {
+    // Tras un fault, o en una tarea cancelada, los predicados se aceptan y
+    // se descartan al recibirlos. La capacidad es común a todas las tareas:
+    // MaskUnit entrega en orden de comando y la tarea más antigua que
+    // planifica ya recibió todos los suyos antes que las siguientes.
+    const bool discard = state.fault || state.cancelled;
+    if (!discard && predicatesInUse() >= parameters.predicateEntries) {
         ++predicateRetries;
         return false;
     }
@@ -246,15 +308,15 @@ AraVLSU::reservePredicate(const TransferKey &key, TransferKind kind)
 void
 AraVLSU::receivePredicate(const InterconnectPacket &packet)
 {
-    panic_if(!active || packet.kind != TransferKind::Predicate ||
-                 packet.key.task.command != active->task.task.key.command ||
-                 !active->predicatesReserved ||
+    auto *found = findTask(packet.key.task.command);
+    panic_if(!found || packet.kind != TransferKind::Predicate ||
+                 !found->predicatesReserved ||
                  packet.data.size() != packet.sourceRange.size,
              "VLSU predicate delivery without its reservation");
-    auto &state = *active;
+    auto &state = *found;
     --state.predicatesReserved;
     ++state.predicatesReceived;
-    if (state.fault) {
+    if (state.fault || state.cancelled) {
         ++discardedPredicates;
         wakeup();
         return;
@@ -318,10 +380,10 @@ AraVLSU::releasePredicates(TaskState &state)
 }
 
 AraVLSU::PrepareResult
-AraVLSU::prepareBlock()
+AraVLSU::prepareBlock(TaskState &state)
 {
-    auto &state = *active;
-    panic_if(state.blocks.size() >= parameters.activeBlocks || state.fault ||
+    panic_if(blocksInFlight() >= parameters.activeBlocks || state.fault ||
+                 state.cancelled ||
                  state.nextElement >= state.task.task.elements.end() ||
                  state.nextRequestId == InvalidRequestId,
              "Invalid VLSU block progress or exhausted request identifiers");
@@ -514,30 +576,30 @@ AraVLSU::publishAccesses(BlockState &block, bool write)
 std::optional<VrfOffer>
 AraVLSU::peekOffer(LaneId lane_id, uint32_t input) const
 {
-    if (!active) {
-        return std::nullopt;
-    }
     // La entrada input muestra el input-ésimo acceso aún no concedido de
-    // esta lane, recorriendo los bloques en orden y cada uno en orden de
-    // bytes. Al conceder uno, los siguientes avanzan de entrada; la
-    // petición y su dirección en memoria no cambian.
+    // esta lane, recorriendo tareas y bloques en orden de programa y cada
+    // bloque en orden de bytes. Al conceder uno, los siguientes avanzan de
+    // entrada; la petición y su dirección en memoria no cambian.
     uint32_t seen = 0;
-    for (const auto &block : active->blocks) {
-        if (block.phase != Phase::GatherReads &&
-            block.phase != Phase::ScatterWrites) {
-            continue;
-        }
-        for (const auto &access : block.accesses) {
-            if (access.laneId != lane_id ||
-                access.phase != AccessPhase::Offered) {
+    for (const auto &state : tasks) {
+        for (const auto &block : state.blocks) {
+            if (block.phase != Phase::GatherReads &&
+                block.phase != Phase::ScatterWrites) {
                 continue;
             }
-            if (seen == input) {
-                panic_if(!access.request, "VLSU offer has no stable request");
-                return VrfOffer{&*access.request, access.eligibleAt,
-                                access.publishedAt};
+            for (const auto &access : block.accesses) {
+                if (access.laneId != lane_id ||
+                    access.phase != AccessPhase::Offered) {
+                    continue;
+                }
+                if (seen == input) {
+                    panic_if(!access.request,
+                             "VLSU offer has no stable request");
+                    return VrfOffer{&*access.request, access.eligibleAt,
+                                    access.publishedAt};
+                }
+                ++seen;
             }
-            ++seen;
         }
     }
     return std::nullopt;
@@ -556,10 +618,12 @@ AraVLSU::vrfPort(LaneId lane_id, uint32_t input)
 AraVLSU::BlockState &
 AraVLSU::blockOfAccess(const VrfAccessKey &key)
 {
-    panic_if(!active, "VLSU VRF event without a task");
+    auto *state = findTask(key.task.command);
+    panic_if(!state || state->task.task.key != key.task,
+             "VLSU VRF event without its task");
     // accessId es consecutivo dentro de cada bloque: su rango localiza el
     // bloque y la clave completa detecta respuestas ajenas o duplicadas.
-    for (auto &block : active->blocks) {
+    for (auto &block : state->blocks) {
         if (key.accessId >= block.firstAccessId &&
             key.accessId - block.firstAccessId < block.accesses.size()) {
             return block;
@@ -595,29 +659,48 @@ AraVLSU::recvVrfGrant(const VrfAccessKey &key)
     }
 }
 
-bool
-AraVLSU::canPlan() const
+std::optional<std::size_t>
+AraVLSU::planner() const
 {
-    return active && !active->fault &&
-           active->blocks.size() < parameters.activeBlocks &&
-           active->nextElement < active->task.task.elements.end();
+    // Generación de direcciones en orden de programa, como el addrgen de
+    // Ara: sólo la tarea más antigua con elementos por planificar forma
+    // bloques. Una con fault o cancelada no planifica, ni nada posterior.
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        const auto &state = tasks[i];
+        if (state.fault || state.cancelled) {
+            return std::nullopt;
+        }
+        if (state.nextElement < state.task.task.elements.end()) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 bool
-AraVLSU::canFinish() const
+AraVLSU::canPlan() const
 {
-    if (!active) {
+    return blocksInFlight() < parameters.activeBlocks && planner().has_value();
+}
+
+bool
+AraVLSU::canFinish(const TaskState &state) const
+{
+    // Todos los predicados que MaskUnit debía entregar han llegado (los de
+    // una tarea con fault o cancelada se descartan al recibirlos).
+    if (state.predicatesReceived != state.predicateWords) {
         return false;
     }
-    // Con fault: sólo queda el bloque que falló y ya llegaron todos los
-    // predicados que MaskUnit debía entregar (se descartan al recibirlos).
-    if (active->fault) {
-        return active->blocks.size() == 1 &&
-               active->blocks.front().phase == Phase::Faulted &&
-               active->predicatesReceived == active->predicateWords;
+    if (state.cancelled) {
+        return state.blocks.empty();
     }
-    return active->blocks.empty() &&
-           active->nextElement == active->task.task.elements.end();
+    // Con fault: sólo queda el bloque que falló.
+    if (state.fault) {
+        return state.blocks.size() == 1 &&
+               state.blocks.front().phase == Phase::Faulted;
+    }
+    return state.blocks.empty() &&
+           state.nextElement == state.task.task.elements.end();
 }
 
 bool
@@ -625,22 +708,24 @@ AraVLSU::hasReadyWork() const
 {
     // En GATHER, SCATTER y WAIT_MEMORY hay operaciones aceptadas: sólo sus
     // respuestas pueden avanzar el bloque. Sondear duplicaría sus efectos.
-    if (!active) {
-        return false;
-    }
-    for (const auto &block : active->blocks) {
-        switch (block.phase) {
-            case Phase::PublishReads:
-            case Phase::SendMemory:
-            case Phase::PublishWrites:
-            case Phase::NextBlock:
-            case Phase::Discard:
-                return true;
-            default:
-                break;
+    for (const auto &state : tasks) {
+        if (canFinish(state)) {
+            return true;
+        }
+        for (const auto &block : state.blocks) {
+            switch (block.phase) {
+                case Phase::PublishReads:
+                case Phase::SendMemory:
+                case Phase::PublishWrites:
+                case Phase::NextBlock:
+                case Phase::Discard:
+                    return true;
+                default:
+                    break;
+            }
         }
     }
-    return canPlan() || canFinish();
+    return canPlan();
 }
 
 void
@@ -699,46 +784,57 @@ AraVLSU::stepBlock(BlockState &block)
 void
 AraVLSU::evaluate()
 {
-    if (!active) {
-        return;
-    }
-    auto &state = *active;
     // La capacidad se mide al empezar el evento: un bloque que se cierra
     // en este evento deja su sitio al siguiente a partir del próximo, como
     // en el recorrido del hito 2 (cerrar y preparar en eventos distintos).
     const bool plan = canPlan();
 
-    // Avanzar cada bloque, en orden. Se cierran los terminados y se
-    // eliminan los descartados tras un fault. Tras un Retry del backend no
-    // se entrega ningún bloque posterior en este evento.
+    // Avanzar cada bloque, en orden de programa. Se cierran los terminados
+    // y se eliminan los descartados tras un fault. Tras un Retry del
+    // backend no se entrega ningún bloque posterior en este evento: el
+    // backend los traduce en el orden en que los recibe.
     bool send_allowed = true;
-    for (auto it = state.blocks.begin(); it != state.blocks.end();) {
-        auto &block = *it;
-        if (block.phase == Phase::NextBlock) {
-            closeBlock(block);
-            it = state.blocks.erase(it);
-            continue;
+    for (auto &state : tasks) {
+        for (auto it = state.blocks.begin(); it != state.blocks.end();) {
+            auto &block = *it;
+            if (block.phase == Phase::NextBlock) {
+                closeBlock(block);
+                it = state.blocks.erase(it);
+                continue;
+            }
+            if (block.phase == Phase::Discard) {
+                it = state.blocks.erase(it);
+                continue;
+            }
+            if (block.phase != Phase::SendMemory || send_allowed) {
+                send_allowed = stepBlock(block) && send_allowed;
+            }
+            ++it;
         }
-        if (block.phase == Phase::Discard) {
-            it = state.blocks.erase(it);
-            continue;
-        }
-        if (block.phase != Phase::SendMemory || send_allowed) {
-            send_allowed = stepBlock(block) && send_allowed;
-        }
-        ++it;
     }
 
-    if (canFinish()) {
-        finish();
-        return;
-    }
-    if (plan && canPlan()) {
-        // Sin activos, el bloque se salta: puede ser el último.
-        if (prepareBlock() == PrepareResult::Skipped && canFinish()) {
-            finish();
-            return;
+    // Cerrar las tareas terminadas, en cualquier orden: una carga puede
+    // terminar antes que otra anterior cuyos bloques ya no pueden fallar.
+    // Se sacan primero y se notifican después, porque un callback puede
+    // entregar otra tarea.
+    std::vector<UnitCompletion> completions;
+    for (auto it = tasks.begin(); it != tasks.end();) {
+        if (!canFinish(*it)) {
+            ++it;
+            continue;
         }
+        completions.push_back(finish(*it));
+        it = tasks.erase(it);
+    }
+    if (completions.empty() && plan) {
+        if (const auto index = planner(); index && canPlan()) {
+            // Sin activos, el bloque se salta; la tarea se cerrará en la
+            // próxima evaluación si era su último tramo.
+            prepareBlock(tasks[*index]);
+        }
+    }
+    for (const auto &completion : completions) {
+        sendCompletion(completion);
     }
     wakeup();
 }
@@ -792,14 +888,14 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
 {
     // La asociación se comprueba por clave completa y fase: con varios
     // bloques en vuelo, requestId localiza el bloque, nunca el orden.
-    panic_if(!active || response.taskKey != active->task.task.key,
+    auto *state = findTask(response.taskKey.command);
+    panic_if(!state || response.taskKey != state->task.task.key,
              "Unexpected VLSU memory response");
     auto found = std::find_if(
-        active->blocks.begin(), active->blocks.end(), [&](const auto &block) {
+        state->blocks.begin(), state->blocks.end(), [&](const auto &block) {
             return block.request.requestId == response.requestId;
         });
-    panic_if(found == active->blocks.end() ||
-                 found->phase != Phase::WaitMemory,
+    panic_if(found == state->blocks.end() || found->phase != Phase::WaitMemory,
              "VLSU memory response has wrong identity or phase");
     auto &block = *found;
     const auto &request = block.request;
@@ -836,22 +932,23 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                          !response.fault->elementIndex ||
                          *response.fault->elementIndex !=
                              request.elements.firstElement ||
-                         active->fault,
+                         state->fault || state->cancelled,
                      "Incomplete, mismatched or second memory fault");
             panic_if(*response.fault->address > addressMask ||
                          ((*response.fault->address - request.virtualAddress) &
                           addressMask) >= request.size,
                      "Memory fault address is outside the active block");
-            active->fault = response.fault;
+            state->fault = response.fault;
             // No se escribe una carga fallida ni se planifica otro bloque.
             // El sequencer usará este elementIndex como finalVstart.
             block.phase = Phase::Faulted;
-            cancelAfterFault();
+            cancelAfterFault(*state);
             break;
         case MemoryResponseStatus::Cancelled:
-            // Posterior a un fault: el backend no tradujo ni envió nada.
+            // Posterior a un fault, de esta tarea o de una anterior: el
+            // backend no tradujo ni envió nada.
             panic_if(!response.data.empty() || response.fault ||
-                         !active->fault,
+                         (!state->fault && !state->cancelled),
                      "Cancelled memory response without an older fault");
             block.phase = Phase::Discard;
             break;
@@ -862,34 +959,56 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
 }
 
 void
-AraVLSU::cancelAfterFault()
+AraVLSU::cancelAfterFault(TaskState &faulted)
 {
-    auto &state = *active;
     // Los predicados guardados ya no se usan; los que falten se descartarán
     // al llegar.
-    state.predicates.clear();
+    faulted.predicates.clear();
     // Los bloques posteriores al que falló no producen efectos. Los que el
     // backend ya aceptó volverán como Cancelled; los demás se eliminan aquí
     // en cuanto no tengan lecturas del VRF pendientes. Un bloque anterior
     // no puede ser posterior en elementos: se entregan en orden.
     bool after = false;
-    for (auto &block : state.blocks) {
+    for (auto &block : faulted.blocks) {
         if (block.phase == Phase::Faulted) {
             after = true;
             continue;
         }
-        if (!after) {
+        if (after) {
+            cancelBlock(block);
+        }
+    }
+    // Las tareas posteriores tampoco (fase 3.4-B): ninguna ha traducido
+    // nada, porque el backend traduce en orden y no traduce nada posterior
+    // a un fault. Terminan como Cancelled.
+    bool younger = false;
+    for (auto &state : tasks) {
+        if (&state == &faulted) {
+            younger = true;
             continue;
         }
-        panic_if(block.phase == Phase::PublishWrites ||
-                     block.phase == Phase::ScatterWrites ||
-                     block.phase == Phase::NextBlock,
-                 "A block after a memory fault already has effects");
-        block.cancelled = true;
-        if (block.phase == Phase::PublishReads ||
-            block.phase == Phase::SendMemory) {
-            block.phase = Phase::Discard;
+        if (!younger || state.cancelled) {
+            continue;
         }
+        state.cancelled = true;
+        state.predicates.clear();
+        for (auto &block : state.blocks) {
+            cancelBlock(block);
+        }
+    }
+}
+
+void
+AraVLSU::cancelBlock(BlockState &block)
+{
+    panic_if(block.phase == Phase::PublishWrites ||
+                 block.phase == Phase::ScatterWrites ||
+                 block.phase == Phase::NextBlock,
+             "A block after a memory fault already has effects");
+    block.cancelled = true;
+    if (block.phase == Phase::PublishReads ||
+        block.phase == Phase::SendMemory) {
+        block.phase = Phase::Discard;
     }
 }
 
@@ -910,24 +1029,27 @@ AraVLSU::closeBlock(const BlockState &block)
     }
 }
 
-void
-AraVLSU::finish()
+UnitCompletion
+AraVLSU::finish(TaskState &state)
 {
-    panic_if(!canFinish(), "Cannot finish a VLSU task with unfinished blocks");
-    panic_if(active->predicatesReceived != active->predicateWords ||
-                 active->predicatesReserved ||
-                 (!active->fault && !active->predicates.empty()),
+    panic_if(!canFinish(state),
+             "Cannot finish a VLSU task with unfinished blocks");
+    panic_if(state.predicatesReserved || (!state.fault && !state.cancelled &&
+                                          !state.predicates.empty()),
              "Cannot finish a VLSU task with pending predicates");
-    const UnitCompletion completion{active->task.task.key,
-                                    active->fault
-                                        ? UnitCompletionStatus::MemoryFault
-                                        : UnitCompletionStatus::Success,
-                                    active->fault};
-    // Construir la finalización antes de liberar el estado. Al liberar la
-    // capacidad antes del callback se permite admitir una nueva tarea en él.
-    stats.complete(active->fault.has_value());
-    active.reset();
-    sendCompletion(completion);
+    auto status = UnitCompletionStatus::Success;
+    std::optional<FaultInfo> fault;
+    if (state.cancelled) {
+        status = UnitCompletionStatus::Cancelled;
+        ++cancelledTasks;
+    } else if (state.fault) {
+        status = UnitCompletionStatus::MemoryFault;
+        fault = state.fault;
+    }
+    // El propietario elimina la tarea antes de notificar: al liberar la
+    // capacidad antes del callback se permite admitir otra en él.
+    stats.complete(status != UnitCompletionStatus::Success);
+    return UnitCompletion{state.task.task.key, status, fault};
 }
 
 } // namespace gem5::vector_engine

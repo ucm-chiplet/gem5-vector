@@ -69,6 +69,11 @@ struct MemoryTask
     ByteRange dataRange;
     Addr pc = 0;
     RequestorID requestorId = Request::invldRequestorId;
+    // El sequencer la cancela tras un fault de un comando anterior, pero
+    // su tarea de máscara ya está en MaskUnit (fase 3.4-B): la VLSU no
+    // accede a memoria ni al VRF; sólo recibe y descarta sus predicados
+    // y termina con Cancelled.
+    bool cancelled = false;
 };
 
 /**

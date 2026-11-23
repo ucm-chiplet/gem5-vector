@@ -39,11 +39,16 @@
 namespace gem5::vector_engine
 {
 
-/** AraSequencer distingue una tarea terminada de un fallo de memoria. */
+/**
+ * AraSequencer distingue una tarea terminada de un fallo de memoria.
+ * Cancelled (fase 3.4-B) cierra sin efectos una tarea de memoria más joven
+ * que otra que ha fallado: no se tradujo ni se escribió nada suyo.
+ */
 enum class UnitCompletionStatus : uint8_t
 {
     Success,
     MemoryFault,
+    Cancelled,
 };
 
 /**

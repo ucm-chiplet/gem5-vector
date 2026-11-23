@@ -160,7 +160,8 @@ VectorEngine::makeConfiguration(const Params &params)
     config.vrfArbitration.maxWait = params.vrf_arbitration_max_wait;
     config.vlsu = {params.memory_max_block_bytes, params.memory_active_blocks,
                    params.memory_vrf_inputs_per_lane,
-                   params.memory_predicate_entries};
+                   params.memory_predicate_entries,
+                   params.memory_task_entries};
     // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
     // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
     // sus predicados a la vez. Cero se resuelve a ese mínimo.
@@ -267,7 +268,8 @@ VectorEngine::makeConfiguration(const Params &params)
     // Fase 3.4-A: varios bloques activos y paquetes en vuelo. El backend
     // acepta tantos bloques lógicos como la VLSU puede tener activos.
     fatal_if(!config.memory.maxOutstandingPackets ||
-                 !config.vlsu.activeBlocks || !config.vlsu.vrfInputsPerLane,
+                 !config.vlsu.activeBlocks || !config.vlsu.vrfInputsPerLane ||
+                 !config.vlsu.taskEntries,
              "Memory profile requires positive blocks, packets and VLSU VRF "
              "inputs");
     config.memory.transactionEntries = config.vlsu.activeBlocks;

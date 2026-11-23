@@ -132,6 +132,11 @@ class CommandQueue : public VpuCommandEndpoint
     // capacidad ni inicia ejecución.
     std::optional<VectorCommand> front() const;
 
+    // Claves de los aceptados que aún no han empezado, en orden de
+    // dispatch. El sequencer las usa para cancelar los posteriores a un
+    // fault (fase 3.4-B); consultar no cambia la cola.
+    std::vector<CommandKey> pendingKeys() const;
+
     // El sequencer saca la cabeza de pendientes al iniciarla. Conserva su
     // crédito hasta release(); command debe coincidir con la cabeza.
     void markStarted(CommandKey command);

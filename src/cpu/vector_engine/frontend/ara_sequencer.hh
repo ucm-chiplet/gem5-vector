@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <variant>
 #include <vector>
 
@@ -77,6 +78,11 @@ struct ActiveCommandState
     bool maskAccepted = false;
     std::optional<UnitCompletion> maskCompletion;
 
+    // Fase 3.4-B: posterior a un fault de memoria. Sin reserva en el
+    // scoreboard si se canceló antes de empezar (estaba en la cola).
+    bool cancelled = false;
+    bool reserved = true;
+
     // Todas las finalizaciones esperadas han llegado.
     bool
     completed() const
@@ -98,8 +104,9 @@ namespace gem5::vector_engine
  * se comprueban, en este orden de diagnóstico no excluyente:
  *
  * - capacidad: hay menos de max_active_commands activos;
- * - barrera de memoria: una carga o store sólo empieza sin otros activos,
- *   y nada empieza mientras haya una carga o store activa;
+ * - barrera de memoria: la memoria no convive con aritmética ni slides.
+ *   Desde la fase 3.4-B varias cargas pueden estar activas a la vez (la
+ *   VLSU limita cuántas acepta); un store sigue empezando solo hasta 3.4-C;
  * - aislamiento: un comando con vstart != 0 se ejecuta solo;
  * - dependencias: VectorScoreboard no detecta RAW, WAR ni WAW con los
  *   comandos activos (todos anteriores, porque el inicio es en orden).
@@ -121,6 +128,14 @@ namespace gem5::vector_engine
  *
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
+ *
+ * Fault de memoria (fase 3.4-B). Al cerrar un comando con MemoryFault, los
+ * posteriores no deben tener efectos: Minor los descartará al tomar el
+ * trap. Los activos cuya tarea ya aceptó la VLSU los cancela ella; los que
+ * aún no la entregaron se cierran aquí (o se entregan marcados como
+ * cancelados si su tarea de máscara ya está en MaskUnit, para que la VLSU
+ * descarte sus predicados); los que esperan en la cola se cierran sin
+ * empezar. Todos terminan con CompletionStatus::Cancelled.
  *
  * Un comando aritmético (fase 3.2-A), slide (3.2-B) o de memoria (3.2-C)
  * enmascarado tiene además una tarea de MaskUnit (MaskTaskId) que reparte
@@ -232,6 +247,7 @@ class AraSequencer
     statistics::Scalar slideCommands;
     statistics::Scalar emptyCommands;
     statistics::Scalar maskedCommands;
+    statistics::Scalar cancelledCommands;
     statistics::Scalar overlappedStarts;
     statistics::Scalar chainedStarts;
     statistics::Scalar rangeWarStarts;
@@ -262,6 +278,8 @@ class AraSequencer
     std::vector<detail::ActiveCommandState> active;
     VectorScoreboard scoreboard;
     std::optional<HeadWait> headWait;
+    // Comandos de la cola posteriores a un fault: se cierran sin empezar.
+    std::set<CommandKey> cancelQueued;
     Tick lastOccupancyChange = 0;
     EventFunctionWrapper progressEvent;
 
@@ -291,6 +309,11 @@ class AraSequencer
     void flushOpenIntervals();
     void restartOpenIntervals();
     void start(const VectorCommand &command);
+    // Inicia sin efectos un comando de la cola posterior a un fault.
+    void startCancelled(const VectorCommand &command);
+    // Cancela los posteriores a active[index], que acaba de fallar.
+    void cancelYounger(std::size_t index);
+    static bool isStore(const VectorCommand &command);
     bool sendPendingTasks();
     bool finishCompleted();
     void finish(std::size_t index);
