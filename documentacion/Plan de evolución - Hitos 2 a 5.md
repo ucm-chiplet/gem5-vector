@@ -674,6 +674,32 @@ memorias de primer nivel. El reparto por direcciones asigna cada byte a un
 único puerto, de modo que se conservan las reglas de orden y alias de esta
 fase. La configuración de referencia puede seguir usando un solo puerto.
 
+**Decisiones y estado (23 de noviembre de 2026).**
+
+- **Paquetes:**
+  - 3.4-A: varios bloques y paquetes de una instrucción;
+  - 3.4-B: varias cargas en vuelo, con cancelación de las más jóvenes
+    tras un fault;
+  - 3.4-C: stores, con datos separados del permiso para escribir y
+    comparación de rangos físicos.
+- **Varios puertos:** la preparación se aplaza junto con el resto de lo
+  relativo a T1–T3; por ahora se trabaja sobre Ara. El párrafo anterior
+  sigue siendo el objetivo, sin paquete asignado.
+- **Faults:** los de traducción son precisos porque la traducción va en
+  orden. Un error de acceso tardío con bloques posteriores ya enviados
+  detiene la simulación con un `panic` explícito, que la 3.5 debe
+  sustituir.
+- **Capacidades:** `vlsu.active_blocks`, `memory.max_outstanding_packets`
+  y las que añadan B y C quedan a 1 por defecto hasta el final de la
+  fase 3, que fijará los nuevos valores.
+- **Minor:** no se modifica en esta fase. Sus tareas están en
+  [Pendientes de Minor - Fase 3.4](<hito3/Pendientes de Minor - Fase 3.4.md>);
+  sin ellas, la concurrencia entre instrucciones de B y C no se puede
+  ejecutar desde el programa.
+
+La [3.4-A](<hito3/Fase 3.4-A - Varios bloques y paquetes en vuelo.md>)
+está implementada, compilada y ejecutada.
+
 ### Fase 3.5. Integrar memoria, chaining y faults precisos
 
 Unir carga--cálculo--store con disponibilidad por rangos. Antes de habilitar
@@ -704,6 +730,12 @@ memoria, conservando el orden de las versiones del VRF y la precisión de
 faults. No basta relajar la dependencia si un escritor joven puede destruir
 un resultado que debe seguir disponible al fallar una carga anterior.
 Esta integración es parte del cierre del hito 3, no soporte ya disponible.
+
+Tarea registrada en la 3.4 (23 de noviembre de 2026): el backend de
+memoria detiene con un `panic` explícito un error de acceso tardío
+(`isError`) cuando un bloque posterior ya ha llegado a memoria. Esta fase
+debe sustituirlo por el mecanismo de retención o recuperación que elija,
+y definir cómo lo ve Minor si la instrucción ya se retiró.
 
 La política de arbitraje del VRF de 3.3 se amplía a los peticionarios de la
 VLSU. Con memoria y cálculo solapados, las escrituras de cargas y las
