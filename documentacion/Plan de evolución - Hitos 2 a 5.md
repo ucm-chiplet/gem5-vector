@@ -540,6 +540,14 @@ inactivos es válido con ambas opciones; no se añade una obligación de
 sobrescribirlos al seleccionar `ma`. Las operaciones que producen máscaras
 en 4--5 aplican su regla particular de tail agnostic.
 
+**Estado (23 de noviembre de 2026).** Propuesta aprobada en cuatro
+paquetes: 3.2-A (unidad de máscaras y aritmética), 3.2-B (slides),
+3.2-C (memoria con byte enable por bloque) y 3.2-D (contrato del retorno
+escalar, sólo documentado). La máscara viaja por `VectorInterconnect`
+con su propia clase de tráfico. La [3.2-A](<hito3/Fase 3.2-A - Unidad de máscaras y aritmética predicada.md>)
+está implementada, compilada y ejecutada. Los demás paquetes siguen
+pendientes y la fase no está cerrada.
+
 ### Fase 3.3. Disponibilidad por rangos y chaining aritmético
 
 Sustituir la espera RAW de todo el productor por disponibilidad de sus
