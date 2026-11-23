@@ -1,8 +1,9 @@
 # Cadenas productor--consumidor
 
-Micro-kernel del criterio 2 del [hito 2][cierre]: un consumidor no
-empieza con resultados parciales. Cuatro cadenas RAW entre unidades de
-latencia distinta, con SEW 32 y m1:
+Micro-kernel del criterio 2 del [hito 2][cierre]: un consumidor no lee
+resultados que su productor todavía no ha escrito. Sin chaining, eso
+significa que no empieza hasta que su productor termina. Cuatro cadenas
+RAW entre unidades de latencia distinta, con SEW 32 y m1:
 
 | Cadena | Productor | Consumidor |
 | --- | --- | --- |
@@ -18,20 +19,41 @@ Con 60 elementos y VLMAX 8 hay 8 tiras, la última parcial.
 
 ## Comprobación
 
-En offload, `run.py` activa la traza `VectorTimeline` (despacho, inicio en
-el secuenciador y fin de cada comando) y sube la ventana de Minor a 4
-(`--minor-vector-window=4`), para que el consumidor espere en la VPU y no
-en Minor. [`check_timeline.py`](check_timeline.py):
+En offload, `run.py` activa las trazas `VectorTimeline` (despacho, inicio
+en el secuenciador y fin de cada comando) y `VrfArbitration` (cada acceso
+concedido a cada banco del VRF, con su palabra y su comando). También sube
+la ventana de Minor a 4 (`--minor-vector-window=4`), para que el
+consumidor espere en la VPU y no en Minor.
+[`check_timeline.py`](check_timeline.py) busca, para cada comando y cada
+registro fuente, el último comando anterior que lo escribió, y aplica:
 
-- Para cada comando busca, por cada registro fuente, el último comando
-  anterior que lo escribió, y exige que el consumidor se inicie en el
-  mismo tick o después de que el productor complete. Comprueba todas las
-  dependencias RAW, también las de cargas y stores, y exige que aparezcan
-  las cuatro cadenas de la tabla.
-- Exige que alguna `vadd.vv` de control se inicie antes de que termine
-  su `vdiv.vv`. Así se comprueba que la traza muestra solapamiento
-  cuando las dependencias lo permiten: sin él, no ver solapamiento en las
-  cadenas no probaría nada.
+- **Regla por palabra, siempre.** Cada lectura concedida al consumidor
+  sobre una palabra del registro es posterior a la última escritura
+  concedida al productor sobre esa palabra. Un banco aplica sus accesos
+  en orden de concesión, así que el consumidor lee el valor nuevo. Es una
+  comprobación independiente del mecanismo que lo consigue.
+- **Regla por comando.** El consumidor se inicia en el mismo tick o
+  después de que el productor complete. Sin chaining se exige a todas las
+  dependencias RAW, también las de cargas y stores. Con chaining por
+  rangos (`--config-arg=--vpu-range-chaining`, fase 3.3-A del hito 3;
+  se detecta en el `config.ini` de la ejecución) sólo a las que tienen
+  una slide, una carga o un store, que siguen siendo conservadoras.
+- **WAR**, con las reglas simétricas: por palabra, siempre, cada
+  escritura concedida a un escritor es posterior a la última lectura
+  concedida a un lector anterior sobre esa palabra; por comando, el
+  escritor no empieza antes de que termine el lector, salvo con WAR por
+  rangos (`--config-arg=--vpu-range-war`, fase 3.3-B) entre dos
+  instrucciones aritméticas.
+- Exige que aparezcan las cuatro cadenas de la tabla.
+
+Controles, para que no ver una violación sea concluyente:
+
+- Alguna `vadd.vv` de control se inicia antes de que termine su
+  `vdiv.vv`: la traza muestra solapamiento cuando las dependencias lo
+  permiten.
+- La regla por palabra comprueba al menos una lectura.
+- Con chaining, alguna cadena aritmética empieza antes de que termine su
+  productor.
 
 El resultado queda en `results/<fecha>/offload/timeline-check.txt`. El
 script también se puede usar por separado:
@@ -51,6 +73,7 @@ el inicio en el secuenciador.
 python3 benchmarks/dependencies/run.py --help
 python3 benchmarks/dependencies/run.py             # ambos modos
 python3 benchmarks/dependencies/run.py --elements 100 -v
+python3 benchmarks/dependencies/run.py --config-arg=--vpu-range-chaining
 ```
 
 En offload exige además productos FP32, divisiones, mínimos y slides en

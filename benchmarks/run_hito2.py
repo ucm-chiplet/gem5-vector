@@ -54,12 +54,19 @@ por Git): un directorio por caso con los resultados de su run.py, su
 salida en <caso>.log y un summary.md con la tabla de todos los casos.
 Devuelve 0 sólo si todos los casos pasan.
 
+--config-arg pasa una opción de riscv_vpu.py a todos los casos, en
+offload, además de las fijas de cada caso; por ejemplo, la regresión con
+chaining por rangos (fase 3.3-A del hito 3). --results-tag añade una
+etiqueta al nombre del directorio para distinguir esas ejecuciones.
+
 Uso:
   python3 benchmarks/run_hito2.py                 # todos, uno tras otro
   python3 benchmarks/run_hito2.py -j 4            # cuatro casos a la vez
   python3 benchmarks/run_hito2.py -v              # salida detallada
   python3 benchmarks/run_hito2.py --only widths --only muldiv
   python3 benchmarks/run_hito2.py --mode offload --list
+  python3 benchmarks/run_hito2.py -j 8 --config-arg=--vpu-range-chaining \
+      --results-tag=chaining
 """
 
 import argparse
@@ -177,6 +184,7 @@ def run_case(case, args, out_dir):
         sys.executable,
         str(BENCHMARKS / script),
         *extra,
+        *(f"--config-arg={option}" for option in args.config_arg),
         f"--mode={args.mode}",
         f"--gem5={args.gem5}",
         f"--timeout={args.timeout}",
@@ -227,6 +235,9 @@ def write_summary(results, args, out_dir):
         "",
         f"Commit `{vpu_bench.git_commit()}`, modo `{args.mode}`.",
         "",
+        "Opciones de la VPU añadidas a todos los casos: "
+        f"`{' '.join(args.config_arg) or 'ninguna'}`.",
+        "",
         "| Caso | Qué comprueba | Resultado | Segundos | Errores |",
         "| --- | --- | --- | --- | --- |",
     ]
@@ -248,7 +259,12 @@ def write_summary(results, args, out_dir):
     (out_dir / "summary.md").write_text("\n".join(lines))
     (out_dir / "results.json").write_text(
         json.dumps(
-            {"passed": passed, "mode": args.mode, "cases": results},
+            {
+                "passed": passed,
+                "mode": args.mode,
+                "config_args": args.config_arg,
+                "cases": results,
+            },
             indent=2,
             ensure_ascii=False,
         )
@@ -307,6 +323,18 @@ def main():
         "with its label, and the kernel metrics of each run.py",
     )
     parser.add_argument(
+        "--config-arg",
+        action="append",
+        default=[],
+        help="riscv_vpu.py option added to every case in offload, e.g. "
+        "--config-arg=--vpu-range-chaining (repeatable)",
+    )
+    parser.add_argument(
+        "--results-tag",
+        help="Label for the default results directory: "
+        "hito2-<tag>-<UTC date>",
+    )
+    parser.add_argument(
         "--results-dir",
         type=Path,
         help="Empty or new directory; default: "
@@ -324,6 +352,13 @@ def main():
         parser.error("--jobs debe ser al menos 1")
     if args.timeout <= 0:
         parser.error("--timeout debe ser positivo")
+    if args.results_tag is not None and (
+        not args.results_tag
+        or not all(c.isalnum() or c in "-_." for c in args.results_tag)
+    ):
+        parser.error(
+            "--results-tag sólo admite letras, cifras, '-', '_' y '.'"
+        )
     args.gem5 = args.gem5.expanduser().resolve()
     if not args.gem5.is_file():
         parser.error(f"gem5 no existe: {args.gem5}")
@@ -333,7 +368,10 @@ def main():
         if out_dir.exists() and any(out_dir.iterdir()):
             parser.error(f"--results-dir no está vacío: {out_dir}")
     else:
-        out_dir = BENCHMARKS / "results" / f"hito2-{vpu_bench.timestamp()}"
+        name = "hito2"
+        if args.results_tag:
+            name += f"-{args.results_tag}"
+        out_dir = BENCHMARKS / "results" / f"{name}-{vpu_bench.timestamp()}"
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Resultados locales: {out_dir}", flush=True)
 

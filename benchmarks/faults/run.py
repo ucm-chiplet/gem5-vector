@@ -47,6 +47,7 @@ contraste del mismo programa sin VPU. Resultados en results/<fecha UTC>/.
 Uso:
   python3 benchmarks/faults/run.py                       # load y store
   python3 benchmarks/faults/run.py --variant store --inside 1 -v
+  python3 benchmarks/faults/run.py --config-arg=--vpu-range-chaining
 """
 
 import argparse
@@ -96,6 +97,9 @@ def run_variant(args, variant, mode, run_dir):
     command.append(str(vpu_bench.CONFIG))
     if mode == "native":
         command.append("--no-offload")
+    else:
+        # Opciones de la VPU: sólo tienen sentido con offload.
+        command.extend(args.config_arg)
     command.append(str(binary))
     status, timed_out = vpu_bench.run_logged(
         command,
@@ -160,6 +164,8 @@ def write_summary(report, run_dir):
         "",
         f"- Commit: `{report['commit']}`",
         f"- vl = {VL}, primer elemento sin mapear: {report['inside']}",
+        "- Opciones de la VPU: "
+        f"`{' '.join(report['config_args']) or 'por defecto'}`",
         "",
         "| Caso | Resultado | Fault trazado | Errores |",
         "| --- | --- | --- | --- |",
@@ -190,6 +196,13 @@ def main():
         "--mode", choices=("both", "offload", "native"), default="both"
     )
     vpu_bench.add_common_arguments(parser)
+    parser.add_argument(
+        "--config-arg",
+        action="append",
+        default=[],
+        help="Extra riscv_vpu.py option for offload, e.g. "
+        "--config-arg=--vpu-range-chaining (repeatable)",
+    )
     parser.add_argument("--results-dir", type=Path)
     args = parser.parse_args()
     if not 1 <= args.inside < VL:
@@ -211,6 +224,7 @@ def main():
         "benchmark": "faults",
         "commit": vpu_bench.git_commit(),
         "inside": args.inside,
+        "config_args": args.config_arg,
         "build_returncode": 0,
         "runs": {},
     }

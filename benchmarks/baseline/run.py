@@ -100,6 +100,13 @@ def main():
         help="Also print make, gem5 and program output while running",
     )
     parser.add_argument(
+        "--config-arg",
+        action="append",
+        default=[],
+        help="Extra riscv_vpu.py option for offload, e.g. "
+        "--config-arg=--vpu-range-chaining (repeatable)",
+    )
+    parser.add_argument(
         "--results-dir",
         type=Path,
         help="Empty or new directory for this run; default: "
@@ -143,6 +150,7 @@ def main():
         "scope": "functional; entire program, including scalar checks/logs",
         "build_command": build_command,
         "build_returncode": build_status,
+        "config_args": args.config_arg,
         "runs": {},
     }
     modes = ("offload", "native") if args.mode == "both" else (args.mode,)
@@ -157,6 +165,9 @@ def main():
             ]
             if mode == "native":
                 command.append("--no-offload")
+            else:
+                # Opciones de la VPU: sólo tienen sentido con offload.
+                command.extend(args.config_arg)
             command.append(str(binary))
             if args.verbose:
                 print(f"\n=== {args.program}: modo {mode} ===", flush=True)
@@ -201,6 +212,11 @@ def main():
         f"Resultado global: **{'PASS' if passed else 'FAIL'}**.",
         "",
         program["description"],
+        *(
+            [f"Opciones de la VPU: `{' '.join(args.config_arg)}`."]
+            if args.config_arg
+            else []
+        ),
         "Las estadísticas abarcan todo el programa, incluidos los logs;",
         "los ticks no representan una medida calibrada de rendimiento Ara.",
         "",

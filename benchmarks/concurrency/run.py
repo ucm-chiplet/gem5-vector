@@ -125,6 +125,15 @@ BENCHMARK = Benchmark(
             ],
         },
         {"label": "active1", "args": ["--vpu-set=max_active_commands=1"]},
+        # Contextos de la lane por clase de unidad (fase 3.3-A2 del hito 3).
+        {"label": "perclass", "args": ["--vpu-lane-admission=per_class"]},
+        {
+            "label": "window4-perclass",
+            "args": [
+                "--minor-vector-window=4",
+                "--vpu-lane-admission=per_class",
+            ],
+        },
     ),
 )
 

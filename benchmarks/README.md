@@ -11,7 +11,14 @@ python3 benchmarks/run_hito2.py --help    # opciones y lista de casos
 python3 benchmarks/run_hito2.py           # todos los casos
 python3 benchmarks/run_hito2.py -j 4 -v   # en paralelo y con salida detallada
 python3 benchmarks/run_hito2.py --only widths --only muldiv
+python3 benchmarks/run_hito2.py -j 8 --config-arg=--vpu-range-chaining \
+    --results-tag=chaining
 ```
+
+`--config-arg` añade una opción de `riscv_vpu.py` a todos los casos en
+offload; por ejemplo, la regresión con chaining por rangos (fase 3.3-A
+del hito 3). `--results-tag` la distingue en el nombre del directorio
+(`hito2-<tag>-<fecha>`).
 
 Un caso pasa si compila con el perfil RVV esperado, cada modo imprime
 `PASS` con su verificación escalar, las huellas de ambos modos coinciden
@@ -30,11 +37,21 @@ traps. El resultado queda en
 | `concurrency-int`, `concurrency-mixed` | [Concurrencia aritmética](concurrency/README.md) | Criterios 1 y 4: comandos a la vez, ALU y FPU juntas |
 | `pathfinder` | [Pathfinder](pathfinder/README.md) | Criterio 16: carga RiVEC con sus 7 tipos RVV |
 | `minimum` | [Mínimo entero](minimum/README.md) | `vmin.vv` y `vminu.vv` en SEW 8--64, m1 y m4 |
-| `dependencies` | [Cadenas productor--consumidor](dependencies/README.md) | Criterio 2: ningún consumidor empieza antes de que termine su productor |
+| `dependencies` | [Cadenas productor--consumidor](dependencies/README.md) | Criterio 2: ningún consumidor lee una palabra antes de que su productor la escriba; sin chaining, tampoco empieza antes de que termine |
 | `widths-retry` | [Anchos y grupos](widths/README.md) con `--mem-bandwidth=200MiB/s` | Criterio 11: el resultado no cambia con la memoria rechazando peticiones; exige `memory.portRetries` > 0 |
 | `faults` | [Fault de página](faults/README.md) | Criterio 8: fault a mitad de `vle32`/`vse32`, con dirección y `vstart` |
 
 Cada carga se puede ejecutar también por separado con su `run.py`.
+
+## Micro-kernels del hito 3
+
+No forman parte de la regresión del hito 2. Miden mecanismos del hito 3
+y tienen su propio `sweep.py`.
+
+| Carga | Qué mide |
+| --- | --- |
+| [Cadena productor--consumidor](chaining/README.md) | Fase 3.3-A: cuánto adelanta el chaining por rangos a un consumidor aritmético, con LMUL 1, 4 y 8 y varias configuraciones |
+| [Multiplicación-acumulación](macc/README.md) | Fase 3.1-B: `vmacc` y `vfmacc` con el `vd` previo como acumulador, NaN-boxing, flags y esperas por puerto del VRF |
 
 ## Uso común
 
@@ -52,8 +69,9 @@ y comprueba con [`check_profile.py`](common/check_profile.py) que el
 binario contiene exactamente los tipos RVV del kernel, todos dentro de él.
 
 [`common/`](common/): runner y barrido compartidos (`vpu_bench.py`),
-comprobación del perfil RVV (`check_profile.py`) y arranque sin libc con
-m5ops (`vpu_runtime.h`).
+comprobación del perfil RVV (`check_profile.py`), lectura de las trazas
+`VectorTimeline` y `VrfArbitration` con la regla por palabra
+(`vector_trace.py`) y arranque sin libc con m5ops (`vpu_runtime.h`).
 
 Las fuentes y los scripts se suben a Git. Los binarios y los resultados
 permanecen en carpetas locales ignoradas: `*/build/`, `*/results/` y

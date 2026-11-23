@@ -29,15 +29,19 @@
 Ejecuta cuatro cadenas RAW entre unidades con latencias distintas (FPU,
 divisor, ALU y SlideUnit) y un par independiente de control, con SEW 32
 y m1. Compila con make check, simula offload (VPU) y native (RVV de
-Minor) y contrasta sus huellas. En offload activa la traza VectorTimeline
-y check_timeline.py exige que ningún consumidor empiece antes de que
-termine su productor, y que el par de control sí se solape. La ventana
-de Minor sube a 4 para que el consumidor espere en la VPU y no en Minor.
-Resultados en results/<fecha UTC>/.
+Minor) y contrasta sus huellas. En offload activa las trazas
+VectorTimeline y VrfArbitration, y check_timeline.py exige que cada
+consumidor lea cada palabra después de que su productor la escriba, que
+ningún consumidor empiece antes de que termine su productor (con
+--vpu-range-chaining, sólo si interviene una slide o la memoria) y que
+el par de control sí se solape. La ventana de Minor sube a 4 para que el
+consumidor espere en la VPU y no en Minor. Resultados en
+results/<fecha UTC>/.
 
 Uso:
   python3 benchmarks/dependencies/run.py                 # ambos modos
   python3 benchmarks/dependencies/run.py --elements 100 -v
+  python3 benchmarks/dependencies/run.py --config-arg=--vpu-range-chaining
 """
 
 import sys
@@ -71,7 +75,10 @@ BENCHMARK = Benchmark(
     build_dir=lambda args: f"build/n{args.elements}",
     binary_name="dependencies",
     config_args=("--minor-vector-window=4",),
-    gem5_args=("--debug-flags=VectorTimeline", "--debug-file=trace.out"),
+    gem5_args=(
+        "--debug-flags=VectorTimeline,VrfArbitration",
+        "--debug-file=trace.out",
+    ),
     summary_metrics=(
         ("Espera por RAW (ticks)", ENGINE + "sequencer.rawWaitTicks"),
         ("Inicios solapados", ENGINE + "sequencer.overlappedStarts"),
