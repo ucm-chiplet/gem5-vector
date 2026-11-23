@@ -3,7 +3,9 @@
 #ifndef __CPU_VECTOR_ENGINE_COMMON_EXECUTION_TYPES_HH__
 #define __CPU_VECTOR_ENGINE_COMMON_EXECUTION_TYPES_HH__
 
+#include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "cpu/vector_engine/common/fp_types.hh"
 #include "cpu/vector_engine/common/lane_task.hh"
@@ -41,6 +43,13 @@ struct ExecutionBundle
     // (OperationTraits::readsDestination); vacío en las demás. Va al final
     // para no alterar la inicialización por posición de los campos previos.
     ByteBuffer accumulator;
+    // Predicación (fase 3.2): una entrada 0/1 por elemento de elements si
+    // el comando es enmascarado; vacío si todos están activos. La unidad no
+    // calcula los inactivos ni acumula sus flags FP (RVV 1.0, edición
+    // 20240411, Prestart, Active, Inactive, Body, and Tail Element
+    // Definitions: los elementos inactivos no lanzan excepciones). Sus
+    // bytes de resultado quedan a cero y la lane no los escribe.
+    std::vector<uint8_t> active;
 };
 
 /**

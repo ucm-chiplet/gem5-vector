@@ -68,6 +68,21 @@ struct ActiveCommandState
     // La unidad responde cuando terminan los accesos y las escrituras.
     // AraSequencer comprueba que TaskKey corresponde a la tarea conservada.
     std::optional<UnitCompletion> completion;
+
+    // Comando enmascarado (fase 3.2): tarea de MaskUnit con MaskTaskId,
+    // su envío y su finalización. El comando sólo se cierra con las dos
+    // finalizaciones; la de la unidad ya implica que las lanes consumieron
+    // todos los predicados.
+    std::optional<MaskTask> maskTask;
+    bool maskAccepted = false;
+    std::optional<UnitCompletion> maskCompletion;
+
+    // Todas las finalizaciones esperadas han llegado.
+    bool
+    completed() const
+    {
+        return completion && (!maskTask || maskCompletion);
+    }
 };
 
 } // namespace gem5::vector_engine::detail
@@ -107,6 +122,12 @@ namespace gem5::vector_engine
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
  *
+ * Un comando aritmético enmascarado (fase 3.2) tiene además una tarea de
+ * MaskUnit (MaskTaskId) que reparte los bits de v0 a las lanes. Se envía
+ * antes que la de las lanes del mismo comando y, como todas, en orden de
+ * inicio; el comando se cierra cuando llegan ambas finalizaciones. La
+ * dependencia de v0 está en el scoreboard como la de cualquier fuente.
+ *
  * El propietario conecta los envíos a TaskDistributor, AraVLSU y SlideUnit
  * y llama a wakeup después de dispatch. Una slide no es barrera de
  * memoria: sólo respeta capacidad, aislamiento y dependencias. Las unidades
@@ -124,6 +145,7 @@ class AraSequencer
         std::function<TransferResult(const ArithmeticTask &)>;
     using MemorySender = std::function<TransferResult(const MemoryTask &)>;
     using SlideSender = std::function<TransferResult(const SlideTask &)>;
+    using MaskSender = std::function<TransferResult(const MaskTask &)>;
 
     /**
      * Ganchos de los riesgos por rangos. open registra, en orden de inicio,
@@ -151,7 +173,8 @@ class AraSequencer
                  CpuCompletionEndpoint &completion_endpoint,
                  uint32_t vlen_bytes, uint32_t max_active_commands,
                  ArithmeticSender send_arithmetic, MemorySender send_memory,
-                 SlideSender send_slide, RangeChaining range_chaining);
+                 SlideSender send_slide, MaskSender send_mask,
+                 RangeChaining range_chaining);
 
     ~AraSequencer();
 
@@ -207,6 +230,7 @@ class AraSequencer
     statistics::Scalar storeCommands;
     statistics::Scalar slideCommands;
     statistics::Scalar emptyCommands;
+    statistics::Scalar maskedCommands;
     statistics::Scalar overlappedStarts;
     statistics::Scalar chainedStarts;
     statistics::Scalar rangeWarStarts;
@@ -230,6 +254,7 @@ class AraSequencer
     ArithmeticSender sendArithmetic;
     MemorySender sendMemory;
     SlideSender sendSlide;
+    MaskSender sendMask;
     RangeChaining rangeChaining;
 
     // Comandos iniciados, en orden de inicio (de más antiguo a más joven).
@@ -241,6 +266,8 @@ class AraSequencer
 
     void evaluate();
     BackendTask makeTask(const VectorCommand &command) const;
+    // Tarea de MaskUnit de un comando enmascarado con rango no vacío.
+    MaskTask makeMaskTask(const BackendTask &task) const;
     static const UnitTask &taskOf(const detail::ActiveCommandState &state);
     static bool isMemory(const VectorCommand &command);
     // Un comando cuyas lecturas y escrituras pasan por las lanes y pueden

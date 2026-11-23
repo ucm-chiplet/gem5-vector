@@ -49,8 +49,10 @@ class AraLane;
 class AraSequencer;
 class AraVLSU;
 class CommandQueue;
+class EndpointDemux;
 class InterconnectStats;
 class LaneRegisterFile;
+class MaskUnit;
 class SlideUnit;
 class TaskDistributor;
 class VectorInterconnect;
@@ -137,7 +139,11 @@ class VectorEngine : public ClockedObject,
     std::vector<std::unique_ptr<AraLane>> lanes;
     std::unique_ptr<AraVLSU> vlsu;
     std::unique_ptr<SlideUnit> slideUnit;
+    std::unique_ptr<MaskUnit> maskUnit;
     std::unique_ptr<VectorMemoryBackend> memoryBackend;
+    // Receptor de red de cada lane: reparte slides y predicados. Se
+    // destruye antes que los receptores finales a los que apunta.
+    std::vector<std::unique_ptr<EndpointDemux>> endpoints;
     EventFunctionWrapper drainEvent;
 
     static VpuParameters makeConfiguration(const Params &params);

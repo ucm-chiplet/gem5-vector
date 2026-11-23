@@ -18,7 +18,7 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                            uint32_t vlen_bytes, uint32_t max_active_commands,
                            ArithmeticSender send_arithmetic,
                            MemorySender send_memory, SlideSender send_slide,
-                           RangeChaining range_chaining)
+                           MaskSender send_mask, RangeChaining range_chaining)
     : stats(&owner, "sequencer", "commands"),
       arithmeticCommands(&stats, "arithmeticCommands",
                          statistics::units::Count::get(),
@@ -31,6 +31,8 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                     "Vector slide commands started"),
       emptyCommands(&stats, "emptyCommands", statistics::units::Count::get(),
                     "Commands completed without creating a backend task"),
+      maskedCommands(&stats, "maskedCommands", statistics::units::Count::get(),
+                     "Masked commands started with a mask unit task"),
       overlappedStarts(&stats, "overlappedStarts",
                        statistics::units::Count::get(),
                        "Commands started while another command was active"),
@@ -81,13 +83,14 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       sendArithmetic(std::move(send_arithmetic)),
       sendMemory(std::move(send_memory)),
       sendSlide(std::move(send_slide)),
+      sendMask(std::move(send_mask)),
       rangeChaining(std::move(range_chaining)),
       progressEvent([this] { evaluate(); }, owner.name() + ".ara_sequencer")
 {
     fatal_if(vlenBytes == 0, "AraSequencer requires nonzero VLEN");
     fatal_if(maxActiveCommands == 0,
              "AraSequencer requires at least one active command");
-    fatal_if(!sendArithmetic || !sendMemory || !sendSlide,
+    fatal_if(!sendArithmetic || !sendMemory || !sendSlide || !sendMask,
              "AraSequencer requires all task senders");
     fatal_if(static_cast<bool>(rangeChaining.open) !=
                  static_cast<bool>(rangeChaining.close),
@@ -119,7 +122,8 @@ AraSequencer::wakeup()
     // respuesta progresan en su unidad y no requieren evaluación propia.
     bool needs_progress = !queue.empty();
     for (const auto &state : active) {
-        if (state.completion || (state.task && !state.taskAccepted)) {
+        if (state.completed() || (state.task && !state.taskAccepted) ||
+            (state.maskTask && !state.maskAccepted)) {
             needs_progress = true;
         }
     }
@@ -259,6 +263,24 @@ AraSequencer::makeTask(const VectorCommand &command) const
                       range,
                       command.pc,
                       command.requestorId};
+}
+
+MaskTask
+AraSequencer::makeMaskTask(const BackendTask &task) const
+{
+    // Sólo la aritmética admite vm=0 (fase 3.2-A); slides y memoria
+    // enmascaradas se rechazan en la admisión hasta 3.2-B y 3.2-C.
+    const auto *arithmetic = std::get_if<ArithmeticTask>(&task);
+    panic_if(!arithmetic || !arithmetic->config.masked,
+             "Mask task for a command without lane predication");
+    MaskTask mask;
+    mask.task = UnitTask{TaskKey{arithmetic->task.key.command, MaskTaskId},
+                         VectorUnitClass::Mask, arithmetic->task.elements};
+    mask.config = arithmetic->config;
+    mask.destination = arithmetic->arithmetic.destination;
+    mask.destinationRange = arithmetic->destinationRange;
+    mask.destinationEewBits = arithmetic->config.sewBits;
+    return mask;
 }
 
 AraSequencer::StartBlockers
@@ -454,6 +476,10 @@ AraSequencer::start(const VectorCommand &command)
     }
 
     state.task = makeTask(command);
+    if (command.config.masked) {
+        state.maskTask = makeMaskTask(*state.task);
+        ++maskedCommands;
+    }
 }
 
 bool
@@ -462,6 +488,22 @@ AraSequencer::sendPendingTasks()
     // Enviar en orden de inicio. Una tarea más antigua en Retry retiene a
     // las posteriores para que cada unidad las reciba en orden.
     for (std::size_t i = 0; i < active.size(); ++i) {
+        // La tarea de máscara va antes que la de las lanes del mismo
+        // comando: así MaskUnit recibe las tareas en orden de inicio y
+        // puede empezar a leer v0 mientras las lanes leen sus operandos.
+        if (active[i].maskTask && !active[i].maskAccepted) {
+            active[i].maskAccepted = true;
+            const auto result = sendMask(*active[i].maskTask);
+            if (result == TransferResult::Retry) {
+                ++stats.retries;
+                panic_if(active[i].maskCompletion.has_value(),
+                         "Mask unit completed a task that it rejected");
+                active[i].maskAccepted = false;
+                return false;
+            }
+            panic_if(result != TransferResult::Accepted,
+                     "Invalid mask task transfer result");
+        }
         if (!active[i].task || active[i].taskAccepted) {
             continue;
         }
@@ -506,7 +548,7 @@ AraSequencer::finishCompleted()
     bool finished = false;
     std::size_t i = 0;
     while (i < active.size()) {
-        if (active[i].completion) {
+        if (active[i].completed()) {
             // finish() elimina la entrada; el índice ya apunta a la siguiente.
             finish(i);
             finished = true;
@@ -563,6 +605,21 @@ AraSequencer::recvCompletion(const UnitCompletion &completion)
             break;
         }
     }
+    // Finalización de MaskUnit: sólo Success, sin flags ni fault. Puede
+    // llegar antes de que las lanes acepten su tarea: los predicados
+    // esperan en la cola de cada lane a sus fragmentos.
+    if (completion.key.taskId == MaskTaskId) {
+        panic_if(!found || !found->maskTask || !found->maskAccepted ||
+                     completion.key != found->maskTask->task.key ||
+                     found->maskCompletion.has_value() ||
+                     completion.status != UnitCompletionStatus::Success ||
+                     completion.fault || completion.fpFlags,
+                 "Unexpected mask unit completion");
+        found->maskCompletion = completion;
+        wakeup();
+        return;
+    }
+
     panic_if(!found || !found->task || !found->taskAccepted,
              "Completion without an issued task");
 
@@ -614,7 +671,7 @@ AraSequencer::recvCompletion(const UnitCompletion &completion)
 void
 AraSequencer::finish(std::size_t index)
 {
-    panic_if(index >= active.size() || !active[index].completion,
+    panic_if(index >= active.size() || !active[index].completed(),
              "Cannot finish a command without completion");
 
     const auto &state = active[index];

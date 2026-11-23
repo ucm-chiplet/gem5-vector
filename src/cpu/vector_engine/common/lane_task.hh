@@ -96,6 +96,10 @@ struct LaneTask
     // Tamaño del grupo de registros que usa este fragmento, también si es
     // fraccional. En las operaciones actuales coincide para ambos operandos.
     VectorLmul lmul = VectorLmul::Invalid;
+    // Comando enmascarado (vm=0, fase 3.2). El fragmento espera en la cola
+    // de predicados de la lane los bits de v0 de sus elementos, que envía
+    // MaskUnit con la clave (comando, destinationRange.offset).
+    bool masked = false;
 };
 
 } // namespace gem5::vector_engine

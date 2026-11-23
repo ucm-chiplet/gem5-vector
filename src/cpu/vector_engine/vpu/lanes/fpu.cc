@@ -262,6 +262,8 @@ Fpu::validateBundle(const ExecutionBundle &bundle) const
                  size > parameters.unit.widthBytes ||
                  bundle.lhs.size() != size || bundle.rhs.size() != size ||
                  bundle.accumulator.size() != accumulator_size ||
+                 (!bundle.active.empty() &&
+                  bundle.active.size() != bundle.elements.elementCount) ||
                  (bundle.byteOrder != ByteOrder::little &&
                   bundle.byteOrder != ByteOrder::big),
              "Invalid FP execution bundle");
@@ -383,6 +385,9 @@ Fpu::compute(ExecutionState &state) const
     if (isIntegerMultiply(bundle.operation)) {
         // Sin SoftFloat ni flags: la semántica entera es la de la ALU.
         for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
+            if (!bundle.active.empty() && !bundle.active[i]) {
+                continue;
+            }
             const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                                 bundle.byteOrder);
             const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,
@@ -402,9 +407,14 @@ Fpu::compute(ExecutionState &state) const
     }
     // Restaurar el estado antes del callback evita contaminar la CPU o una
     // ejecución posterior, incluso si el receptor admite trabajo. Los flags
-    // reúnen sólo los elementos de este bundle, todos ellos ejecutados.
+    // reúnen sólo los elementos activos de este bundle: los inactivos no
+    // se calculan ni lanzan excepciones (RVV 1.0, edición 20240411,
+    // Prestart, Active, Inactive, Body, and Tail Element Definitions).
     const SoftFloatScope scope(bundle.fpContext->roundingMode);
     for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
+        if (!bundle.active.empty() && !bundle.active[i]) {
+            continue;
+        }
         const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                             bundle.byteOrder);
         const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,

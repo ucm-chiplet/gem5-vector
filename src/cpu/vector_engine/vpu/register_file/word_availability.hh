@@ -69,6 +69,21 @@ namespace gem5::vector_engine
  * Sólo se registran comandos aritméticos. Comandos no registrados
  * (memoria, slides) se ignoran al publicar: el secuenciador sigue
  * resolviendo sus riesgos de forma conservadora.
+ *
+ * Predicación (fase 3.2):
+ *
+ * - Las lecturas de v0 de un comando enmascarado las hace MaskUnit, desde
+ *   la lane que posee cada palabra de v0, no la del destino. Se declaran
+ *   aparte (expectMaskRead) y no tienen palabra resultado: un byte de v0
+ *   controla elementos de varias palabras destino, quizá en otras lanes.
+ *   Para WAR quedan libres al leerse con ambas políticas de liberación;
+ *   resultsWritten no las considera. Es el límite de RVV y una desviación
+ *   documentada respecto al momento de Ara con la política result.
+ * - Una escritura enmascarada habilita sólo los bytes activos. Como cada
+ *   comando escribe cada palabra una sola vez, publicarla cierra todos sus
+ *   bytes declarados, también los inactivos: conservan su valor anterior,
+ *   que ya es definitivo para este comando. Una palabra sin elementos
+ *   activos se publica igual, con una escritura sin bytes habilitados.
  */
 class WordAvailability
 {
@@ -90,6 +105,12 @@ class WordAvailability
     /** Declara bytes de una palabra de esta slice que el comando escribirá.
      */
     void expectWrite(CommandKey command, const MappedVrfFragment &word);
+    /**
+     * Declara la lectura de bytes de v0 de esta slice que hará MaskUnit
+     * para un comando enmascarado. Sin palabra resultado: queda libre al
+     * publicarse la lectura.
+     */
+    void expectMaskRead(CommandKey command, const MappedVrfFragment &word);
     /** Da de baja un comando sin lecturas ni escrituras pendientes. */
     void close(CommandKey command);
 
@@ -116,9 +137,16 @@ class WordAvailability
     bool resultsWritten(CommandKey command,
                         const MappedVrfFragment &word) const;
 
-    /** El LRF devolvió la lectura de esos bytes de la palabra. */
+    /**
+     * El LRF devolvió la lectura de esos bytes de la palabra. Una lectura
+     * de MaskUnit (requester Mask) se busca entre las de máscara.
+     */
     void publishRead(const VrfAccessKey &key, const MappedVrfFragment &word);
-    /** El LRF aplicó la escritura de esos bytes de la palabra. */
+    /**
+     * El LRF aplicó la escritura de esos bytes de la palabra. Cierra todos
+     * los bytes que el comando declaró en ella, aunque la escritura sólo
+     * habilitara los activos de una operación enmascarada.
+     */
     void publishWrite(const VrfAccessKey &key,
                       const MappedVrfFragment &word);
 
@@ -162,6 +190,8 @@ class WordAvailability
         CommandKey command;
         ReadTable reads;
         WriteTable writes;
+        // Lecturas de v0 de MaskUnit; resultWord no se usa.
+        ReadTable maskReads;
     };
 
     const AddressMapper &mapper;
@@ -188,6 +218,12 @@ class WordAvailability
 void openCommandRanges(
     const VectorCommand &command, const AddressMapper &mapper,
     const std::vector<std::unique_ptr<WordAvailability>> &slices);
+
+/**
+ * Bytes de v0 con los bits [vstart, vl) de la máscara, relativos a v0.
+ * Lo usan el registro de lecturas y MaskUnit; el rango no puede ser vacío.
+ */
+ByteRange maskRange(const VectorConfig &config);
 
 /** Da de baja el comando en todas las slices. */
 void closeCommandRanges(

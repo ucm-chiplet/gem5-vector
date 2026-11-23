@@ -334,7 +334,8 @@ describeOperands(const VectorCommand &command)
     // elemento en un único registro (RVV 1.0, edición 20240411, Vector
     // Masking y Mask Register Layout). Es un operando propio: tiene su
     // dependencia en el scoreboard y no comparte EEW ni EMUL con los datos.
-    // La admisión rechaza todavía vm=0; la fase 3.2 lo activará.
+    // La aritmética lo admite desde la fase 3.2-A; slides y memoria
+    // enmascaradas siguen rechazándose hasta 3.2-B y 3.2-C.
     if (config.masked && !operands.empty()) {
         operands.push_back({OperandRole::Predicate, OperandAccess::Read,
                             ElementFormat::Mask, 1, VectorLmul::M1,

@@ -137,6 +137,9 @@ class LaneConfiguration:
     cambia el ancho de cada bundle. integer_multiply_unit elige la clase
     que ejecuta vmul y vmacc (fase 3.1-C): "alu" (por defecto, hito 2) o
     "fpu", la organización de Ara, que usa sus contextos, colas y créditos.
+    predicate_entries es la cola de predicados de la lane (fase 3.2): bits
+    de v0 recibidos o reservados para fragmentos enmascarados, comunes a
+    ALU y FPU.
     """
 
     task_entries: int = 4
@@ -144,6 +147,7 @@ class LaneConfiguration:
     max_bundle_bytes: int = 0
     alus_per_lane: int = 1
     integer_multiply_unit: str = "alu"
+    predicate_entries: int = 4
     alu: AluConfiguration = field(default_factory=AluConfiguration)
     fpu: FpuConfiguration = field(default_factory=FpuConfiguration)
 
@@ -226,6 +230,21 @@ class SlideConfiguration:
 
 
 @dataclass(frozen=True)
+class MaskConfiguration:
+    """Recursos de MaskUnit (fase 3.2 del hito 3), como la MASKU de Ara.
+
+    vrf_inputs_per_lane son las entradas que ofrece a cada LRF para leer
+    v0. task_entries son tareas aceptadas; sólo la más antigua avanza.
+    v0_buffer_words son palabras de v0 leídas o en lectura cuyos bits aún
+    no se han enviado a todas sus lanes destino.
+    """
+
+    vrf_inputs_per_lane: int = 1
+    task_entries: int = 2
+    v0_buffer_words: int = 2
+
+
+@dataclass(frozen=True)
 class VpuConfiguration:
     """Reúne las elecciones para construir una VPU en una sola descripción.
 
@@ -241,7 +260,9 @@ class VpuConfiguration:
     comandos activos independientes; la memoria sigue siendo una barrera.
     La fase 6 añade Mul/Div/resto enteros, FP32 y varias ALUs por lane.
     La fase 7 añade la red entre lanes (crossbar) y las slides de un
-    elemento sin predicación.
+    elemento sin predicación. La fase 3.2 del hito 3 añade la predicación
+    de la aritmética con MaskUnit (mask) y la cola de predicados de cada
+    lane (lane.predicate_entries).
     LMUL usa exponentes de dos (-3 para mf8, 3 para m8).
     Los predeterminados conservan 16/32 bits y m1 y activan la concurrencia
     (cuatro comandos y cuatro contextos por lane); las rutas CPU se
@@ -270,6 +291,7 @@ class VpuConfiguration:
         default_factory=InterconnectConfiguration
     )
     slide: SlideConfiguration = field(default_factory=SlideConfiguration)
+    mask: MaskConfiguration = field(default_factory=MaskConfiguration)
     supported_sews: Tuple[int, ...] = (16, 32)
     supported_lmuls: Tuple[int, ...] = (0,)
     elen_bits: int = 64
@@ -313,6 +335,7 @@ class VpuConfiguration:
             "max_bundle_bytes": self.lane.max_bundle_bytes,
             "alus_per_lane": self.lane.alus_per_lane,
             "integer_multiply_unit": self.lane.integer_multiply_unit,
+            "lane_predicate_entries": self.lane.predicate_entries,
             "memory_max_block_bytes": self.vlsu.max_block_bytes,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
@@ -336,9 +359,12 @@ class VpuConfiguration:
             ),
             "interconnect_transit_latency": self.interconnect.transit_latency,
         }
-        # Los campos de SlideUnit toman el prefijo slide_.
+        # Los campos de SlideUnit toman el prefijo slide_ y los de
+        # MaskUnit, mask_.
         for member in fields(self.slide):
             result[f"slide_{member.name}"] = getattr(self.slide, member.name)
+        for member in fields(self.mask):
+            result[f"mask_{member.name}"] = getattr(self.mask, member.name)
         # Cada campo de la ALU o la FPU se convierte en el parámetro con el
         # prefijo de su unidad; las tuplas se copian como listas.
         for name in ("alu", "fpu"):

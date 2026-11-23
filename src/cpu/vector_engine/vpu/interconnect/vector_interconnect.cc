@@ -39,14 +39,21 @@ namespace gem5::vector_engine
 bool
 InterconnectPacket::valid(const InterconnectCapabilities &caps) const
 {
+    // Un movimiento de registro conserva el tamaño entre fuente y destino;
+    // un predicado lleva bytes de v0 que controlan una palabra destino de
+    // otro tamaño (TransferKind). En ambos los datos son los de la fuente.
+    bool shape = false;
+    if (kind == TransferKind::RegisterMove) {
+        shape = sourceRange.size == destinationRange.size;
+    } else if (kind == TransferKind::Predicate) {
+        shape = true;
+    }
     return key.valid() && caps.maxPacketBytes && caps.packetsPerDestination &&
            caps.bytesPerDestination >= caps.maxPacketBytes &&
            caps.sourceBytesPerCycle && caps.destinationBytesPerCycle &&
            sourceLane < caps.endpoints && destinationLane < caps.endpoints &&
-           kind == TransferKind::RegisterMove && sourceRange.valid() &&
-           destinationReg.naturallyAligned() && destinationRange.valid() &&
-           sourceRange.size == destinationRange.size &&
-           data.size() == destinationRange.size &&
+           shape && sourceRange.valid() && destinationReg.naturallyAligned() &&
+           destinationRange.valid() && data.size() == sourceRange.size &&
            data.size() <= caps.maxPacketBytes &&
            byteEnable.size() == data.size() &&
            std::all_of(

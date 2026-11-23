@@ -5,6 +5,7 @@
 
 #include <array>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -14,6 +15,7 @@
 #include "cpu/vector_engine/common/lane_completion.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/common/operation_traits.hh"
+#include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/lanes/alu.hh"
 #include "cpu/vector_engine/vpu/lanes/fpu.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
@@ -105,10 +107,30 @@ namespace gem5::vector_engine
  * Las fuentes de cada fragmento, incluido el acumulador, se leen antes de
  * escribir su destino; los rangos de otros fragmentos de la tarea son
  * disjuntos, incluso con alias legal de igual ancho. No hay bypass entre
- * unidades ni predicación: el consumidor encadenado lee del VRF.
+ * unidades: el consumidor encadenado lee del VRF.
  *
  * El accessId de cada acceso al VRF es fragmentId * 4 + papel, único
  * dentro de su TaskKey y de esta lane sin necesidad de contadores.
+ *
+ * Predicación (fase 3.2). Un fragmento de un comando enmascarado necesita
+ * los bits de v0 de sus elementos, que MaskUnit lee en la lane que posee
+ * v0 y envía como TransferKind::Predicate. La lane los guarda en su cola
+ * de predicados (predicateEntries entradas, comunes a ALU y FPU), con la
+ * clave (comando, primer byte destino del fragmento): la entrada se
+ * reserva al aceptar la red el paquete y se libera cuando el fragmento lo
+ * toma, justo antes de entrar en la unidad, como la cola de máscara de
+ * cada unidad en Ara. Puede llegar antes que su fragmento.
+ *
+ * Un fragmento enmascarado no entra en la unidad sin su predicado; espera
+ * en orden dentro de su clase (maskWaitCycles). La unidad no calcula los
+ * elementos inactivos ni acumula sus flags, y el writeback sólo habilita
+ * los bytes activos: los inactivos conservan su valor (mu, y también con
+ * ma, que RVV permite). Una palabra sin elementos activos se escribe sin
+ * bytes habilitados, para cerrar su orden de WAR/WAW. Progreso: MaskUnit
+ * envía a cada lane en orden de tarea y palabra, que es el orden en que
+ * cada clase consume; un predicado retenido en la cola pertenece a un
+ * fragmento cuyos anteriores de su clase ya tienen el suyo, así que la
+ * cola siempre acaba liberándose.
  *
  * Propietario, mapper, LRF y receptor sobreviven al módulo hasta isIdle().
  * Las respuestas se consumen sin rechazo porque su recepción está reservada.
@@ -135,6 +157,9 @@ class AraLane
 
     // Un puerto estable por contexto y papel; se enlazan durante construcción.
     std::vector<VrfRequestPort> vrfPorts();
+    // Cola de predicados de la lane (fase 3.2). Recibe los paquetes
+    // Predicate de la red y las entregas locales de MaskUnit.
+    InterconnectReceiver &predicateReceiver();
     // Sólo construcción: activa la consulta de disponibilidad por palabra
     // (riesgos por rangos). range_war y release fijan la condición de los
     // escritores con WAR. La slice debe sobrevivir a la lane.
@@ -147,6 +172,29 @@ class AraLane
     bool isIdle() const;
 
   private:
+    /** Receptor de predicados; reenvía a la lane. */
+    class PredicateQueue : public InterconnectReceiver
+    {
+      public:
+        explicit PredicateQueue(AraLane &lane) : lane(lane) {}
+        bool reserveReception(TransferKey key, TransferKind kind,
+                              uint32_t bytes) override;
+        void receive(const InterconnectPacket &packet) override;
+
+      private:
+        AraLane &lane;
+    };
+    /** Bits de v0 recibidos para un fragmento que aún no los ha tomado. */
+    struct StoredPredicate
+    {
+        // Bytes de v0 que llegaron, relativos a v0: el bit del elemento e
+        // es el bit e - 8 * maskBytes.offset de bits.
+        ByteRange maskBytes;
+        ByteBuffer bits;
+    };
+    // (comando, destinationRange.offset del fragmento).
+    using PredicateKey = std::pair<CommandKey, uint32_t>;
+
     enum class Phase
     {
         Prepare,
@@ -205,6 +253,7 @@ class AraLane
         statistics::Scalar rangeWaitCycles;
         statistics::Scalar rangeWriteWaitCycles;
         statistics::Scalar resultWaitCycles;
+        statistics::Scalar maskWaitCycles;
         statistics::Scalar admissionRetries;
         statistics::Scalar executionRetries;
         std::array<OperandStream, SourceRoles> streams;
@@ -244,6 +293,11 @@ class AraLane
         // El writeback existe pero no se ofrece al LRF: un comando
         // anterior aún no ha leído su palabra destino (WAR por rangos).
         bool writebackHeld = false;
+        // Fragmento enmascarado: ya tomó su predicado de la cola. Desde
+        // entonces bundle.active y writeEnable describen sus elementos.
+        bool predicateTaken = false;
+        // Bytes del destino que escribe: los de los elementos activos.
+        ByteEnable writeEnable;
     };
 
     ModuleStats stats;
@@ -251,6 +305,10 @@ class AraLane
     ModuleStats writebacks;
     statistics::Scalar vrfReads;
     statistics::Scalar vrfWrites;
+    statistics::Scalar predicatesReceived;
+    statistics::Scalar inactiveElements;
+    statistics::Scalar emptyWrites;
+    statistics::Scalar predicateRetries;
     UnitClassState aluClass;
     UnitClassState fpuClass;
     ClockedObject &owner;
@@ -267,6 +325,10 @@ class AraLane
     bool warResultGating = false;
     std::vector<std::optional<LaneFragmentState>> contexts;
     uint64_t nextAdmission = 0;
+    PredicateQueue predicateQueue;
+    std::map<PredicateKey, StoredPredicate> predicates;
+    // Entradas reservadas o con datos; no superan predicateEntries.
+    uint32_t predicateEntriesInUse = 0;
     // Instancias independientes; unique_ptr porque Alu no se puede mover.
     std::vector<std::unique_ptr<Alu>> alus;
     Fpu fpu;
@@ -286,6 +348,10 @@ class AraLane
     UnitClassState &unitClass(ExecutionClass unit);
     const UnitClassState &unitClass(ExecutionClass unit) const;
     void issue(const std::vector<std::size_t> &order, ExecutionClass unit);
+    bool reservePredicate(TransferKind kind, uint32_t bytes);
+    void receivePredicate(const InterconnectPacket &packet);
+    // Toma de la cola el predicado del fragmento si ya ha llegado.
+    bool takePredicate(LaneFragmentState &state);
     void tryExecute(LaneFragmentState &state);
     TransferResult sendToUnit(const LaneFragmentState &state);
     bool operandsHeld(const LaneFragmentState &state) const;

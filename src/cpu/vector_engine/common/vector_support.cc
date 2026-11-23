@@ -31,7 +31,7 @@ bool
 VectorSupport::supportsConfiguration(const VectorConfig &config)
 {
     return !config.illegalVtype && isValid(config.lmul) &&
-           supportsElementWidth(config.sewBits) && !config.masked;
+           supportsElementWidth(config.sewBits);
 }
 
 bool
@@ -199,6 +199,16 @@ VectorSupport::checkStructure(const VectorCommand &command)
             !check_reg(arithmetic->vectorSource)) {
             return RejectionReason::InvalidRegisterGroup;
         }
+        // RVV 1.0 (edición 20240411, Vector Masking): el destino de una
+        // instrucción enmascarada no puede solapar v0 salvo que escriba
+        // una máscara o el escalar de una reducción; la codificación está
+        // reservada. Ninguna operación admitida escribe una máscara, así
+        // que un grupo destino que empieza en v0 se rechaza y Minor eleva
+        // una instrucción ilegal. Los grupos están alineados: sólo el que
+        // empieza en v0 lo contiene.
+        if (config.masked && arithmetic->destination.firstReg == 0) {
+            return RejectionReason::InvalidRegisterGroup;
+        }
         if (const auto *reg =
                 std::get_if<VectorRegRef>(&arithmetic->secondOperand);
             reg && !check_reg(*reg)) {
@@ -290,14 +300,20 @@ VectorSupport::checkCommand(const VectorCommand &command, uint32_t vlen_bytes,
         }
     } else if (const auto *memory =
                    std::get_if<MemoryCommand>(&command.payload)) {
-        if (command.fpContext || !supportsMemory(*memory, config.sewBits)) {
+        // Memoria enmascarada: fase 3.2-C. No se ejecuta como si todos los
+        // elementos estuvieran activos.
+        if (command.fpContext || config.masked ||
+            !supportsMemory(*memory, config.sewBits)) {
             return RejectionReason::UnsupportedConfiguration;
         }
     } else if (const auto *slide =
                    std::get_if<SlideCommand>(&command.payload)) {
-        // Las formas con máscara ya se rechazan en supportsConfiguration:
-        // no se ejecutan como si todos los elementos estuvieran activos.
+        // Slides enmascaradas: fase 3.2-B. Igual que en memoria, no se
+        // ejecutan como si todos los elementos estuvieran activos.
         const auto *traits = operationTraits(slide->operation);
+        if (config.masked) {
+            return RejectionReason::UnsupportedConfiguration;
+        }
         if (command.fpContext || !traits ||
             !traits->offloadsWidth(config.sewBits) ||
             !supportsSlide(*slide, config.sewBits)) {

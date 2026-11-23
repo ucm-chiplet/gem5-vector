@@ -94,8 +94,8 @@ struct ScalarDestination
  *   vfmacc; activo desde la fase 3.1-B).
  * - Predicado (Predicate/Read, formato Mask): v0 con un bit por elemento,
  *   eewBits = 1 y un único registro (emul M1, ver RVV 1.0, Mask Register
- *   Layout). Se declara si el comando es enmascarado; la admisión rechaza
- *   todavía vm=0 hasta la fase 3.2.
+ *   Layout). Se declara si el comando es enmascarado; la aritmética lo
+ *   admite desde la fase 3.2-A (MaskUnit), slides y memoria aún no.
  * - Escalares capturados: sin grupo (emul Invalid); una dirección tampoco
  *   es un elemento vectorial (eewBits = 0).
  * - Destino escalar (ScalarDestination): preparado, sin productor.

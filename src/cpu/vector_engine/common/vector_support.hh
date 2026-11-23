@@ -34,6 +34,8 @@ class VectorSupport
 
     static bool supportsElementWidth(uint16_t element_bits);
     static bool supportsElementBytes(uint32_t element_bytes);
+    // Configuración RVV admitida, sin mirar la máscara: cada familia
+    // decide en checkCommand si acepta vm=0 (fase 3.2).
     static bool supportsConfiguration(const VectorConfig &config);
     static bool supportsIntegerOperation(ArithmeticOperation operation,
                                          uint16_t sew_bits);

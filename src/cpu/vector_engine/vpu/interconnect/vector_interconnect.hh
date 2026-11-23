@@ -46,8 +46,11 @@ class InterconnectReceiver
   public:
     virtual ~InterconnectReceiver() = default;
     // Devuelve true si guarda espacio para estos bytes hasta su entrega.
-    // Si devuelve false, no debe dejar ninguna reserva hecha.
-    virtual bool reserveReception(TransferKey key, uint32_t bytes) = 0;
+    // Si devuelve false, no debe dejar ninguna reserva hecha. kind permite
+    // a un receptor compartido por varias clases de tráfico elegir el
+    // recurso que reserva (EndpointDemux).
+    virtual bool reserveReception(TransferKey key, TransferKind kind,
+                                  uint32_t bytes) = 0;
     // Una entrega ya reservada debe poder recibirse sin rechazarla. Desde
     // esta llamada el receptor se encarga de conservar y procesar los datos.
     virtual void receive(const InterconnectPacket &packet) = 0;

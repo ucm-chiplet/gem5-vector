@@ -42,8 +42,11 @@ namespace gem5::vector_engine
 {
 
 bool
-SlideUnit::LaneReceiver::reserveReception(TransferKey key, uint32_t bytes)
+SlideUnit::LaneReceiver::reserveReception(TransferKey key, TransferKind kind,
+                                          uint32_t bytes)
 {
+    panic_if(kind != TransferKind::RegisterMove,
+             "Slide receiver got a transfer of another class");
     return unit.reserveReception(lane, key, bytes);
 }
 
@@ -149,7 +152,8 @@ SlideUnit::validateTask(const SlideTask &task) const
     const auto &slide = task.slide;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Slide,
              "Invalid slide task identity or unit");
-    panic_if(!VectorSupport::supportsConfiguration(config) ||
+    // La admisión rechaza las slides enmascaradas hasta la fase 3.2-B.
+    panic_if(!VectorSupport::supportsConfiguration(config) || config.masked ||
                  !VectorSupport::supportsSlide(slide, config.sewBits),
              "Unsupported configuration or operation in a slide task");
     // Una sola tarea cubre todo el rango activo: el escalar de down está en

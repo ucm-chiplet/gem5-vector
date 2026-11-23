@@ -51,14 +51,16 @@ enum class VrfRequesterKind : uint8_t
     Lane,
     Vlsu,
     Slide,
+    // MaskUnit (fase 3.2): lee las palabras de v0 de cada lane.
+    Mask,
 };
 
 struct VrfRequester
 {
     VrfRequesterKind kind = VrfRequesterKind::Vlsu;
     // Lane del emisor, nunca el destino de un acceso de una unidad global.
-    // Para Vlsu y Slide queda vacío; la lane destino se indica al entregar
-    // el acceso al LRF.
+    // Para Vlsu, Slide y Mask queda vacío; la lane destino se indica al
+    // entregar el acceso al LRF.
     std::optional<LaneId> laneId;
 
     bool
@@ -68,7 +70,8 @@ struct VrfRequester
             return laneId.has_value();
         }
         return (kind == VrfRequesterKind::Vlsu ||
-                kind == VrfRequesterKind::Slide) &&
+                kind == VrfRequesterKind::Slide ||
+                kind == VrfRequesterKind::Mask) &&
                !laneId;
     }
 };

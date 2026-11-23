@@ -20,7 +20,8 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
                                    const VrfArbitrationParameters &arbitration,
                                    LaneId lane_id, ResponsePort lane_responses,
                                    ResponsePort vlsu_responses,
-                                   ResponsePort slide_responses)
+                                   ResponsePort slide_responses,
+                                   ResponsePort mask_responses)
     : stats(&owner, "lrf" + std::to_string(lane_id), "VRF accesses"),
       reads(&stats, "reads", statistics::units::Count::get(),
             "Granted operand and VLSU reads"),
@@ -70,6 +71,7 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
       laneResponses(std::move(lane_responses)),
       vlsuResponses(std::move(vlsu_responses)),
       slideResponses(std::move(slide_responses)),
+      maskResponses(std::move(mask_responses)),
       policy(arbitration),
       arbitrationEvent([this] { arbitrate(); },
                        owner.name() + ".lrf" + std::to_string(lane_id) +
@@ -81,7 +83,8 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
     fatal_if(laneId >= geometry.numLanes, "LRF identity outside VRF geometry");
     fatal_if(!laneResponses.sendRead || !laneResponses.sendWriteAck ||
                  !vlsuResponses.sendRead || !vlsuResponses.sendWriteAck ||
-                 !slideResponses.sendRead || !slideResponses.sendWriteAck,
+                 !slideResponses.sendRead || !slideResponses.sendWriteAck ||
+                 !maskResponses.sendRead || !maskResponses.sendWriteAck,
              "LRF requires read and write acknowledgement endpoints");
     fatal_if(geometry.banksPerLane > std::numeric_limits<int>::max(),
              "LRF bank statistics exceed representable size");
@@ -552,6 +555,8 @@ LaneRegisterFile::responsePort(const VrfRequester &requester) const
             return vlsuResponses;
         case VrfRequesterKind::Slide:
             return slideResponses;
+        case VrfRequesterKind::Mask:
+            return maskResponses;
         default:
             panic("Invalid requester kind in an LRF response");
     }

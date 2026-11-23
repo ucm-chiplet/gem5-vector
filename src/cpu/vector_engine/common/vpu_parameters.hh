@@ -202,6 +202,10 @@ struct LaneParameters
     uint32_t maxBundleBytes = 0;
     uint32_t alusPerLane = 1;
     IntegerMultiplyUnit integerMultiplyUnit = IntegerMultiplyUnit::Alu;
+    // Cola de predicados de la lane (fase 3.2): bits de v0 reservados o
+    // recibidos y aún no consumidos por un fragmento enmascarado. Es común
+    // a las dos clases de unidad; MaskUnit la llena en orden de tarea.
+    uint32_t predicateEntries = 4;
     AluParameters alu;
     FpuParameters fpu;
 
@@ -224,7 +228,7 @@ struct LaneParameters
             contexts = aluTaskEntries != 0 && fpuTaskEntries != 0;
         }
         return contexts && maxBundleBytes == word_bytes && alusPerLane &&
-               alu.currentProfile(word_bytes) &&
+               predicateEntries && alu.currentProfile(word_bytes) &&
                fpu.currentProfile(word_bytes);
     }
 };
@@ -336,6 +340,30 @@ struct SlideParameters
 };
 
 /**
+ * Recursos de MaskUnit (fase 3.2), la unidad global que lee v0 y reparte
+ * sus bits a las lanes, como la MASKU de Ara.
+ *
+ * - vrfInputsPerLane: entradas persistentes que ofrece a cada LRF para
+ *   leer palabras de v0.
+ * - taskEntries: tareas aceptadas a la vez; sólo la más antigua avanza,
+ *   para que cada lane reciba los predicados en orden de tarea.
+ * - v0BufferWords: palabras de v0 leídas o en lectura cuyos bits aún no
+ *   se han enviado a todas sus lanes destino.
+ */
+struct MaskParameters
+{
+    uint32_t vrfInputsPerLane = 1;
+    uint32_t taskEntries = 2;
+    uint32_t v0BufferWords = 2;
+
+    bool
+    currentProfile() const
+    {
+        return vrfInputsPerLane && taskEntries && v0BufferWords;
+    }
+};
+
+/**
  * Configuración que VectorEngine conserva durante toda la simulación.
  * Cada módulo recibe su parte por referencia y no la modifica.
  */
@@ -370,6 +398,7 @@ struct VpuParameters
     MemoryBackendParameters memory;
     InterconnectParameters interconnect;
     SlideParameters slide;
+    MaskParameters mask;
     MappingPolicyKind mapping = MappingPolicyKind::WordStriped;
 };
 

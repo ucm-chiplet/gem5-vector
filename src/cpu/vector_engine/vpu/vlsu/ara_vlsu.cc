@@ -106,7 +106,8 @@ AraVLSU::validateTask(const MemoryTask &task) const
     const auto &memory = task.memory;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Vlsu,
              "Invalid memory task identity or unit");
-    panic_if(!VectorSupport::supportsConfiguration(config) ||
+    // La admisión rechaza la memoria enmascarada hasta la fase 3.2-C.
+    panic_if(!VectorSupport::supportsConfiguration(config) || config.masked ||
                  !unit.elements.fitsWithin(config.vstart, config.vl),
              "Invalid memory task configuration or active elements");
     panic_if(!VectorSupport::supportsMemory(memory, config.sewBits),

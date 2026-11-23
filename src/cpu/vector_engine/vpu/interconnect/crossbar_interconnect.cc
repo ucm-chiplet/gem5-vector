@@ -166,7 +166,8 @@ CrossbarInterconnect::send(const InterconnectPacket &packet)
         ++destinationFullRetries;
         return TransferResult::Retry;
     }
-    if (!destination.receiver->reserveReception(packet.key, bytes)) {
+    if (!destination.receiver->reserveReception(packet.key, packet.kind,
+                                                bytes)) {
         ++receiverRetries;
         return TransferResult::Retry;
     }

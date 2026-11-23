@@ -193,6 +193,8 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
         fragment.arithmetic = arithmetic;
         fragment.fpContext = task.fpContext;
         fragment.lmul = task.config.lmul;
+        // Con vm=0 la lane espera los bits de v0 que le envía MaskUnit.
+        fragment.masked = task.config.masked;
         fragment.elements = ElementRange{offset / element_bytes,
                                          (end - offset) / element_bytes};
         fragment.destinationRange = fragment_range;

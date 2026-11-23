@@ -140,7 +140,8 @@ class SlideUnit
     {
       public:
         LaneReceiver(SlideUnit &unit, LaneId lane) : unit(unit), lane(lane) {}
-        bool reserveReception(TransferKey key, uint32_t bytes) override;
+        bool reserveReception(TransferKey key, TransferKind kind,
+                              uint32_t bytes) override;
         void receive(const InterconnectPacket &packet) override;
 
       private:

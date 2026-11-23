@@ -92,6 +92,9 @@ class VectorEngine(ClockedObject):
     )
     max_bundle_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alus_per_lane = Param.UInt32(1, "Independent ALU instances per lane")
+    lane_predicate_entries = Param.UInt32(
+        4, "Predicate queue entries per lane for masked fragments"
+    )
     # Fase 3.1-C: unidad que ejecuta vmul y vmacc. alu conserva el hito 2;
     # fpu es la organización de Ara (simd_mul dentro de la VMFPU).
     integer_multiply_unit = Param.String(
@@ -203,6 +206,16 @@ class VectorEngine(ClockedObject):
     )
     slide_assembly_buffers_per_lane = Param.UInt32(
         2, "Destination words per lane until WriteAck; at least two"
+    )
+    # MaskUnit (fase 3.2): lectura de v0 y reparto de sus bits a las lanes.
+    mask_vrf_inputs_per_lane = Param.UInt32(
+        1, "Persistent mask v0-read inputs per lane register file"
+    )
+    mask_task_entries = Param.UInt32(
+        2, "Accepted mask tasks; only the oldest reads and sends"
+    )
+    mask_v0_buffer_words = Param.UInt32(
+        2, "v0 words read or in flight until all their predicates leave"
     )
     address_bits = Param.Unsigned("Target address width: 32 or 64")
     target_byte_order = Param.ByteOrder("Target CPU byte order")

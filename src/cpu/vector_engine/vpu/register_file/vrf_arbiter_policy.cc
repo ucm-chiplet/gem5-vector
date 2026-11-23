@@ -54,6 +54,7 @@ VrfArbiterPolicy::priorityLevel(VrfRequesterGroup group)
             return HighLevel;
         case VrfRequesterGroup::Vlsu:
         case VrfRequesterGroup::Slide:
+        case VrfRequesterGroup::Mask:
             return LowLevel;
     }
     panic("Unknown VRF requester group");

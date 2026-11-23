@@ -40,6 +40,9 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
       resultWaitCycles(this, "resultWaitCycles",
                        statistics::units::Cycle::get(),
                        "Issue head cycles waiting for result space"),
+      maskWaitCycles(this, "maskWaitCycles", statistics::units::Cycle::get(),
+                     "Issue head cycles of a masked fragment waiting for "
+                     "its v0 predicate"),
       admissionRetries(this, "admissionRetries",
                        statistics::units::Count::get(),
                        "Fragments of this class rejected for lack of a free "
@@ -74,6 +77,17 @@ AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
                "Operand reads granted by local VRF"),
       vrfWrites(&stats, "vrfWrites", statistics::units::Count::get(),
                 "Writebacks granted by local VRF"),
+      predicatesReceived(&stats, "predicatesReceived",
+                         statistics::units::Count::get(),
+                         "v0 predicates received for masked fragments"),
+      inactiveElements(&stats, "inactiveElements",
+                       statistics::units::Count::get(),
+                       "Masked-off elements not computed nor written"),
+      emptyWrites(&stats, "emptyWrites", statistics::units::Count::get(),
+                  "Writebacks of masked fragments with no active element"),
+      predicateRetries(&stats, "predicateRetries",
+                       statistics::units::Count::get(),
+                       "Predicate deliveries rejected by a full queue"),
       aluClass(&stats, "aluClass", parameters.alu.unit),
       fpuClass(&stats, "fpuClass", parameters.fpu.unit),
       owner(owner),
@@ -83,6 +97,7 @@ AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
       targetByteOrder(target_byte_order),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
+      predicateQueue(*this),
       fpu(
           owner, lane_id,
           [this](const ExecutionResult &result) {
@@ -141,7 +156,100 @@ AraLane::isIdle() const
            streams_idle(fpuClass) && !fpuClass.resultBundles &&
            std::all_of(alus.begin(), alus.end(),
                        [](const auto &alu) { return alu->isIdle(); }) &&
-           fpu.isIdle() && !progressEvent.scheduled();
+           fpu.isIdle() && predicates.empty() && !predicateEntriesInUse &&
+           !progressEvent.scheduled();
+}
+
+InterconnectReceiver &
+AraLane::predicateReceiver()
+{
+    return predicateQueue;
+}
+
+bool
+AraLane::PredicateQueue::reserveReception(TransferKey key, TransferKind kind,
+                                          uint32_t bytes)
+{
+    panic_if(!key.valid(), "Predicate reception without identity");
+    return lane.reservePredicate(kind, bytes);
+}
+
+void
+AraLane::PredicateQueue::receive(const InterconnectPacket &packet)
+{
+    lane.receivePredicate(packet);
+}
+
+bool
+AraLane::reservePredicate(TransferKind kind, uint32_t bytes)
+{
+    panic_if(kind != TransferKind::Predicate || !bytes,
+             "Lane predicate queue got a transfer of another class");
+    // Una entrada por predicado, reservada hasta que su fragmento lo toma.
+    // Sin entrada no queda reserva y el emisor reintenta.
+    if (predicateEntriesInUse >= parameters.predicateEntries) {
+        ++predicateRetries;
+        return false;
+    }
+    ++predicateEntriesInUse;
+    return true;
+}
+
+void
+AraLane::receivePredicate(const InterconnectPacket &packet)
+{
+    panic_if(packet.kind != TransferKind::Predicate ||
+                 packet.destinationLane != laneId ||
+                 packet.data.size() != packet.sourceRange.size ||
+                 !predicateEntriesInUse,
+             "Lane predicate delivery without its reservation");
+    const PredicateKey key{packet.key.task.command,
+                           packet.destinationRange.offset};
+    const auto inserted = predicates.emplace(
+        key, StoredPredicate{packet.sourceRange, packet.data});
+    panic_if(!inserted.second, "Duplicate predicate for a lane fragment");
+    ++predicatesReceived;
+    // El fragmento puede estar esperando en la cabeza de su clase.
+    wakeup();
+}
+
+bool
+AraLane::takePredicate(LaneFragmentState &state)
+{
+    const auto &task = state.task;
+    const auto found = predicates.find(
+        PredicateKey{task.key.task.command, task.destinationRange.offset});
+    if (found == predicates.end()) {
+        return false;
+    }
+    // Expandir un bit por elemento a la actividad del bundle y a los bytes
+    // que escribirá el writeback (EEW = SEW en las operaciones admitidas).
+    const auto &stored = found->second;
+    const auto element_bytes = VectorSupport::elementBytes(task.sewBits);
+    const uint64_t first_bit = uint64_t{stored.maskBytes.offset} * 8;
+    state.bundle.active.assign(task.elements.elementCount, 0);
+    state.writeEnable.assign(task.destinationRange.size, 0);
+    uint32_t active_count = 0;
+    for (uint32_t i = 0; i < task.elements.elementCount; ++i) {
+        const uint64_t element = uint64_t{task.elements.firstElement} + i;
+        panic_if(element < first_bit,
+                 "Predicate does not cover its fragment elements");
+        const uint64_t bit = element - first_bit;
+        panic_if(bit / 8 >= stored.bits.size(),
+                 "Predicate does not cover its fragment elements");
+        if (!((stored.bits[bit / 8] >> (bit % 8)) & 1)) {
+            continue;
+        }
+        state.bundle.active[i] = 1;
+        std::fill_n(state.writeEnable.begin() + i * element_bytes,
+                    element_bytes, uint8_t{1});
+        ++active_count;
+    }
+    inactiveElements += task.elements.elementCount - active_count;
+    predicates.erase(found);
+    --predicateEntriesInUse;
+    state.predicateTaken = true;
+    return true;
 }
 
 void
@@ -685,6 +793,12 @@ void
 AraLane::tryExecute(LaneFragmentState &state)
 {
     auto &pool = unitClass(state.unit);
+    // Predicación: la unidad necesita saber qué elementos están activos.
+    // Sin el predicado, el fragmento espera en la cabeza de su clase.
+    if (state.task.masked && !state.predicateTaken && !takePredicate(state)) {
+        ++pool.maskWaitCycles;
+        return;
+    }
     if (!state.resultReserved) {
         if (pool.resultBundles == pool.parameters.resultEntries) {
             ++pool.resultWaitCycles;
@@ -879,11 +993,23 @@ AraLane::recvExecutionResult(const ExecutionResult &result)
     // Transfer the retained result bytes into the persistent write request.
     // The metadata keeps flags; one output credit covers both until WriteAck.
     state.result = result;
+    auto access =
+        makeAccess(task.key, AccessRole::Destination, laneId,
+                   task.arithmetic.destination, task.destinationRange);
+    // Predicación: sólo los bytes de elementos activos. Una palabra sin
+    // ninguno se escribe igual, sin bytes, para cerrar su orden por rangos.
+    if (task.masked) {
+        panic_if(!state.predicateTaken ||
+                     state.writeEnable.size() != access.byteEnable.size(),
+                 "Masked lane result without its predicate");
+        access.byteEnable = state.writeEnable;
+        if (std::none_of(access.byteEnable.begin(), access.byteEnable.end(),
+                         [](uint8_t enable) { return enable != 0; })) {
+            ++emptyWrites;
+        }
+    }
     state.writeback = PendingVrfAccess{
-        VrfWriteRequest{makeAccess(task.key, AccessRole::Destination, laneId,
-                                   task.arithmetic.destination,
-                                   task.destinationRange),
-                        std::move(state.result->values)},
+        VrfWriteRequest{std::move(access), std::move(state.result->values)},
         vpuClockEdge(owner, Cycles(1)), curTick()};
     state.phase = Phase::Write;
     writebacks.accept(task.elements.elementCount, task.destinationRange.size);

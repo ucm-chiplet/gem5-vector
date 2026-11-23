@@ -93,10 +93,26 @@ enum class InterconnectModelKind : uint8_t
     Crossbar
 };
 
-/** Indica para qué se mueve el dato; no contiene una instrucción CPU. */
+/**
+ * Indica para qué se mueve el dato; no contiene una instrucción CPU.
+ *
+ * - RegisterMove: bytes de un registro hacia otra lane (slides). Fuente,
+ *   destino y datos tienen el mismo tamaño.
+ * - Predicate: bits de máscara de v0 hacia la lane que ejecuta los
+ *   elementos que controlan (fase 3.2). sourceRange son los bytes de v0
+ *   que viajan, tal como están en el registro (bit i del registro para el
+ *   elemento i, RVV 1.0, Mask Register Layout); destinationRange es la
+ *   palabra destino de la operación enmascarada, cuyos elementos reciben
+ *   esos bits. Los tamaños de fuente y destino no coinciden: un byte de
+ *   máscara controla ocho elementos.
+ *
+ * El receptor de cada lane separa las clases por este campo; la red las
+ * trata igual, con las mismas capacidades y estadísticas.
+ */
 enum class TransferKind : uint8_t
 {
-    RegisterMove
+    RegisterMove,
+    Predicate,
 };
 
 /**

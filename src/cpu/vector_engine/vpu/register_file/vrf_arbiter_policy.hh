@@ -29,7 +29,8 @@ namespace gem5::vector_engine
  * - RoundRobin: un único nivel. Equivale al árbitro del hito 2: un turno
  *   por banco/puerto que pasa a la entrada siguiente a la concedida.
  * - Priority: nivel 0 (alto) para operandos y writebacks de la lane y
- *   nivel 1 (bajo) para VLSU y slides, como el árbitro de dos niveles de
+ *   nivel 1 (bajo) para VLSU, slides y máscara, como el árbitro de dos
+ *   niveles de
  *   operand_requester.sv en Ara. Una petición baja que ha esperado
  *   maxWait ciclos elegible compite en el nivel alto (ascenso por espera).
  *

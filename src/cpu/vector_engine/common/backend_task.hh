@@ -86,6 +86,27 @@ struct SlideTask
     ByteRange destinationRange;
 };
 
+/**
+ * AraSequencer la crea, junto a la tarea de la unidad, para un comando
+ * enmascarado (fase 3.2). MaskUnit lee los bits [vstart, vl) de v0 y envía
+ * a la lane de cada palabra de destinationRange los bits de sus elementos.
+ * task.key usa MaskTaskId dentro del mismo CommandKey; task.unit es Mask.
+ * destination y destinationRange son el grupo y los bytes que escribe la
+ * operación enmascarada, con EEW destinationEewBits. Sólo hay consumidores
+ * en las lanes: slides y memoria enmascaradas pertenecen a 3.2-B y 3.2-C.
+ */
+struct MaskTask
+{
+    UnitTask task;
+    VectorConfig config;
+    VectorRegRef destination;
+    ByteRange destinationRange;
+    uint16_t destinationEewBits = 0;
+};
+
+// La tarea de la unidad usa TaskId 0 y la de máscara este valor.
+inline constexpr TaskId MaskTaskId = 1;
+
 // AraSequencer crea una tarea para [vstart, vl) en la versión inicial.
 // El rango comienza en firstElement * elementBytes(SEW) y ocupa
 // elementCount * elementBytes(SEW) bytes. Si vstart >= vl, no crea tareas.

@@ -40,9 +40,11 @@
 #include "cpu/vector_engine/frontend/ara_sequencer.hh"
 #include "cpu/vector_engine/frontend/command_queue.hh"
 #include "cpu/vector_engine/frontend/task_distributor.hh"
+#include "cpu/vector_engine/vpu/interconnect/endpoint_demux.hh"
 #include "cpu/vector_engine/vpu/interconnect/interconnect_stats.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/lanes/ara_lane.hh"
+#include "cpu/vector_engine/vpu/mask/mask_unit.hh"
 #include "cpu/vector_engine/vpu/register_file/lane_register_file.hh"
 #include "cpu/vector_engine/vpu/slide/slide_unit.hh"
 #include "cpu/vector_engine/vpu/vlsu/ara_vlsu.hh"
@@ -107,6 +109,8 @@ VectorEngine::makeConfiguration(const Params &params)
     }
     config.lane.maxBundleBytes = resolve_width(params.max_bundle_bytes);
     config.lane.alusPerLane = params.alus_per_lane;
+    // Cola de predicados por lane (fase 3.2).
+    config.lane.predicateEntries = params.lane_predicate_entries;
     // Unidad de vmul y vmacc (fase 3.1-C): alu conserva el hito 2.
     if (params.integer_multiply_unit == "alu") {
         config.lane.integerMultiplyUnit = IntegerMultiplyUnit::Alu;
@@ -182,6 +186,12 @@ VectorEngine::makeConfiguration(const Params &params)
     fatal_if(!config.slide.currentProfile(),
              "Slide unit requires positive VRF inputs and source buffers "
              "and at least two assembly buffers per lane");
+    // Unidad de máscaras (fase 3.2).
+    config.mask = {params.mask_vrf_inputs_per_lane, params.mask_task_entries,
+                   params.mask_v0_buffer_words};
+    fatal_if(!config.mask.currentProfile(),
+             "Mask unit requires positive VRF inputs, task entries and v0 "
+             "buffers");
 
     // Comprobar primero dimensiones y límites generales de esta fase.
     const auto bytes = config.vrf.vlenBytes;
@@ -219,6 +229,10 @@ VectorEngine::makeConfiguration(const Params &params)
                   sizeof(VrfRequestPort)});
     check_extent({config.vrf.numLanes, config.slide.vrfInputsPerLane,
                   sizeof(VrfRequestPort)});
+    check_extent({config.vrf.numLanes, config.mask.vrfInputsPerLane,
+                  sizeof(VrfRequestPort)});
+    check_extent(
+        {config.mask.taskEntries, config.mask.v0BufferWords, word_bytes});
     check_extent({config.vrf.numLanes, config.slide.assemblyBuffersPerLane,
                   word_bytes});
     check_extent(
@@ -358,6 +372,8 @@ VectorEngine::VectorEngine(const Params &params)
         [this](const MemoryTask &task) { return vlsu->acceptTask(task); },
         // Entrega la slide a SlideUnit.
         [this](const SlideTask &task) { return slideUnit->acceptTask(task); },
+        // Entrega a MaskUnit el reparto de v0 de un comando enmascarado.
+        [this](const MaskTask &task) { return maskUnit->acceptTask(task); },
         std::move(range_chaining));
 
     // Cada comando aritmético activo tiene como máximo una tarea en el
@@ -407,6 +423,15 @@ VectorEngine::VectorEngine(const Params &params)
                 // Y la confirmación de cada palabra destino escrita.
                 [this](const WriteAck &ack) {
                     slideUnit->recvVrfWriteAck(ack);
+                }},
+            LaneRegisterFile::ResponsePort{
+                // MaskUnit recibe las palabras de v0 leídas.
+                [this](const ReadResponse &response) {
+                    maskUnit->recvVrfReadResponse(response);
+                },
+                // No escribe el VRF: un WriteAck sería un error.
+                [this](const WriteAck &ack) {
+                    maskUnit->recvVrfWriteAck(ack);
                 }}));
 
         lanes.push_back(std::make_unique<AraLane>(
@@ -471,9 +496,31 @@ VectorEngine::VectorEngine(const Params &params)
             sequencer->recvCompletion(completion);
         });
 
+    // Lee v0 en el LRF que lo posee y entrega los predicados a la cola de
+    // cada lane: por la red, o directamente si v0 y destino coinciden.
+    maskUnit = std::make_unique<MaskUnit>(
+        *this, mapper, vpuParameters.mask, *network, availability,
+        targetByteOrder,
+        [this](LaneId lane_id) -> InterconnectReceiver & {
+            panic_if(lane_id >= lanes.size(),
+                     "VectorEngine received an invalid predicate lane");
+            return lanes[lane_id]->predicateReceiver();
+        },
+        [this](LaneId lane_id) {
+            panic_if(lane_id >= registerFiles.size(),
+                     "VectorEngine received an invalid VRF destination");
+            registerFiles[lane_id]->wakeup();
+        },
+        // Informa al sequencer de que todos los predicados han salido.
+        [this](const UnitCompletion &completion) {
+            sequencer->recvCompletion(completion);
+        });
+
     // Lane inputs (operand streams, then one writeback per context) precede
-    // the VLSU inputs, then the slide inputs; the order is stable. Each lane
-    // receives its network packets through its slide agent.
+    // the VLSU inputs, then the slide inputs and the mask inputs; the order
+    // is stable. Each lane receives its network packets through a demux
+    // that sends register moves to its slide agent and predicates to its
+    // predicate queue.
     for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
         for (auto &port : lanes[lane_id]->vrfPorts()) {
             registerFiles[lane_id]->bindRequestPort(std::move(port));
@@ -492,7 +539,17 @@ VectorEngine::VectorEngine(const Params &params)
             port.group = VrfRequesterGroup::Slide;
             registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
-        network->bindReceiver(lane_id, slideUnit->receiver(lane_id));
+        for (uint32_t input = 0; input < vpuParameters.mask.vrfInputsPerLane;
+             ++input) {
+            auto port = maskUnit->vrfPort(lane_id, input);
+            port.name = "Mask" + std::to_string(input);
+            port.group = VrfRequesterGroup::Mask;
+            registerFiles[lane_id]->bindRequestPort(std::move(port));
+        }
+        endpoints.push_back(std::make_unique<EndpointDemux>(
+            slideUnit->receiver(lane_id),
+            lanes[lane_id]->predicateReceiver()));
+        network->bindReceiver(lane_id, *endpoints.back());
         if (!availability.empty()) {
             registerFiles[lane_id]->attachAvailability(*availability[lane_id]);
             lanes[lane_id]->attachAvailability(*availability[lane_id],
@@ -513,8 +570,8 @@ VectorEngine::~VectorEngine()
         deschedule(drainEvent);
     }
     // LRF idle checks consult bound producer ports. Destroy the arbiters
-    // while lanes, VLSU and slide unit still exist, before reverse member
-    // destruction.
+    // while lanes, VLSU, slide and mask units still exist, before reverse
+    // member destruction.
     registerFiles.clear();
 }
 
@@ -686,7 +743,8 @@ VectorEngine::isIdle() const
 {
     if (!commandQueue->isIdle() || !sequencer->isIdle() ||
         !distributor->isIdle() || !vlsu->isIdle() || !slideUnit->isIdle() ||
-        !network->isIdle() || !memoryBackend->isIdle()) {
+        !maskUnit->isIdle() || !network->isIdle() ||
+        !memoryBackend->isIdle()) {
         return false;
     }
     for (const auto &lane : lanes) {

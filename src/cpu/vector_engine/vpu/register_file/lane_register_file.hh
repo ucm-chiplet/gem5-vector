@@ -53,8 +53,8 @@ class LaneRegisterFile
                      const BankParameters &parameters,
                      const VrfArbitrationParameters &arbitration,
                      LaneId lane_id, ResponsePort lane_responses,
-                     ResponsePort vlsu_responses,
-                     ResponsePort slide_responses);
+                     ResponsePort vlsu_responses, ResponsePort slide_responses,
+                     ResponsePort mask_responses);
     ~LaneRegisterFile();
     LaneRegisterFile(const LaneRegisterFile &) = delete;
     LaneRegisterFile &operator=(const LaneRegisterFile &) = delete;
@@ -127,6 +127,8 @@ class LaneRegisterFile
     ResponsePort laneResponses;
     ResponsePort vlsuResponses;
     ResponsePort slideResponses;
+    // Lecturas de v0 de MaskUnit (fase 3.2); MaskUnit no escribe el VRF.
+    ResponsePort maskResponses;
     std::vector<std::unique_ptr<VectorRegBank>> banks;
     std::vector<std::vector<std::optional<PendingAccess>>> pending;
     std::vector<VrfRequestPort> inputs;

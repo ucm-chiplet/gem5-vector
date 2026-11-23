@@ -79,7 +79,7 @@ WordAvailability::open(CommandKey command)
 {
     panic_if(!command.valid() || find(command) != commands.end(),
              "Invalid or duplicate word availability registration");
-    commands.push_back(CommandState{command, {}, {}});
+    commands.push_back(CommandState{command, {}, {}, {}});
 }
 
 void
@@ -117,6 +117,19 @@ WordAvailability::expectWrite(CommandKey command,
 }
 
 void
+WordAvailability::expectMaskRead(CommandKey command,
+                                 const MappedVrfFragment &word)
+{
+    auto state = find(command);
+    panic_if(state == commands.end(),
+             "Expected mask read of an unregistered command");
+    auto &read = state->maskReads[wordIndex(word)];
+    read.bytes |= maskOf(word);
+    ++read.declared;
+    ++read.pending;
+}
+
+void
 WordAvailability::close(CommandKey command)
 {
     auto state = find(command);
@@ -124,9 +137,13 @@ WordAvailability::close(CommandKey command)
         // Comando sin palabras en esta slice ni registro (rango vacío).
         return;
     }
+    const auto any_pending = [](const ReadTable &table) {
+        return std::any_of(table.begin(), table.end(), [](const auto &entry) {
+            return entry.second.pending != 0;
+        });
+    };
     const bool reads_pending =
-        std::any_of(state->reads.begin(), state->reads.end(),
-                    [](const auto &entry) { return entry.second.pending; });
+        any_pending(state->reads) || any_pending(state->maskReads);
     const bool writes_pending = std::any_of(
         state->writes.begin(), state->writes.end(),
         [](const auto &entry) { return entry.second.pending != 0; });
@@ -163,11 +180,14 @@ WordAvailability::writable(CommandKey command,
     const auto index = wordIndex(word);
     const auto mask = maskOf(word);
     for (auto older = commands.begin(); older != own; ++older) {
-        // WAR: una lectura anterior de esos bytes aún no publicada.
-        const auto read = older->reads.find(index);
-        if (read != older->reads.end() && read->second.pending != 0 &&
-            (read->second.bytes & mask) != 0) {
-            return false;
+        // WAR: una lectura anterior de esos bytes aún no publicada, de un
+        // operando de la lane o de la máscara que lee MaskUnit.
+        for (const auto *table : {&older->reads, &older->maskReads}) {
+            const auto read = table->find(index);
+            if (read != table->end() && read->second.pending != 0 &&
+                (read->second.bytes & mask) != 0) {
+                return false;
+            }
         }
         // WAW: una escritura joven sólo puede ofrecerse al LRF tras el
         // WriteAck de todos los escritores anteriores de esos bytes.
@@ -212,10 +232,13 @@ WordAvailability::publishRead(const VrfAccessKey &key,
         // Comando no registrado: su riesgo lo resuelve el secuenciador.
         return;
     }
-    const auto found = state->reads.find(wordIndex(word));
+    // MaskUnit lee v0 para la predicación; su lectura está en otra tabla.
+    auto &table = key.requester.kind == VrfRequesterKind::Mask
+                      ? state->maskReads
+                      : state->reads;
+    const auto found = table.find(wordIndex(word));
     const auto mask = maskOf(word);
-    panic_if(found == state->reads.end() ||
-                 (mask & ~found->second.bytes) != 0 ||
+    panic_if(found == table.end() || (mask & ~found->second.bytes) != 0 ||
                  found->second.pending == 0,
              "Published a read that the command did not declare");
     // La lane consulta antes de ofrecer el acceso. Revalidarlo aquí
@@ -238,14 +261,20 @@ WordAvailability::publishWrite(const VrfAccessKey &key,
     panic_if(found == state->writes.end() ||
                  (mask & ~found->second.expected) != 0,
              "Published a write of bytes that the command did not declare");
-    panic_if((mask & ~found->second.pending) != 0,
+    // Cada comando escribe cada palabra una sola vez (el perfil exige
+    // max_bundle_bytes == lane_word_bytes), así que una segunda
+    // publicación es un error del modelo.
+    panic_if(found->second.pending == 0,
              "Published duplicate VRF write bytes");
     // Las esperas sólo apuntan hacia atrás y se liberan de forma monótona.
     // Una oferta elegible sigue siéndolo hasta el WriteAck; esta defensa
     // comprueba WAR y WAW, también con la política result de WAR.
     panic_if(!writable(key.task.command, word),
              "Published a write before older VRF accesses completed");
-    found->second.pending &= ~mask;
+    // Cerrar todos los bytes declarados: los que una escritura
+    // enmascarada no habilita conservan su valor anterior y ya no cambian
+    // por este comando (fase 3.2).
+    found->second.pending = 0;
 }
 
 namespace
@@ -265,6 +294,21 @@ operandRange(const VectorConfig &config, uint16_t eew_bits)
 }
 
 } // anonymous namespace
+
+ByteRange
+maskRange(const VectorConfig &config)
+{
+    // Bits [vstart, vl) de v0, uno por elemento: bytes [vstart / 8,
+    // ceil(vl / 8)). vl <= VLMAX <= VLEN bits, así que caben en v0.
+    panic_if(config.vstart >= config.vl,
+             "Mask byte range of an empty element range");
+    const uint64_t first = config.vstart / 8;
+    const uint64_t end = (config.vl + 7) / 8;
+    panic_if(end > std::numeric_limits<uint32_t>::max(),
+             "Mask byte range is not representable");
+    return ByteRange{static_cast<uint32_t>(first),
+                     static_cast<uint32_t>(end - first)};
+}
 
 void
 openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
@@ -300,10 +344,16 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
         if (!reg) {
             continue;
         }
-        // La máscara (v0) tiene su propia disposición; la admisión aún
-        // rechaza los comandos enmascarados (fase 3.2).
-        panic_if(operand.role == OperandRole::Predicate,
-                 "Word availability does not describe masks yet");
+        // La máscara (v0) tiene su propia disposición: un bit por elemento
+        // y la lee MaskUnit, no la lane del destino (fase 3.2).
+        if (operand.role == OperandRole::Predicate) {
+            const auto range = maskRange(config);
+            for (const auto &word :
+                 mapper.map(*reg, range, ByteEnable(range.size, 1))) {
+                slices.at(word.laneId)->expectMaskRead(command.command, word);
+            }
+            continue;
+        }
         const auto range = operandRange(config, operand.eewBits);
         const bool reads = operand.access == OperandAccess::Read ||
                            operand.access == OperandAccess::ReadWrite;

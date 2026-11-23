@@ -348,6 +348,8 @@ Alu::acceptBundle(const ExecutionBundle &bundle)
                  size > parameters.unit.widthBytes ||
                  bundle.lhs.size() != size || bundle.rhs.size() != size ||
                  bundle.accumulator.size() != accumulator_size ||
+                 (!bundle.active.empty() &&
+                  bundle.active.size() != bundle.elements.elementCount) ||
                  (bundle.byteOrder != ByteOrder::little &&
                   bundle.byteOrder != ByteOrder::big),
              "Invalid integer ALU execution bundle");
@@ -428,6 +430,11 @@ Alu::execute()
         // si la operación lo lee, el valor previo de vd.
         const bool has_accumulator = !bundle.accumulator.empty();
         for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
+            // Un elemento inactivo no se calcula; su resultado queda a cero
+            // y la lane no lo escribe (fase 3.2).
+            if (!bundle.active.empty() && !bundle.active[i]) {
+                continue;
+            }
             const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                                 bundle.byteOrder);
             const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,

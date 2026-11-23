@@ -74,7 +74,7 @@ struct VrfOffer
  * clase de unidad, los writebacks de los contextos de la lane, los accesos
  * de la VLSU y los de SlideUnit. Distingue lecturas de ALU y FPU para medir
  * qué unidad pierde ciclos; un grupo no es una identidad de comando.
- * Cuando exista la unidad de máscaras (fase 3.2) tendrá su propio grupo.
+ * Mask son las lecturas de v0 de MaskUnit (fase 3.2).
  */
 enum class VrfRequesterGroup : uint8_t
 {
@@ -83,9 +83,10 @@ enum class VrfRequesterGroup : uint8_t
     LaneWriteback,
     Vlsu,
     Slide,
+    Mask,
 };
 
-inline constexpr std::size_t NumVrfRequesterGroups = 5;
+inline constexpr std::size_t NumVrfRequesterGroups = 6;
 
 /** Nombre corto para estadísticas y trazas. */
 inline const char *
@@ -102,6 +103,8 @@ vrfRequesterGroupName(VrfRequesterGroup group)
             return "vlsu";
         case VrfRequesterGroup::Slide:
             return "slide";
+        case VrfRequesterGroup::Mask:
+            return "mask";
     }
     return "unknown";
 }
