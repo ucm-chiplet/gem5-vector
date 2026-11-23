@@ -58,6 +58,25 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       vrfScatterTicks(&stats, "vrfScatterTicks",
                       statistics::units::Tick::get(),
                       "Ticks from load write publication to last WriteAck"),
+      maskedOffBlocks(&stats, "maskedOffBlocks",
+                      statistics::units::Count::get(),
+                      "Planned blocks without active elements, skipped "
+                      "without memory nor VRF accesses"),
+      inactiveElements(&stats, "inactiveElements",
+                       statistics::units::Count::get(),
+                       "Masked-off elements that did not access memory"),
+      predicateWaitCycles(&stats, "predicateWaitCycles",
+                          statistics::units::Cycle::get(),
+                          "Evaluations whose next block waits for the "
+                          "predicates of its VRF words"),
+      predicateRetries(&stats, "predicateRetries",
+                       statistics::units::Count::get(),
+                       "Predicate deliveries rejected by a full queue or "
+                       "before the task arrived"),
+      discardedPredicates(&stats, "discardedPredicates",
+                          statistics::units::Count::get(),
+                          "Predicates received after a memory fault and "
+                          "discarded"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -65,11 +84,12 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       queryBoundaries(std::move(query_boundaries)),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
+      predicateInput(*this),
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
 {
     fatal_if(parameters.activeBlocks != 1 || !parameters.maxBlockBytes ||
-                 !parameters.vrfInputsPerLane,
+                 !parameters.vrfInputsPerLane || !parameters.predicateEntries,
              "VLSU supports one active block with positive byte and VRF "
              "input limits");
     fatal_if(address_bits != 32 && address_bits != 64,
@@ -106,8 +126,7 @@ AraVLSU::validateTask(const MemoryTask &task) const
     const auto &memory = task.memory;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Vlsu,
              "Invalid memory task identity or unit");
-    // La admisión rechaza la memoria enmascarada hasta la fase 3.2-C.
-    panic_if(!VectorSupport::supportsConfiguration(config) || config.masked ||
+    panic_if(!VectorSupport::supportsConfiguration(config) ||
                  !unit.elements.fitsWithin(config.vstart, config.vl),
              "Invalid memory task configuration or active elements");
     panic_if(!VectorSupport::supportsMemory(memory, config.sewBits),
@@ -166,11 +185,140 @@ AraVLSU::acceptTask(const MemoryTask &task)
     }
     stats.accept(task.task.elements.elementCount, task.dataRange.size);
     active->nextElement = task.task.elements.firstElement;
+    // MaskUnit envía un predicado por palabra del grupo de datos, con el
+    // mismo corte del mapper que usa aquí.
+    if (task.config.masked) {
+        const auto words = mapper.map(task.memory.dataReg, task.dataRange,
+                                      ByteEnable(task.dataRange.size, 1));
+        active->predicateWords = static_cast<uint32_t>(words.size());
+    }
     wakeup();
     return TransferResult::Accepted;
 }
 
+InterconnectReceiver &
+AraVLSU::predicateReceiver()
+{
+    return predicateInput;
+}
+
+bool
+AraVLSU::PredicateInput::reserveReception(TransferKey key, TransferKind kind,
+                                          uint32_t bytes)
+{
+    panic_if(!bytes, "Empty VLSU predicate");
+    return vlsu.reservePredicate(key, kind);
+}
+
 void
+AraVLSU::PredicateInput::receive(const InterconnectPacket &packet)
+{
+    vlsu.receivePredicate(packet);
+}
+
+bool
+AraVLSU::reservePredicate(const TransferKey &key, TransferKind kind)
+{
+    panic_if(kind != TransferKind::Predicate || !key.valid(),
+             "VLSU predicate input got another transfer class");
+    // MaskUnit recibe su tarea antes: la carga o el store pueden no haber
+    // llegado todavía. Sin tarea de ese comando no se reserva nada.
+    if (!active || key.task.command != active->task.task.key.command) {
+        ++predicateRetries;
+        return false;
+    }
+    auto &state = *active;
+    panic_if(!state.task.config.masked ||
+                 key.transferId !=
+                     state.predicatesReceived + state.predicatesReserved ||
+                 key.transferId >= state.predicateWords,
+             "VLSU predicate out of order or for an unknown word");
+    // Tras un fault los predicados se aceptan y se descartan al recibirlos.
+    if (state.phase != Phase::MemoryFault &&
+        state.predicates.size() + state.predicatesReserved >=
+            parameters.predicateEntries) {
+        ++predicateRetries;
+        return false;
+    }
+    ++state.predicatesReserved;
+    return true;
+}
+
+void
+AraVLSU::receivePredicate(const InterconnectPacket &packet)
+{
+    panic_if(!active || packet.kind != TransferKind::Predicate ||
+                 packet.key.task.command != active->task.task.key.command ||
+                 !active->predicatesReserved ||
+                 packet.data.size() != packet.sourceRange.size,
+             "VLSU predicate delivery without its reservation");
+    auto &state = *active;
+    --state.predicatesReserved;
+    ++state.predicatesReceived;
+    if (state.phase == Phase::MemoryFault) {
+        ++discardedPredicates;
+        wakeup();
+        return;
+    }
+    // Un 0/1 por elemento de la palabra: el bit del elemento e es el bit
+    // e - 8 * sourceRange.offset de los bytes de v0 recibidos.
+    const auto &range = packet.destinationRange;
+    const auto eb = state.elementBytes;
+    panic_if(range.offset % eb || range.size % eb ||
+                 (!state.predicates.empty() &&
+                  state.predicates.back().range.end() != range.offset),
+             "VLSU predicate words are not contiguous whole elements");
+    StoredPredicate stored;
+    stored.range = range;
+    const uint64_t first_bit = uint64_t{packet.sourceRange.offset} * 8;
+    for (uint32_t offset = 0; offset < range.size; offset += eb) {
+        const uint64_t element = (range.offset + offset) / eb;
+        panic_if(element < first_bit ||
+                     (element - first_bit) / 8 >= packet.data.size(),
+                 "VLSU predicate does not cover its word elements");
+        const uint64_t bit = element - first_bit;
+        stored.active.push_back((packet.data[bit / 8] >> (bit % 8)) & 1);
+    }
+    state.predicates.push_back(std::move(stored));
+    wakeup();
+}
+
+bool
+AraVLSU::predicatesCover(const TaskState &state, uint32_t first_byte,
+                         uint32_t end_byte) const
+{
+    // La cola es contigua y empieza en la palabra de nextElement.
+    return !state.predicates.empty() &&
+           state.predicates.front().range.offset <= first_byte &&
+           state.predicates.back().range.end() >= end_byte;
+}
+
+bool
+AraVLSU::elementActive(const TaskState &state, uint32_t element) const
+{
+    const uint64_t byte = uint64_t{element} * state.elementBytes;
+    for (const auto &stored : state.predicates) {
+        if (byte >= stored.range.offset && byte < stored.range.end()) {
+            return stored.active[(byte - stored.range.offset) /
+                                 state.elementBytes] != 0;
+        }
+    }
+    panic("VLSU element has no stored predicate");
+}
+
+void
+AraVLSU::releasePredicates(TaskState &state)
+{
+    // Una palabra ya no hace falta cuando ningún bloque futuro la toca.
+    const uint64_t next_byte =
+        uint64_t{state.nextElement} * state.elementBytes;
+    while (!state.predicates.empty() &&
+           state.predicates.front().range.end() <= next_byte) {
+        state.predicates.pop_front();
+    }
+}
+
+AraVLSU::PrepareResult
 AraVLSU::prepareBlock()
 {
     auto &state = *active;
@@ -178,9 +326,59 @@ AraVLSU::prepareBlock()
                  state.nextElement >= state.task.task.elements.end() ||
                  state.nextRequestId == InvalidRequestId,
              "Invalid VLSU block progress or exhausted request identifiers");
-    const auto plan = planMemoryBlock(
-        state.task.memory.base, state.elementBytes, state.nextElement,
-        state.task.task.elements.end(), state.limits);
+    auto plan = planMemoryBlock(state.task.memory.base, state.elementBytes,
+                                state.nextElement,
+                                state.task.task.elements.end(), state.limits);
+
+    // Predicación: sólo los elementos activos acceden a memoria y al VRF.
+    // Hacen falta los predicados de todas las palabras del bloque.
+    std::vector<uint8_t> activity;
+    if (state.task.config.masked) {
+        const auto eb = state.elementBytes;
+        if (!predicatesCover(state, plan.elements.firstElement * eb,
+                             plan.elements.end() * eb)) {
+            ++predicateWaitCycles;
+            return PrepareResult::WaitPredicates;
+        }
+        std::optional<uint32_t> first_active;
+        uint32_t last_active = 0;
+        for (auto e = plan.elements.firstElement; e < plan.elements.end();
+             ++e) {
+            if (elementActive(state, e)) {
+                if (!first_active) {
+                    first_active = e;
+                }
+                last_active = e;
+            }
+        }
+        if (!first_active) {
+            // Ningún elemento activo: ni paquete, ni traducción, ni VRF.
+            ++maskedOffBlocks;
+            inactiveElements += plan.elements.elementCount;
+            state.nextElement = plan.elements.end();
+            releasePredicates(state);
+            return PrepareResult::Skipped;
+        }
+        // Recortar del primer al último activo. Los inactivos anteriores se
+        // saltan; los posteriores se planifican en el bloque siguiente. Un
+        // recorte de un bloque válido sigue sin cruzar línea ni página.
+        inactiveElements += *first_active - plan.elements.firstElement;
+        const ElementRange trimmed{*first_active,
+                                   last_active - *first_active + 1};
+        plan.virtualAddress =
+            (plan.virtualAddress +
+             Addr{*first_active - plan.elements.firstElement} * eb) &
+            addressMask;
+        plan.elements = trimmed;
+        plan.bytes = trimmed.elementCount * eb;
+        for (auto e = trimmed.firstElement; e < trimmed.end(); ++e) {
+            const bool on = elementActive(state, e);
+            if (!on) {
+                ++inactiveElements;
+            }
+            activity.push_back(on);
+        }
+    }
 
     state.block.emplace();
     auto &block = *state.block;
@@ -197,8 +395,15 @@ AraVLSU::prepareBlock()
         ByteRange{plan.elements.firstElement * state.elementBytes, plan.bytes};
     request.virtualAddress = plan.virtualAddress;
     request.size = plan.bytes;
-    // Sin predicación: todos los bytes del bloque están habilitados.
+    // Sin predicación todos los bytes están habilitados; con ella, sólo los
+    // de elementos activos (el primero y el último lo son siempre).
     request.byteEnable.assign(plan.bytes, 1);
+    for (std::size_t i = 0; i < activity.size(); ++i) {
+        if (!activity[i]) {
+            std::fill_n(request.byteEnable.begin() + i * state.elementBytes,
+                        state.elementBytes, uint8_t{0});
+        }
+    }
     request.pc = state.task.pc;
     request.requestorId = state.task.requestorId;
     block.splitElement = plan.splitElement;
@@ -221,13 +426,20 @@ AraVLSU::prepareBlock()
                  "VRF mapping of a VLSU block has gaps or overlaps");
         BlockVrfAccess access;
         access.laneId = fragment.laneId;
+        access.bufferOffset = next_offset - request.dataRange.offset;
+        // Una carga sólo escribe en el VRF los bytes activos; un store lee
+        // la palabra entera y es la petición la que no escribe inactivos.
+        ByteEnable enable(fragment.originalRange.size, 1);
+        if (request.direction == MemoryDirection::Load) {
+            const auto first =
+                request.byteEnable.begin() + access.bufferOffset;
+            enable.assign(first, first + fragment.originalRange.size);
+        }
         access.access = VrfAccess{
             VrfAccessKey{request.taskKey,
                          VrfRequester{VrfRequesterKind::Vlsu, std::nullopt},
                          state.nextAccessId++},
-            request.registerRef, fragment.originalRange,
-            ByteEnable(fragment.originalRange.size, 1)};
-        access.bufferOffset = next_offset - request.dataRange.offset;
+            request.registerRef, fragment.originalRange, std::move(enable)};
         next_offset = fragment.originalRange.end();
         block.accesses.push_back(std::move(access));
     }
@@ -251,6 +463,7 @@ AraVLSU::prepareBlock()
         request.storeData.assign(plan.bytes, 0);
         state.phase = Phase::PublishReads;
     }
+    return PrepareResult::Ready;
 }
 
 void
@@ -420,7 +633,12 @@ AraVLSU::evaluate()
     // before sending because backend callbacks may be synchronous.
     switch (state.phase) {
         case Phase::Prepare:
-            prepareBlock();
+            // Sin activos, el bloque se salta: puede ser el último.
+            if (prepareBlock() == PrepareResult::Skipped &&
+                state.nextElement == state.task.task.elements.end()) {
+                finish();
+                return;
+            }
             break;
         case Phase::PublishReads:
             publishAccesses(false);
@@ -441,6 +659,11 @@ AraVLSU::evaluate()
             state.phase = Phase::Prepare;
             break;
         case Phase::MemoryFault:
+            // Recibir y descartar antes los predicados que MaskUnit aún
+            // tiene que enviar: su tarea sólo termina al entregarlos todos.
+            if (state.predicatesReceived != state.predicateWords) {
+                return;
+            }
             finish();
             return;
         case Phase::GatherReads:
@@ -544,6 +767,9 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                           addressMask) >= request.size,
                      "Memory fault address is outside the active block");
             active->fault = response.fault;
+            // Los predicados guardados ya no se usan; los que falten se
+            // descartarán al llegar.
+            active->predicates.clear();
             // No se escribe una carga fallida ni se inicia otro bloque.
             // El sequencer usará este elementIndex como finalVstart.
             active->phase = Phase::MemoryFault;
@@ -572,6 +798,7 @@ AraVLSU::closeBlock()
     }
     state.nextElement = request.elements.end();
     state.block.reset();
+    releasePredicates(state);
 }
 
 void
@@ -587,6 +814,9 @@ AraVLSU::finish()
                   (active->block ||
                    active->nextElement != active->task.task.elements.end())),
              "Cannot finish a VLSU task with unfinished blocks");
+    panic_if(active->predicatesReceived != active->predicateWords ||
+                 active->predicatesReserved || !active->predicates.empty(),
+             "Cannot finish a VLSU task with pending predicates");
     const UnitCompletion completion{active->task.task.key,
                                     active->fault
                                         ? UnitCompletionStatus::MemoryFault

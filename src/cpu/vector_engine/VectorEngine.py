@@ -178,6 +178,11 @@ class VectorEngine(ClockedObject):
         64, "Maximum bytes per unit-stride block and block buffer"
     )
     memory_active_blocks = Param.UInt32(1, "One active unit-stride block")
+    memory_predicate_entries = Param.UInt32(
+        0,
+        "VLSU predicate entries for masked memory; zero resolves to the "
+        "VRF words one block can span",
+    )
     memory_vrf_inputs_per_lane = Param.UInt32(
         1, "Persistent VLSU word-access inputs per lane register file"
     )

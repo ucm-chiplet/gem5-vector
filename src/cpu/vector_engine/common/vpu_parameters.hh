@@ -295,6 +295,10 @@ struct VlsuParameters
     uint32_t maxBlockBytes = 64;
     uint32_t activeBlocks = 1;
     uint32_t vrfInputsPerLane = 1;
+    // Predicados de palabras del VRF que la VLSU guarda para la memoria
+    // enmascarada (fase 3.2-C). VectorEngine resuelve el cero al mínimo
+    // que garantiza progreso: las palabras que puede abarcar un bloque.
+    uint32_t predicateEntries = 0;
 };
 
 /** Tamaño de dirección de la CPU y peticiones pendientes hacia memoria. */

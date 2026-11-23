@@ -71,7 +71,9 @@ struct VectorMemoryRequest
     uint32_t size = 0;
     // Vacío en carga; size bytes ya capturados del VRF en store.
     ByteBuffer storeData;
-    // size entradas a uno; no es la máscara de predicación.
+    // size entradas 0/1. Sin predicación, todas a uno; con ella (fase
+    // 3.2-C), a cero los bytes de elementos inactivos. El bloque empieza y
+    // acaba en un elemento activo, así que la primera y la última valen 1.
     ByteEnable byteEnable;
     // Metadatos originales de CPU; contextId viaja dentro de taskKey.
     Addr pc = 0;

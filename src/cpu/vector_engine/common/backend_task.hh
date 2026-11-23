@@ -94,10 +94,11 @@ struct SlideTask
  * es Mask. destination y destinationRange son el grupo y los bytes que
  * escribe la operación enmascarada, con EEW destinationEewBits.
  *
- * consumer indica quién escribe el destino: Lanes (aritmética, 3.2-A),
- * cuyos predicados viajan por la red a la cola de cada lane, o Slide
- * (3.2-B), que los recibe por un canal directo, como la SLDU de Ara de la
- * MASKU. La memoria enmascarada pertenece a 3.2-C.
+ * consumer indica quién usa los predicados: Lanes (aritmética, 3.2-A),
+ * por la red a la cola de cada lane; Slide (3.2-B) o Vlsu (3.2-C), por un
+ * canal directo, como la SLDU y la VLSU de Ara reciben la máscara de la
+ * MASKU. En memoria, destination es el grupo de datos (destino de una
+ * carga o fuente de un store).
  *
  * checkAvailability indica que el comando está registrado en la
  * disponibilidad por palabras: MaskUnit espera entonces cada palabra de v0

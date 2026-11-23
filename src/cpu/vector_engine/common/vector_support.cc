@@ -257,6 +257,12 @@ VectorSupport::checkStructure(const VectorCommand &command)
         if (!check_reg(memory.dataReg)) {
             return RejectionReason::InvalidRegisterGroup;
         }
+        // Vector Masking: una carga enmascarada no puede escribir en v0.
+        // Un store no tiene destino vectorial: puede guardar v0.
+        if (config.masked && memory.direction == MemoryDirection::Load &&
+            memory.dataReg.firstReg == 0) {
+            return RejectionReason::InvalidRegisterGroup;
+        }
     }
     return std::nullopt;
 }
@@ -305,10 +311,9 @@ VectorSupport::checkCommand(const VectorCommand &command, uint32_t vlen_bytes,
         }
     } else if (const auto *memory =
                    std::get_if<MemoryCommand>(&command.payload)) {
-        // Memoria enmascarada: fase 3.2-C. No se ejecuta como si todos los
-        // elementos estuvieran activos.
-        if (command.fpContext || config.masked ||
-            !supportsMemory(*memory, config.sewBits)) {
+        // La memoria enmascarada se admite desde la fase 3.2-C: la VLSU sólo
+        // accede a memoria y al VRF para los elementos activos.
+        if (command.fpContext || !supportsMemory(*memory, config.sewBits)) {
             return RejectionReason::UnsupportedConfiguration;
         }
     } else if (const auto *slide =

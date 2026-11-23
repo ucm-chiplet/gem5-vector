@@ -3,6 +3,7 @@
 #ifndef __CPU_VECTOR_ENGINE_VPU_VLSU_ARA_VLSU_HH__
 #define __CPU_VECTOR_ENGINE_VPU_VLSU_ARA_VLSU_HH__
 
+#include <deque>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "cpu/vector_engine/common/memory_types.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/common/unit_completion.hh"
+#include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
 #include "cpu/vector_engine/vpu/vlsu/memory_block_planner.hh"
@@ -46,6 +48,27 @@ namespace gem5::vector_engine
  * se valida la coherencia de la tarea con el mapper y la capacidad efectiva.
  * El propietario coordina drain: el trabajo admitido termina y sólo se
  * destruye el módulo cuando isIdle(). No hay reset ni cancelación activa.
+ *
+ * Predicación (fase 3.2-C). En una carga o store enmascarado sólo los
+ * elementos activos acceden a memoria y al VRF (RVV 1.0, edición 20240411,
+ * Vector Loads and Stores: «only access memory or raise exceptions for
+ * active elements»). MaskUnit entrega por un canal directo el predicado de
+ * cada palabra del grupo de datos, en orden; la VLSU los guarda en una
+ * cola de predicateEntries palabras y libera cada una cuando nextElement
+ * la ha dejado atrás. Antes de formar un bloque espera los predicados de
+ * todas sus palabras; el mínimo de entradas cubre las de un bloque, así
+ * que la cola nunca retiene la palabra que falta.
+ *
+ * Con ellos, el bloque planificado se recorta del primer al último
+ * elemento activo: dirección, índice de fault y paquete empiezan en un
+ * elemento activo. Un bloque sin activos no genera memoria ni VRF. Entre
+ * el primero y el último, los inactivos van con byte enable a cero en la
+ * petición (un store no los escribe) y en las escrituras de carga al VRF
+ * (conservan su valor, válido con mu y ma). Los paquetes de varios
+ * elementos no cruzan página, así que una traducción del bloque siempre
+ * corresponde a una página con algún elemento activo. Tras un fault, la
+ * VLSU recibe y descarta los predicados restantes antes de terminar, para
+ * que la tarea de máscara pueda cerrarse.
  */
 class AraVLSU
 {
@@ -68,6 +91,9 @@ class AraVLSU
     // Copia la tarea si hay capacidad; Accepted no indica finalización.
     TransferResult acceptTask(const MemoryTask &task);
 
+    // Canal directo de MaskUnit para los predicados (fase 3.2-C).
+    InterconnectReceiver &predicateReceiver();
+
     // Entrada persistente input de la LRF lane_id. Ofrece el input-ésimo
     // acceso publicado y no concedido del bloque activo en esa lane.
     VrfRequestPort vrfPort(LaneId lane_id, uint32_t input);
@@ -87,6 +113,37 @@ class AraVLSU
     }
 
   private:
+    /** Receptor de predicados de MaskUnit; reenvía a la VLSU. */
+    class PredicateInput : public InterconnectReceiver
+    {
+      public:
+        explicit PredicateInput(AraVLSU &vlsu) : vlsu(vlsu) {}
+        bool reserveReception(TransferKey key, TransferKind kind,
+                              uint32_t bytes) override;
+        void receive(const InterconnectPacket &packet) override;
+
+      private:
+        AraVLSU &vlsu;
+    };
+
+    /** Actividad de los elementos de una palabra del grupo de datos. */
+    struct StoredPredicate
+    {
+        // Bytes de la palabra, relativos al grupo, y un 0/1 por elemento.
+        ByteRange range;
+        std::vector<uint8_t> active;
+    };
+
+    /** Resultado de preparar el siguiente bloque. */
+    enum class PrepareResult
+    {
+        Ready,
+        // Faltan predicados del bloque: se reintenta en otra evaluación.
+        WaitPredicates,
+        // Ningún elemento activo: se avanzó nextElement sin bloque.
+        Skipped,
+    };
+
     // Fases del bloque activo. PUBLISH crea las ofertas al VRF; GATHER y
     // SCATTER esperan todas sus respuestas. WAIT_MEMORY espera la única
     // respuesta terminal del backend. Sólo las fases sin operación aceptada
@@ -162,6 +219,12 @@ class AraVLSU
         Phase phase = Phase::Prepare;
         std::optional<BlockState> block;
         std::optional<FaultInfo> fault;
+        // Predicación: palabras del grupo de datos que enviará MaskUnit,
+        // recibidas, reservadas y guardadas en orden creciente.
+        uint32_t predicateWords = 0;
+        uint32_t predicatesReceived = 0;
+        uint32_t predicatesReserved = 0;
+        std::deque<StoredPredicate> predicates;
     };
 
     ModuleStats stats;
@@ -182,6 +245,11 @@ class AraVLSU
     statistics::Scalar vrfWritesGranted;
     statistics::Scalar vrfGatherTicks;
     statistics::Scalar vrfScatterTicks;
+    statistics::Scalar maskedOffBlocks;
+    statistics::Scalar inactiveElements;
+    statistics::Scalar predicateWaitCycles;
+    statistics::Scalar predicateRetries;
+    statistics::Scalar discardedPredicates;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const VlsuParameters &parameters;
@@ -191,6 +259,7 @@ class AraVLSU
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     std::optional<TaskState> active;
+    PredicateInput predicateInput;
     // Un solo evento evita duplicar reintentos y no depende de actividad CPU.
     EventFunctionWrapper progressEvent;
 
@@ -198,7 +267,13 @@ class AraVLSU
     BlockVrfAccess &findAccess(const VrfAccessKey &key, AccessPhase phase);
     void recvVrfGrant(const VrfAccessKey &key);
     void validateTask(const MemoryTask &task) const;
-    void prepareBlock();
+    PrepareResult prepareBlock();
+    bool predicatesCover(const TaskState &state, uint32_t first_byte,
+                         uint32_t end_byte) const;
+    bool elementActive(const TaskState &state, uint32_t element) const;
+    void releasePredicates(TaskState &state);
+    bool reservePredicate(const TransferKey &key, TransferKind kind);
+    void receivePredicate(const InterconnectPacket &packet);
     void publishAccesses(bool write);
     bool hasReadyWork() const;
     void evaluate();

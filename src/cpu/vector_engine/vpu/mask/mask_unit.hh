@@ -74,9 +74,10 @@ namespace gem5::vector_engine
  * - Predicado: los bytes de v0 que contienen los bits de una palabra
  *   destino. Viajan sin reordenar, como TransferKind::Predicate. Para la
  *   aritmética van de la lane de v0 a la del destino, sin red si
- *   coinciden. Para una slide (fase 3.2-B) van por un canal directo a
- *   SlideUnit, otra unidad global, que reserva su recepción en el buffer
- *   de ensamblado de la palabra destino.
+ *   coinciden. Para una slide (fase 3.2-B) o un acceso a memoria (3.2-C)
+ *   van por un canal directo a SlideUnit o AraVLSU, unidades globales que
+ *   reservan su recepción con su propio recurso: el buffer de ensamblado
+ *   de la palabra destino o la cola de predicados de la VLSU.
  *
  * Recursos finitos y su ciclo de vida:
  *

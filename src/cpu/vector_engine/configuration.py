@@ -179,11 +179,15 @@ class VlsuConfiguration:
     elementos enteros de cada SEW habilitado. Los bloques se recortan
     además por línea, página y final del rango. vrf_inputs_per_lane fija
     cuántos accesos por palabra puede ofrecer la VLSU a la vez a cada LRF.
+    predicate_entries son los predicados de palabras del VRF que guarda
+    para la memoria enmascarada (fase 3.2-C); cero usa el mínimo que
+    garantiza progreso, las palabras que puede abarcar un bloque.
     """
 
     max_block_bytes: int = 64
     active_blocks: int = 1
     vrf_inputs_per_lane: int = 1
+    predicate_entries: int = 0
 
 
 @dataclass(frozen=True)
@@ -339,6 +343,7 @@ class VpuConfiguration:
             "memory_max_block_bytes": self.vlsu.max_block_bytes,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
+            "memory_predicate_entries": self.vlsu.predicate_entries,
             "address_bits": self.memory.address_bits,
             "memory_max_outstanding_packets": (
                 self.memory.max_outstanding_packets

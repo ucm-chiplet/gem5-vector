@@ -57,8 +57,8 @@ MaskUnit::MaskUnit(
                        "Predicates accepted by the interconnect"),
       predicatesDirect(&stats, "predicatesDirect",
                        statistics::units::Count::get(),
-                       "Predicates delivered to a global unit (slides) by "
-                       "the direct channel"),
+                       "Predicates delivered to a global unit (slides, "
+                       "VLSU) by the direct channel"),
       predicateBytes(&stats, "predicateBytes", statistics::units::Byte::get(),
                      "v0 bytes carried by predicates, local and remote"),
       predicateRetries(&stats, "predicateRetries",
@@ -128,7 +128,8 @@ MaskUnit::validateTask(const MaskTask &task) const
                  unit.key.taskId != MaskTaskId || !config.masked,
              "Invalid mask task identity or unit");
     panic_if(task.consumer != VectorUnitClass::Lanes &&
-                 task.consumer != VectorUnitClass::Slide,
+                 task.consumer != VectorUnitClass::Slide &&
+                 task.consumer != VectorUnitClass::Vlsu,
              "Mask task without a supported consumer");
     panic_if(task.checkAvailability && slices.empty(),
              "Mask task needs word availability that does not exist");
@@ -359,8 +360,8 @@ MaskUnit::deliver(TaskState &state, std::size_t index)
     packet.data.assign(first, first + destination.maskBytes.size);
     packet.byteEnable.assign(destination.maskBytes.size, 1);
 
-    // Slide: canal directo hacia la unidad global, sin red. Su receptor
-    // sólo acepta si la palabra destino ya tiene buffer de ensamblado.
+    // Slide o VLSU: canal directo hacia la unidad global, sin red. Cada
+    // receptor decide con su propio recurso si puede aceptar.
     if (state.task.consumer != VectorUnitClass::Lanes) {
         auto &receiver = unitReceiver(state.task.consumer);
         if (!receiver.reserveReception(

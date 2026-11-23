@@ -163,7 +163,11 @@ VectorMemoryBackend::validateRequest(const VectorMemoryRequest &request) const
                  !request.registerRef.valid() || !request.dataRange.valid() ||
                  request.dataRange.size != request.size ||
                  request.virtualAddress > addressMask ||
-                 request.byteEnable != ByteEnable(request.size, 1),
+                 request.byteEnable.size() != request.size ||
+                 std::any_of(request.byteEnable.begin(),
+                             request.byteEnable.end(),
+                             [](uint8_t enable) { return enable > 1; }) ||
+                 !request.byteEnable.front() || !request.byteEnable.back(),
              "Invalid vector memory block descriptor");
     // Sólo un store trae datos de entrada; una carga los recibirá de memoria.
     uint32_t store_bytes = 0;
@@ -231,6 +235,14 @@ VectorMemoryBackend::makeFragments()
         auto request = std::make_shared<Request>(
             address, size, Request::Flags(0), logical.requestorId, logical.pc,
             logical.taskKey.command.contextId);
+        // Predicación (fase 3.2-C): los bytes de elementos inactivos van
+        // deshabilitados. Una escritura no los modifica (Packet::writeData);
+        // una lectura los devuelve, pero la VLSU no los escribe en el VRF.
+        const auto first = logical.byteEnable.begin() + offset;
+        if (std::find(first, first + size, 0) != first + size) {
+            std::vector<bool> enable(first, first + size);
+            request->setByteEnable(enable);
+        }
         active->fragments.push_back(std::make_unique<FragmentState>(
             *this, active->fragments.size(), offset, std::move(request)));
         ++fragmentsCreated;
@@ -359,12 +371,17 @@ VectorMemoryBackend::sendFragment(FragmentState &fragment)
         auto *packet = new Packet(fragment.request,
                                   load ? MemCmd::ReadReq : MemCmd::WriteReq);
         // El paquete posee su buffer. Copiar los bytes evita compartir memoria
-        // cuya liberación pudiera confundirse con la del buffer lógico.
-        packet->allocate();
-        if (!load) {
-            std::copy_n(active->data.data() + fragment.offset,
-                        fragment.request->getSize(),
-                        packet->getPtr<uint8_t>());
+        // cuya liberación pudiera confundirse con la del buffer lógico. Un
+        // store enmascarado (fase 3.2-C) es una escritura con byte enable:
+        // gem5 no deja escribir en ella con getPtr, así que se le entrega
+        // un buffer propio ya lleno, que el paquete libera al destruirse.
+        if (load) {
+            packet->allocate();
+        } else {
+            const auto size = fragment.request->getSize();
+            auto *bytes = new uint8_t[size];
+            std::copy_n(active->data.data() + fragment.offset, size, bytes);
+            packet->dataDynamic(bytes);
         }
         packet->pushSenderState(new ReturnState(active.get(), fragment.index));
         fragment.retryPacket = packet;

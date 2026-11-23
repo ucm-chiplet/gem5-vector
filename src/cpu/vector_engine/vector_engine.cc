@@ -159,7 +159,19 @@ VectorEngine::makeConfiguration(const Params &params)
     // Cero es prioridad estricta, como Ara; sólo actúa con priority.
     config.vrfArbitration.maxWait = params.vrf_arbitration_max_wait;
     config.vlsu = {params.memory_max_block_bytes, params.memory_active_blocks,
-                   params.memory_vrf_inputs_per_lane};
+                   params.memory_vrf_inputs_per_lane,
+                   params.memory_predicate_entries};
+    // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
+    // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
+    // sus predicados a la vez. Cero se resuelve a ese mínimo.
+    fatal_if(!word_bytes, "VectorEngine requires a positive lane word");
+    const uint32_t block_words =
+        (params.memory_max_block_bytes + word_bytes - 1) / word_bytes + 1;
+    if (config.vlsu.predicateEntries == 0) {
+        config.vlsu.predicateEntries = block_words;
+    }
+    fatal_if(config.vlsu.predicateEntries < block_words,
+             "memory_predicate_entries must cover the VRF words of one block");
     config.memory = {params.address_bits,
                      params.memory_max_outstanding_packets};
     // La red se construye siempre; el modelo se elige aquí, una sola vez.
@@ -506,8 +518,11 @@ VectorEngine::VectorEngine(const Params &params)
                      "VectorEngine received an invalid predicate lane");
             return lanes[lane_id]->predicateReceiver();
         },
-        // Canal directo hacia una unidad global consumidora (slides).
+        // Canal directo hacia una unidad global consumidora.
         [this](VectorUnitClass unit) -> InterconnectReceiver & {
+            if (unit == VectorUnitClass::Vlsu) {
+                return vlsu->predicateReceiver();
+            }
             panic_if(unit != VectorUnitClass::Slide,
                      "VectorEngine has no predicate input for that unit");
             return slideUnit->predicateReceiver();

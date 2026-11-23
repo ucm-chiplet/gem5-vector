@@ -122,9 +122,9 @@ namespace gem5::vector_engine
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
  *
- * Un comando aritmético (fase 3.2-A) o slide (3.2-B) enmascarado tiene
- * además una tarea de MaskUnit (MaskTaskId) que reparte los bits de v0 a
- * quien escribe su destino. Se envía
+ * Un comando aritmético (fase 3.2-A), slide (3.2-B) o de memoria (3.2-C)
+ * enmascarado tiene además una tarea de MaskUnit (MaskTaskId) que reparte
+ * los bits de v0 a quien escribe su destino o lee su fuente de store. Se envía
  * antes que la de las lanes del mismo comando y, como todas, en orden de
  * inicio; el comando se cierra cuando llegan ambas finalizaciones. La
  * dependencia de v0 está en el scoreboard como la de cualquier fuente.

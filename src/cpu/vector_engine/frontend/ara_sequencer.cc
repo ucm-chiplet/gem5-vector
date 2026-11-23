@@ -268,9 +268,9 @@ AraSequencer::makeTask(const VectorCommand &command) const
 MaskTask
 AraSequencer::makeMaskTask(const BackendTask &task) const
 {
-    // Aritmética (fase 3.2-A) y slides (3.2-B) admiten vm=0; la memoria
-    // enmascarada se rechaza en la admisión hasta 3.2-C. El destino usa
-    // SEW en ambas familias.
+    // Aritmética (3.2-A), slides (3.2-B) y memoria unit-stride (3.2-C)
+    // admiten vm=0. El grupo controlado por la máscara usa SEW en las tres;
+    // en memoria es el registro de datos, destino o fuente de un store.
     MaskTask mask;
     const UnitTask *unit = nullptr;
     if (const auto *arithmetic = std::get_if<ArithmeticTask>(&task)) {
@@ -285,6 +285,12 @@ AraSequencer::makeMaskTask(const BackendTask &task) const
         mask.destination = slide->slide.destination;
         mask.destinationRange = slide->destinationRange;
         mask.consumer = VectorUnitClass::Slide;
+    } else if (const auto *memory = std::get_if<MemoryTask>(&task)) {
+        unit = &memory->task;
+        mask.config = memory->config;
+        mask.destination = memory->memory.dataReg;
+        mask.destinationRange = memory->dataRange;
+        mask.consumer = VectorUnitClass::Vlsu;
     }
     panic_if(!unit || !mask.config.masked,
              "Mask task for a command without predication support");

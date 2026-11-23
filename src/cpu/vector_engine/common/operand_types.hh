@@ -96,7 +96,7 @@ struct ScalarDestination
  *   eewBits = 1 y un único registro (emul M1, ver RVV 1.0, Mask Register
  *   Layout). Se declara si el comando es enmascarado; la aritmética lo
  *   admite desde la fase 3.2-A (MaskUnit), las slides desde la 3.2-B y
- *   la memoria aún no.
+ *   la memoria unit-stride desde la 3.2-C.
  * - Escalares capturados: sin grupo (emul Invalid); una dirección tampoco
  *   es un elemento vectorial (eewBits = 0).
  * - Destino escalar (ScalarDestination): preparado, sin productor.
