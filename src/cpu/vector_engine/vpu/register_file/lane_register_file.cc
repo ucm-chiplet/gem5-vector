@@ -17,6 +17,7 @@ namespace gem5::vector_engine
 LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
                                    const AddressMapper &mapper,
                                    const BankParameters &parameters,
+                                   const VrfArbitrationParameters &arbitration,
                                    LaneId lane_id, ResponsePort lane_responses,
                                    ResponsePort vlsu_responses,
                                    ResponsePort slide_responses)
@@ -41,6 +42,27 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
       conflictWaitCycles(&stats, "conflictWaitCycles",
                          statistics::units::Cycle::get(),
                          "Request-cycles with row/order conflict; overlap"),
+      groupGrants(&stats, "groupGrants", statistics::units::Count::get(),
+                  "Granted accesses per requester group"),
+      groupGrantWaitCycles(&stats, "groupGrantWaitCycles",
+                           statistics::units::Cycle::get(),
+                           "Sum of eligible-to-grant VPU cycles per group"),
+      groupMaxGrantWaitCycles(&stats, "groupMaxGrantWaitCycles",
+                              statistics::units::Cycle::get(),
+                              "Longest eligible-to-grant wait per group"),
+      promotedGrants(&stats, "promotedGrants", statistics::units::Count::get(),
+                     "Low-priority grants obtained after the wait limit"),
+      arbitrationLossIntraCycles(
+          &stats, "arbitrationLossIntraCycles",
+          statistics::units::Cycle::get(),
+          "Serviceable request-cycles lost only to the same command"),
+      arbitrationLossInterCycles(
+          &stats, "arbitrationLossInterCycles",
+          statistics::units::Cycle::get(),
+          "Serviceable request-cycles lost to another command"),
+      arbitrationLossPairs(
+          &stats, "arbitrationLossPairs", statistics::units::Count::get(),
+          "Inter-command losses per winner group x loser group"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -48,6 +70,7 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
       laneResponses(std::move(lane_responses)),
       vlsuResponses(std::move(vlsu_responses)),
       slideResponses(std::move(slide_responses)),
+      policy(arbitration),
       arbitrationEvent([this] { arbitrate(); },
                        owner.name() + ".lrf" + std::to_string(lane_id) +
                            ".arbitrate",
@@ -63,7 +86,6 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
     fatal_if(geometry.banksPerLane > std::numeric_limits<int>::max(),
              "LRF bank statistics exceed representable size");
     pending.resize(geometry.banksPerLane);
-    nextInput.resize(geometry.banksPerLane);
     for (BankId bank = 0; bank < geometry.banksPerLane; ++bank) {
         fatal_if(parameters.accessEntries > pending[bank].max_size(),
                  "LRF return entries exceed host container capacity");
@@ -77,12 +99,33 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
             },
             stats));
         pending[bank].resize(parameters.accessEntries);
-        nextInput[bank].resize(banks[bank]->portCount(), 0);
+        policy.addBank(banks[bank]->portCount());
     }
     waitCycles.init(geometry.banksPerLane);
     capacityWaitCycles.init(geometry.banksPerLane);
     portWaitCycles.init(geometry.banksPerLane);
     conflictWaitCycles.init(geometry.banksPerLane);
+    // Estadísticas por grupo de peticionario, con el nombre de cada grupo.
+    for (auto *group_stat :
+         {&groupGrants, &groupGrantWaitCycles, &groupMaxGrantWaitCycles,
+          &promotedGrants, &arbitrationLossIntraCycles,
+          &arbitrationLossInterCycles}) {
+        group_stat->init(NumVrfRequesterGroups);
+    }
+    arbitrationLossPairs.init(NumVrfRequesterGroups, NumVrfRequesterGroups);
+    for (std::size_t g = 0; g < NumVrfRequesterGroups; ++g) {
+        const auto *name =
+            vrfRequesterGroupName(static_cast<VrfRequesterGroup>(g));
+        for (auto *group_stat :
+             {&groupGrants, &groupGrantWaitCycles, &groupMaxGrantWaitCycles,
+              &promotedGrants, &arbitrationLossIntraCycles,
+              &arbitrationLossInterCycles}) {
+            group_stat->subname(g, name);
+        }
+        // Filas: grupo ganador; columnas: grupo que pierde el banco.
+        arbitrationLossPairs.subname(g, name);
+        arbitrationLossPairs.ysubname(g, name);
+    }
 }
 
 LaneRegisterFile::~LaneRegisterFile()
@@ -95,7 +138,16 @@ LaneRegisterFile::bindRequestPort(VrfRequestPort port)
 {
     fatal_if(started || !port.peek || !port.granted,
              "LRF ports must be bound before execution with valid callbacks");
+    fatal_if(!port.group, "LRF port '%s' has no requester group", port.name);
     inputs.push_back(std::move(port));
+}
+
+void
+LaneRegisterFile::attachAvailability(WordAvailability &slice)
+{
+    fatal_if(started || availability,
+             "LRF availability must be attached once, before execution");
+    availability = &slice;
 }
 
 bool
@@ -219,65 +271,66 @@ LaneRegisterFile::arbitrate()
             panic_if(write->data.size() != access.range.size,
                      "LRF write data does not match its byte range");
         }
-        candidates[i] = Candidate{*offer,      std::move(mapping),
+        // eligibleAt es un flanco VPU fijo desde que se preparó la oferta:
+        // la diferencia mide cuántos ciclos lleva compitiendo sin concesión.
+        const Cycles waited((curTick() - offer->eligibleAt) /
+                            owner.clockPeriod());
+        const auto group = *inputs[i].group;
+        candidates[i] = Candidate{*offer,
+                                  std::move(mapping),
                                   isVrfWrite(*offer->request),
-                                  false,       access.key,
-                                  static_cast<uint16_t>(access.reg.firstReg)};
+                                  false,
+                                  access.key,
+                                  static_cast<uint16_t>(access.reg.firstReg),
+                                  group,
+                                  policy.standing(group, waited),
+                                  waited,
+                                  false};
     }
+    // Antes de conceder: qué candidatos podría atender su banco este ciclo.
+    // Sólo sirve para atribuir pérdidas; no cambia la decisión.
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i]) {
+            candidates[i]->serviceable = canBeServed(i, candidates);
+        }
+    }
+    // Cada puerto físico concede como mucho una petición por ciclo. Los
+    // niveles se prueban en orden y, dentro de cada uno, desde su turno;
+    // con round-robin hay un solo nivel y el recorrido es el del hito 2.
     for (BankId bank = 0; bank < banks.size(); ++bank) {
         auto &resource = *banks[bank];
         for (std::size_t port = 0; port < resource.portCount(); ++port) {
-            const auto start = nextInput[bank][port];
-            for (std::size_t n = 0; n < candidates.size(); ++n) {
-                const auto i = (start + n) % candidates.size();
-                if (!candidates[i] || candidates[i]->granted) {
-                    continue;
+            bool port_granted = false;
+            for (std::size_t level = 0;
+                 level < policy.levels() && !port_granted; ++level) {
+                const auto start =
+                    policy.start(bank, port, level, candidates.size());
+                for (std::size_t n = 0; n < candidates.size(); ++n) {
+                    const auto i = (start + n) % candidates.size();
+                    if (!candidates[i] || candidates[i]->granted ||
+                        candidates[i]->standing.level != level) {
+                        continue;
+                    }
+                    auto &candidate = *candidates[i];
+                    if (candidate.mapping.bankId != bank ||
+                        !resource.hasCapacity() ||
+                        !resource.portReady(port, candidate.write) ||
+                        resource.conflicts(candidate.mapping.row,
+                                           candidate.mapping.wordByteEnable,
+                                           candidate.write) ||
+                        blockedByOlder(i, candidates)) {
+                        continue;
+                    }
+                    grant(i, port, candidate);
+                    policy.granted(bank, port, level, i, candidates.size());
+                    port_granted = true;
+                    break;
                 }
-                auto &candidate = *candidates[i];
-                if (candidate.mapping.bankId != bank ||
-                    !resource.hasCapacity() ||
-                    !resource.portReady(port, candidate.write) ||
-                    resource.conflicts(candidate.mapping.row,
-                                       candidate.mapping.wordByteEnable,
-                                       candidate.write) ||
-                    blockedByOlder(i, candidates)) {
-                    continue;
-                }
-                grant(i, port, candidate);
-                nextInput[bank][port] = (i + 1) % candidates.size();
-                break;
             }
         }
     }
     if (debug::VrfArbitration) {
-        // Una línea por candidato elegible: entrada, banco, fila, sentido,
-        // peticionario, puerto, comando y si se concedió. Las entradas
-        // siguen el orden de bindRequestPort (flujos de lectura y
-        // escrituras de la lane, VLSU, slide).
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            if (!candidates[i]) {
-                continue;
-            }
-            const auto &c = *candidates[i];
-            const char *kind = "slide";
-            if (c.key.requester.kind == VrfRequesterKind::Lane) {
-                kind = "lane";
-            } else if (c.key.requester.kind == VrfRequesterKind::Vlsu) {
-                kind = "vlsu";
-            }
-            const std::string &port_name =
-                inputs[i].name.empty() ? std::string("-") : inputs[i].name;
-            DPRINTF(VrfArbitration,
-                    "lane=%d cycle=%llu in=%d bank=%d row=%llu %s req=%s "
-                    "port=%s cmd=%llu reg=%d granted=%d\n",
-                    (int)laneId,
-                    (unsigned long long)(curTick() / owner.clockPeriod()),
-                    (int)i, (int)c.mapping.bankId,
-                    (unsigned long long)c.mapping.row, c.write ? "W" : "R",
-                    kind, port_name,
-                    (unsigned long long)c.key.task.command.commandId,
-                    (int)c.firstReg, (int)c.granted);
-        }
+        traceCandidates(candidates);
     }
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         if (!candidates[i] || candidates[i]->granted) {
@@ -305,8 +358,116 @@ LaneRegisterFile::arbitrate()
             ++conflictWaitCycles[bank];
         }
     }
+    recordArbitrationLosses(candidates);
     if (hasOffers()) {
         wakeup();
+    }
+}
+
+bool
+LaneRegisterFile::canBeServed(
+    std::size_t input,
+    const std::vector<std::optional<Candidate>> &candidates) const
+{
+    // Se evalúa antes de conceder nada, con el estado del banco al empezar
+    // el ciclo: entrada libre, algún puerto compatible listo, sin conflicto
+    // con accesos en curso ni con un candidato anterior de la misma palabra.
+    const auto &candidate = *candidates[input];
+    const auto &resource = *banks[candidate.mapping.bankId];
+    if (!resource.hasCapacity() ||
+        resource.conflicts(candidate.mapping.row,
+                           candidate.mapping.wordByteEnable,
+                           candidate.write) ||
+        blockedByOlder(input, candidates)) {
+        return false;
+    }
+    for (std::size_t port = 0; port < resource.portCount(); ++port) {
+        if (resource.portReady(port, candidate.write)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+LaneRegisterFile::recordArbitrationLosses(
+    const std::vector<std::optional<Candidate>> &candidates)
+{
+    // Un candidato atendible que no recibe concesión ha perdido su banco
+    // frente a los concedidos en ese banco este ciclo. La pérdida es
+    // interna a la instrucción si todos los ganadores son de su mismo
+    // comando, y entre instrucciones si alguno es de otro; en ese caso se
+    // cuenta una pareja (ganador, perdedor) por cada ganador de otro
+    // comando. Con un puerto por banco hay como mucho un ganador.
+    for (const auto &loser : candidates) {
+        if (!loser || loser->granted || !loser->serviceable) {
+            continue;
+        }
+        const auto loser_group = static_cast<std::size_t>(loser->group);
+        bool any_winner = false;
+        bool other_command = false;
+        for (const auto &winner : candidates) {
+            if (!winner || !winner->granted ||
+                winner->mapping.bankId != loser->mapping.bankId) {
+                continue;
+            }
+            any_winner = true;
+            if (winner->key.task.command != loser->key.task.command) {
+                other_command = true;
+                const auto winner_group =
+                    static_cast<std::size_t>(winner->group);
+                arbitrationLossPairs[winner_group][loser_group] += 1;
+            }
+        }
+        if (!any_winner) {
+            continue;
+        }
+        if (other_command) {
+            ++arbitrationLossInterCycles[loser_group];
+        } else {
+            ++arbitrationLossIntraCycles[loser_group];
+        }
+    }
+}
+
+void
+LaneRegisterFile::traceCandidates(
+    const std::vector<std::optional<Candidate>> &candidates) const
+{
+    // Una línea por candidato elegible: entrada, banco, fila, sentido,
+    // peticionario, puerto, comando, si se concedió y, al final (fase
+    // 3.3-C), grupo, nivel efectivo (H/L; '-' con round-robin) y si compite
+    // ascendido por espera. Las entradas siguen el orden de bindRequestPort
+    // (flujos de lectura y escrituras de la lane, VLSU, slide).
+    const bool priority = policy.policy() == VrfArbitrationPolicy::Priority;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (!candidates[i]) {
+            continue;
+        }
+        const auto &c = *candidates[i];
+        const char *kind = "slide";
+        if (c.key.requester.kind == VrfRequesterKind::Lane) {
+            kind = "lane";
+        } else if (c.key.requester.kind == VrfRequesterKind::Vlsu) {
+            kind = "vlsu";
+        }
+        const std::string &port_name =
+            inputs[i].name.empty() ? std::string("-") : inputs[i].name;
+        char level = '-';
+        if (priority) {
+            level = c.standing.level == 0 ? 'H' : 'L';
+        }
+        DPRINTF(
+            VrfArbitration,
+            "lane=%d cycle=%llu in=%d bank=%d row=%llu %s req=%s "
+            "port=%s cmd=%llu reg=%d granted=%d group=%s level=%c "
+            "aged=%d\n",
+            (int)laneId, (unsigned long long)(curTick() / owner.clockPeriod()),
+            (int)i, (int)c.mapping.bankId, (unsigned long long)c.mapping.row,
+            c.write ? "W" : "R", kind, port_name,
+            (unsigned long long)c.key.task.command.commandId, (int)c.firstReg,
+            (int)c.granted, vrfRequesterGroupName(c.group), level,
+            (int)c.standing.promoted);
     }
 }
 
@@ -333,6 +494,18 @@ LaneRegisterFile::grant(std::size_t input, std::size_t port,
         std::count(access.byteEnable.begin(), access.byteEnable.end(), 1);
     stats.accept(0, bytes);
     grantWaitTicks += curTick() - candidate.offer.publishedAt;
+    // Espera desde que la oferta es elegible, por grupo, para comprobar la
+    // cota de la política y qué peticionarios pagan los conflictos.
+    const auto group = static_cast<std::size_t>(candidate.group);
+    const auto waited = static_cast<Counter>(candidate.waited);
+    ++groupGrants[group];
+    groupGrantWaitCycles[group] += waited;
+    if (waited > groupMaxGrantWaitCycles[group].value()) {
+        groupMaxGrantWaitCycles[group] = waited;
+    }
+    if (candidate.standing.promoted) {
+        ++promotedGrants[group];
+    }
     candidate.granted = true;
     inputs[input].granted(access.key);
     if (candidate.write) {
@@ -395,6 +568,11 @@ LaneRegisterFile::recvBankReadResponse(BankId bank,
     ReadResponse reply{response.key, std::move(slot->readData)};
     std::copy_n(response.wordData.begin() + slot->mapping.byteOffsetInWord,
                 reply.data.size(), reply.data.begin());
+    // Publicar antes de responder: el solicitante y quien espere esta
+    // palabra ven el mismo estado desde este momento.
+    if (availability) {
+        availability->publishRead(reply.key, slot->mapping);
+    }
     stats.complete();
     slot.reset();
     responsePort(reply.key.requester).sendRead(reply);
@@ -407,6 +585,11 @@ LaneRegisterFile::recvBankWriteAck(BankId bank, const BankWriteAck &ack)
     panic_if(slot->kind != AccessKind::Write || slot->mapping.bankId != bank,
              "VRF write acknowledgement has wrong direction or bank");
     const WriteAck reply{ack.key};
+    // La escritura ya está aplicada: sus bytes quedan disponibles para los
+    // lectores posteriores antes de que el escritor reciba el WriteAck.
+    if (availability) {
+        availability->publishWrite(reply.key, slot->mapping);
+    }
     stats.complete();
     slot.reset();
     responsePort(reply.key.requester).sendWriteAck(reply);

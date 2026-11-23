@@ -40,13 +40,23 @@ from typing import Tuple
 
 @dataclass(frozen=True)
 class VrfConfiguration:
-    """Tamaño del VRF y forma de repartir sus palabras entre lanes y bancos."""
+    """Tamaño del VRF, reparto de sus palabras y arbitraje de sus bancos.
+
+    arbitration (fase 3.3-C del hito 3) elige el árbitro de cada banco:
+    "round_robin" rota entre todas las entradas y conserva los tiempos del
+    hito 2; "priority" atiende antes los operandos y writebacks de la lane
+    que la VLSU y las slides, como Ara. Con "priority", una petición de
+    nivel bajo que lleva arbitration_max_wait ciclos VPU esperando compite
+    como alta; cero es prioridad estricta, como Ara.
+    """
 
     vlen_bytes: int
     lane_word_bytes: int = 8
     num_lanes: int = 2
     banks_per_lane: int = 2
     mapping_policy: str = "word_striped"
+    arbitration: str = "round_robin"
+    arbitration_max_wait: int = 64
 
 
 @dataclass(frozen=True)
@@ -63,13 +73,16 @@ class ExecutionConfiguration:
     escalar ocupa una entrada RHS replicada sin leer VRF. La cola del
     acumulador sólo la ocupan las operaciones que leen el destino.
     result_entries son los resultados reservados
-    hasta WriteAck.
+    hasta WriteAck. task_entries son los contextos de fragmento de la clase
+    cuando LaneConfiguration.admission es per_class; cero usa
+    LaneConfiguration.task_entries.
     """
 
     width_bytes: int = 0  # Cero usa el tamaño de palabra del VRF.
     capacity: int = 1
     operand_entries_per_source: int = 2
     result_entries: int = 1
+    task_entries: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,12 +121,17 @@ class FpuConfiguration(ExecutionConfiguration):
 class LaneConfiguration:
     """Recursos por lane para fragmentos de las instrucciones activas.
 
-    task_entries limita contextos hasta confirmar writeback, compartidos por
-    ALUs y FPU. alus_per_lane crea instancias de ALU independientes con la
-    misma configuración; no cambia el ancho de cada bundle.
+    task_entries limita contextos hasta confirmar writeback. Con admission
+    "shared" (por defecto, comportamiento del hito 2) los comparten ALUs y
+    FPU y se llenan en orden de tarea; con "per_class" (fase 3.3-A2 del
+    hito 3) cada clase tiene alu.task_entries y fpu.task_entries contextos
+    y el orden de tarea se respeta dentro de cada clase. alus_per_lane
+    crea instancias de ALU independientes con la misma configuración; no
+    cambia el ancho de cada bundle.
     """
 
     task_entries: int = 4
+    admission: str = "shared"
     max_bundle_bytes: int = 0
     alus_per_lane: int = 1
     alu: AluConfiguration = field(default_factory=AluConfiguration)
@@ -218,6 +236,17 @@ class VpuConfiguration:
     Los predeterminados conservan 16/32 bits y m1 y activan la concurrencia
     (cuatro comandos y cuatro contextos por lane); las rutas CPU se
     documentan por separado.
+    range_chaining (fase 3.3-A del hito 3) deja que un consumidor
+    aritmético con RAW sobre un productor aritmético empiece antes y espere
+    cada palabra del VRF; desactivado conserva los tiempos del hito 2.
+    range_war (fase 3.3-B) hace lo mismo con WAR entre comandos
+    aritméticos: el escritor empieza y espera cada palabra.
+    range_war_release elige cuándo queda libre: "read", cuando el lector
+    la ha leído (límite de RVV), o "result", cuando el lector ha escrito
+    su resultado de esos elementos (momento de Ara).
+    range_waw (fase 3.3-B2) permite iniciar escritores aritméticos del
+    mismo destino; sus escrituras esperan, por palabra, las escrituras y
+    lecturas anteriores. RAW y WAR mantienen sus opciones independientes.
     """
 
     vrf: VrfConfiguration
@@ -236,6 +265,10 @@ class VpuConfiguration:
     elen_bits: int = 64
     command_queue_entries: int = 4
     max_active_commands: int = 4
+    range_chaining: bool = False
+    range_war: bool = False
+    range_waw: bool = False
+    range_war_release: str = "read"
     target_byte_order: str = "little"
 
     def parameters(self):
@@ -253,13 +286,20 @@ class VpuConfiguration:
             "num_lanes": self.vrf.num_lanes,
             "banks_per_lane": self.vrf.banks_per_lane,
             "mapping_policy": self.vrf.mapping_policy,
+            "vrf_arbitration": self.vrf.arbitration,
+            "vrf_arbitration_max_wait": self.vrf.arbitration_max_wait,
             "supported_sews": list(self.supported_sews),
             "supported_lmuls": list(self.supported_lmuls),
             "elen_bits": self.elen_bits,
             "command_queue_entries": self.command_queue_entries,
             "max_active_commands": self.max_active_commands,
+            "range_chaining": self.range_chaining,
+            "range_war": self.range_war,
+            "range_waw": self.range_waw,
+            "range_war_release": self.range_war_release,
             "target_byte_order": self.target_byte_order,
             "lane_task_entries": self.lane.task_entries,
+            "lane_admission": self.lane.admission,
             "max_bundle_bytes": self.lane.max_bundle_bytes,
             "alus_per_lane": self.lane.alus_per_lane,
             "memory_max_block_bytes": self.vlsu.max_block_bytes,

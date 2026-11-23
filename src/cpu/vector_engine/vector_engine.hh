@@ -35,6 +35,7 @@
 #include "cpu/vector_engine/common/vpu_parameters.hh"
 #include "cpu/vector_engine/interface/cpu_vector_interface.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "cpu/vector_engine/vpu/vlsu/vector_memory_backend.hh"
 #include "enums/ByteOrder.hh"
 #include "params/VectorEngine.hh"
@@ -125,6 +126,9 @@ class VectorEngine : public ClockedObject,
     std::unique_ptr<InterconnectStats> interconnectStats;
     // Built before its producers and receivers and destroyed after them.
     std::unique_ptr<VectorInterconnect> network;
+    // Una slice por lane, sólo con chaining por rangos. Se declara antes
+    // que sus usuarios (secuenciador, LRFs y lanes) para sobrevivirles.
+    std::vector<std::unique_ptr<WordAvailability>> availability;
     std::unique_ptr<CommandQueue> commandQueue;
     std::unique_ptr<AraSequencer> sequencer;
     std::unique_ptr<TaskDistributor> distributor;

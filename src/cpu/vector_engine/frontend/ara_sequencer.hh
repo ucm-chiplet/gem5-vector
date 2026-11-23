@@ -61,6 +61,10 @@ struct ActiveCommandState
     // La unidad la ha aceptado, pero no terminado; AraSequencer no la reenvía.
     bool taskAccepted = false;
 
+    // Registrado en la disponibilidad por palabras (chaining por rangos);
+    // se da de baja al cerrar el comando.
+    bool rangesOpen = false;
+
     // La unidad responde cuando terminan los accesos y las escrituras.
     // AraSequencer comprueba que TaskKey corresponde a la tarea conservada.
     std::optional<UnitCompletion> completion;
@@ -84,6 +88,11 @@ namespace gem5::vector_engine
  * - aislamiento: un comando con vstart != 0 se ejecuta solo;
  * - dependencias: VectorScoreboard no detecta RAW, WAR ni WAW con los
  *   comandos activos (todos anteriores, porque el inicio es en orden).
+ *   Con riesgos por rangos, un RAW (fase 3.3-A, range_chaining), WAR
+ *   (3.3-B, range_war) o WAW (3.3-B2, range_waw) aritmético no impide
+ *   iniciar: los comandos se registran en la disponibilidad por palabras
+ *   y cada lane espera la palabra que lee o que va a escribir. Los riesgos
+ *   desactivados y cualquiera con memoria o slides siguen aquí.
  *
  * Al iniciar, el comando reserva sus registros y pasa a iniciado en la
  * cola, que conserva su crédito. Las tareas se envían en orden de inicio;
@@ -91,8 +100,9 @@ namespace gem5::vector_engine
  * pueden terminar desordenadas: cada finalización se asocia por TaskKey y
  * produce un único completed por comando. Al cerrar un comando se libera
  * su reserva del scoreboard, se notifica a la CPU y después se devuelve
- * su crédito a la cola. No hay chaining: la reserva sólo se libera cuando
- * la unidad confirma todas sus escrituras.
+ * su crédito a la cola. La reserva sólo se libera cuando la unidad
+ * confirma todas sus escrituras; el chaining por rangos no la adelanta,
+ * sólo traslada los riesgos habilitados a las lecturas y writebacks.
  *
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
@@ -115,11 +125,33 @@ class AraSequencer
     using MemorySender = std::function<TransferResult(const MemoryTask &)>;
     using SlideSender = std::function<TransferResult(const SlideTask &)>;
 
+    /**
+     * Ganchos de los riesgos por rangos. open registra, en orden de inicio,
+     * las palabras que leerá y escribirá un comando aritmético; close lo da
+     * de baja al cerrarlo. raw (3.3-A), war (3.3-B) y waw (3.3-B2) indican
+     * qué riesgos dejan de bloquear el inicio. Sin ganchos, o sin ningún
+     * riesgo habilitado, el comportamiento es el del hito 2.
+     */
+    struct RangeChaining
+    {
+        std::function<void(const VectorCommand &)> open;
+        std::function<void(CommandKey)> close;
+        bool raw = false;
+        bool war = false;
+        bool waw = false;
+
+        bool
+        enabled() const
+        {
+            return open && close && (raw || war || waw);
+        }
+    };
+
     AraSequencer(ClockedObject &owner, CommandQueue &queue,
                  CpuCompletionEndpoint &completion_endpoint,
                  uint32_t vlen_bytes, uint32_t max_active_commands,
                  ArithmeticSender send_arithmetic, MemorySender send_memory,
-                 SlideSender send_slide);
+                 SlideSender send_slide, RangeChaining range_chaining);
 
     ~AraSequencer();
 
@@ -176,6 +208,9 @@ class AraSequencer
     statistics::Scalar slideCommands;
     statistics::Scalar emptyCommands;
     statistics::Scalar overlappedStarts;
+    statistics::Scalar chainedStarts;
+    statistics::Scalar rangeWarStarts;
+    statistics::Scalar rangeWawStarts;
     statistics::Scalar multiActiveTicks;
     statistics::Scalar capacityWaitTicks;
     statistics::Scalar memoryBarrierWaitTicks;
@@ -195,6 +230,7 @@ class AraSequencer
     ArithmeticSender sendArithmetic;
     MemorySender sendMemory;
     SlideSender sendSlide;
+    RangeChaining rangeChaining;
 
     // Comandos iniciados, en orden de inicio (de más antiguo a más joven).
     std::vector<detail::ActiveCommandState> active;
@@ -207,6 +243,15 @@ class AraSequencer
     BackendTask makeTask(const VectorCommand &command) const;
     static const UnitTask &taskOf(const detail::ActiveCommandState &state);
     static bool isMemory(const VectorCommand &command);
+    // Un comando cuyas lecturas y escrituras pasan por las lanes y pueden
+    // esperarse por palabra: hoy, los aritméticos (ALU y FPU).
+    static bool isChainable(const VectorCommand &command);
+    // El comando se registra en la disponibilidad por palabras.
+    bool registersRanges(const VectorCommand &command) const;
+    // Riesgos que pueden resolverse por palabras para este comando.
+    bool relaxesRaw(const VectorCommand &command) const;
+    bool relaxesWar(const VectorCommand &command) const;
+    bool relaxesWaw(const VectorCommand &command) const;
     StartBlockers blockersFor(const VectorCommand &command) const;
     void accountHeadWait(const std::optional<VectorCommand> &head,
                          const StartBlockers &blockers);

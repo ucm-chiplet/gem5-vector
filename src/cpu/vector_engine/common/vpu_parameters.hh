@@ -141,9 +141,45 @@ struct FpuParameters
 };
 
 /**
+ * Cómo reparte la lane sus contextos de fragmento (fase 3.3-A2 del hito 3).
+ *
+ * - Shared: un único conjunto de taskEntries contextos para todas las
+ *   clases de unidad, que el distribuidor llena en orden de tarea. Es el
+ *   comportamiento del hito 2.
+ * - PerClass: un conjunto por clase (aluTaskEntries, fpuTaskEntries), y
+ *   el distribuidor ordena por tarea dentro de cada clase. Se parece a las
+ *   colas de instrucciones por unidad de Ara: una tarea larga de una clase
+ *   no impide entrar a las de la otra.
+ */
+enum class LaneAdmission : uint8_t
+{
+    Shared,
+    PerClass,
+};
+
+/**
+ * Cuándo queda libre una palabra para un escritor con WAR por rangos
+ * (fase 3.3-B del hito 3).
+ *
+ * - Read: cuando el lector anterior la ha leído. Es el límite que permite
+ *   RVV y lo comprueba el writeback del escritor.
+ * - Result: cuando el lector anterior ha escrito su propio resultado de
+ *   esos elementos, y el escritor no lee sus operandos hasta entonces. Es
+ *   el momento de Ara (operand_requester.sv), más tardío, para comparar
+ *   tiempos con él.
+ */
+enum class WarRelease : uint8_t
+{
+    Read,
+    Result,
+};
+
+/**
  * Espacio de una lane para tareas y sus unidades de cálculo.
- * taskEntries son contextos compartidos por todas las clases de unidad;
- * los buffers de operandos y resultados pertenecen a cada clase.
+ * Con admisión Shared, taskEntries son contextos compartidos por todas las
+ * clases de unidad; con PerClass, cada clase tiene los suyos
+ * (aluTaskEntries y fpuTaskEntries, ya resueltos por VectorEngine). Los
+ * buffers de operandos y resultados pertenecen siempre a cada clase.
  * alusPerLane crea instancias de ALU independientes con los mismos
  * parámetros. VectorEngine fija los tamaños antes de construir la lane;
  * ésta sólo los consulta durante la ejecución.
@@ -151,16 +187,33 @@ struct FpuParameters
 struct LaneParameters
 {
     uint32_t taskEntries = 1;
+    LaneAdmission admission = LaneAdmission::Shared;
+    uint32_t aluTaskEntries = 0;
+    uint32_t fpuTaskEntries = 0;
     uint32_t maxBundleBytes = 0;
     uint32_t alusPerLane = 1;
     AluParameters alu;
     FpuParameters fpu;
 
+    /** Contextos de fragmento de la lane, sumando las clases si PerClass. */
+    uint64_t
+    contextCount() const
+    {
+        if (admission == LaneAdmission::PerClass) {
+            return uint64_t{aluTaskEntries} + fpuTaskEntries;
+        }
+        return taskEntries;
+    }
+
     /** Comprueba que la lane se puede construir con los recursos actuales. */
     bool
     currentProfile(uint32_t word_bytes) const
     {
-        return taskEntries && maxBundleBytes == word_bytes && alusPerLane &&
+        bool contexts = taskEntries != 0;
+        if (admission == LaneAdmission::PerClass) {
+            contexts = aluTaskEntries != 0 && fpuTaskEntries != 0;
+        }
+        return contexts && maxBundleBytes == word_bytes && alusPerLane &&
                alu.currentProfile(word_bytes) &&
                fpu.currentProfile(word_bytes);
     }
@@ -184,6 +237,37 @@ struct BankParameters
                (writePorts || readWritePorts) && accessEntries &&
                latency >= Cycles(1) && initiationInterval >= Cycles(1);
     }
+};
+
+/**
+ * Política del árbitro de cada banco del VRF (fase 3.3-C del hito 3).
+ *
+ * - RoundRobin: un turno rotatorio por banco y puerto entre todas las
+ *   entradas del LRF. Es el árbitro del hito 2 y conserva sus tiempos.
+ * - Priority: dos niveles, como operand_requester.sv de Ara. Los operandos
+ *   y writebacks de ALU/FPU (nivel alto) se prueban antes que VLSU y slides
+ *   (nivel bajo); dentro de cada nivel se rota por turno.
+ */
+enum class VrfArbitrationPolicy : uint8_t
+{
+    RoundRobin,
+    Priority,
+};
+
+/**
+ * Configuración del árbitro del VRF, común a todos los LRF.
+ *
+ * maxWait sólo actúa con Priority. Una petición de nivel bajo que lleva
+ * maxWait ciclos VPU elegible sin concesión compite en el nivel alto hasta
+ * obtenerla; así ninguna clase espera sin cota aunque la demanda de nivel
+ * alto supere la capacidad del banco (pocos bancos, varias ALUs). Cero
+ * desactiva ese ascenso: prioridad estricta, como Ara, cuyo progreso
+ * depende de que su configuración deje huecos al nivel bajo.
+ */
+struct VrfArbitrationParameters
+{
+    VrfArbitrationPolicy policy = VrfArbitrationPolicy::RoundRobin;
+    Cycles maxWait{64};
 };
 
 /**
@@ -252,9 +336,26 @@ struct VpuParameters
     std::vector<uint16_t> supportedSews;
     uint32_t commandQueueEntries;
     uint32_t maxActiveCommands = 1;
+    // Chaining por rangos (fase 3.3-A): un consumidor aritmético con RAW
+    // sobre un productor aritmético inicia y espera cada palabra que lee.
+    // Desactivado conserva las esperas por comando completo del hito 2.
+    bool rangeChaining = false;
+    // WAR por rangos (fase 3.3-B): un escritor aritmético que sobrescribe
+    // una fuente de un lector aritmético anterior inicia y espera cada
+    // palabra. warRelease fija cuándo queda libre: Read, cuando el lector
+    // la ha leído (límite de RVV); Result, cuando el lector ha escrito su
+    // resultado de esos elementos y antes de que el escritor lea sus
+    // operandos (momento de Ara).
+    bool rangeWar = false;
+    WarRelease warRelease = WarRelease::Read;
+    // WAW por rangos (3.3-B2): escritores aritméticos del mismo destino
+    // inician solapados; cada writeback espera las escrituras y lecturas
+    // anteriores de sus bytes. RAW y WAR conservan sus propias opciones.
+    bool rangeWaw = false;
     uint16_t elenBits = 64;
     LaneParameters lane;
     BankParameters bank;
+    VrfArbitrationParameters vrfArbitration;
     VlsuParameters vlsu;
     MemoryBackendParameters memory;
     InterconnectParameters interconnect;

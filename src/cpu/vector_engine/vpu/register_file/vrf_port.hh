@@ -4,6 +4,7 @@
 #ifndef __CPU_VECTOR_ENGINE_VPU_REGISTER_FILE_VRF_PORT_HH__
 #define __CPU_VECTOR_ENGINE_VPU_REGISTER_FILE_VRF_PORT_HH__
 
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -68,6 +69,44 @@ struct VrfOffer
 };
 
 /**
+ * Papel de un puerto de entrada del LRF frente al árbitro (fase 3.3-C).
+ * Agrupa entradas con el mismo papel: los tres flujos de operandos de una
+ * clase de unidad, los writebacks de los contextos de la lane, los accesos
+ * de la VLSU y los de SlideUnit. Distingue lecturas de ALU y FPU para medir
+ * qué unidad pierde ciclos; un grupo no es una identidad de comando.
+ * Cuando exista la unidad de máscaras (fase 3.2) tendrá su propio grupo.
+ */
+enum class VrfRequesterGroup : uint8_t
+{
+    AluOperand,
+    FpuOperand,
+    LaneWriteback,
+    Vlsu,
+    Slide,
+};
+
+inline constexpr std::size_t NumVrfRequesterGroups = 5;
+
+/** Nombre corto para estadísticas y trazas. */
+inline const char *
+vrfRequesterGroupName(VrfRequesterGroup group)
+{
+    switch (group) {
+        case VrfRequesterGroup::AluOperand:
+            return "aluOperand";
+        case VrfRequesterGroup::FpuOperand:
+            return "fpuOperand";
+        case VrfRequesterGroup::LaneWriteback:
+            return "laneWriteback";
+        case VrfRequesterGroup::Vlsu:
+            return "vlsu";
+        case VrfRequesterGroup::Slide:
+            return "slide";
+    }
+    return "unknown";
+}
+
+/**
  * One statically bound input to a local VRF arbiter, with at most one offer.
  * peek() has no side effects and allocates no request storage in the LRF.
  * An ungranted request remains in its producer; there is no denied FIFO.
@@ -93,6 +132,10 @@ struct VrfRequestPort
     // Nombre del peticionario para trazas (AluA, Dst0, Vlsu0...); no
     // interviene en el arbitraje.
     std::string name;
+    // Grupo del peticionario (fase 3.3-C). Lo fija quien crea el puerto y
+    // es obligatorio al enlazarlo: decide el nivel de prioridad y agrupa
+    // las estadísticas. El árbitro no lo deduce del nombre ni del índice.
+    std::optional<VrfRequesterGroup> group;
 };
 
 } // namespace gem5::vector_engine

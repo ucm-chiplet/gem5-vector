@@ -52,12 +52,43 @@ class VectorEngine(ClockedObject):
     max_active_commands = Param.UInt32(
         4, "Commands started and not yet completed; <= command_queue_entries"
     )
+    range_chaining = Param.Bool(
+        False, "Arithmetic RAW waits per VRF word instead of per command"
+    )
+    range_war = Param.Bool(
+        False, "Arithmetic WAR waits per VRF word instead of per command"
+    )
+    range_waw = Param.Bool(
+        False, "Arithmetic WAW waits per VRF word instead of per command"
+    )
+    range_war_release = Param.String(
+        "read", "WAR word release: read (RVV limit) or result (Ara timing)"
+    )
     mapping_policy = Param.String("word_striped", "VRF placement policy")
+    vrf_arbitration = Param.String(
+        "round_robin",
+        "VRF bank arbiter: round_robin (hito 2) or priority (lane over "
+        "VLSU and slides, as Ara)",
+    )
+    vrf_arbitration_max_wait = Param.Cycles(
+        64,
+        "With priority, VPU cycles a low-priority request waits before "
+        "competing as high; 0 is strict priority, as Ara",
+    )
     command_queue_entries = Param.UInt32(
         4, "Command capacity: reservations, pending and active commands"
     )
     lane_task_entries = Param.UInt32(
         4, "Fragment contexts per lane until writeback, shared by tasks"
+    )
+    lane_admission = Param.String(
+        "shared", "Lane fragment contexts: shared or per_class (ALU/FPU)"
+    )
+    alu_task_entries = Param.UInt32(
+        0, "ALU fragment contexts with per_class; 0 uses lane_task_entries"
+    )
+    fpu_task_entries = Param.UInt32(
+        0, "FPU fragment contexts with per_class; 0 uses lane_task_entries"
     )
     max_bundle_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alus_per_lane = Param.UInt32(1, "Independent ALU instances per lane")

@@ -28,9 +28,22 @@ AraLane::UnitClassState::UnitClassState(statistics::Group *parent,
                         statistics::units::Cycle::get(),
                         "Stream-cycles with a fragment to read but a full "
                         "operand queue"),
+      rangeWaitCycles(this, "rangeWaitCycles",
+                      statistics::units::Cycle::get(),
+                      "Stream-cycles whose next read waits for an older "
+                      "command to write those bytes (range chaining)"),
+      rangeWriteWaitCycles(this, "rangeWriteWaitCycles",
+                           statistics::units::Cycle::get(),
+                           "Writeback-cycles held because an older command "
+                           "still has to read or write the destination "
+                           "(range WAR/WAW)"),
       resultWaitCycles(this, "resultWaitCycles",
                        statistics::units::Cycle::get(),
                        "Issue head cycles waiting for result space"),
+      admissionRetries(this, "admissionRetries",
+                       statistics::units::Count::get(),
+                       "Fragments of this class rejected for lack of a free "
+                       "lane context"),
       executionRetries(this, "executionRetries",
                        statistics::units::Count::get(),
                        "Bundle attempts rejected by every unit of the class")
@@ -89,13 +102,13 @@ AraLane::AraLane(ClockedObject &owner, const AddressMapper &mapper,
              "AraLane requires the target byte order");
     fatal_if(!wakeVrf || !sendCompletion,
              "AraLane requires VRF wakeup and completion endpoints");
-    fatal_if(parameters.taskEntries > contexts.max_size() ||
-                 uint64_t{parameters.taskEntries} + ReadStreamPorts >
+    fatal_if(parameters.contextCount() > contexts.max_size() ||
+                 parameters.contextCount() + ReadStreamPorts >
                      std::vector<VrfRequestPort>().max_size(),
              "Lane context or port count exceeds host container capacity");
     fatal_if(parameters.alusPerLane > alus.max_size(),
              "ALU count exceeds host container capacity");
-    contexts.resize(parameters.taskEntries);
+    contexts.resize(parameters.contextCount());
     // Todas las instancias comparten parámetros, pero no ocupación.
     alus.reserve(parameters.alusPerLane);
     for (std::size_t i = 0; i < parameters.alusPerLane; ++i) {
@@ -131,6 +144,16 @@ AraLane::isIdle() const
            fpu.isIdle() && !progressEvent.scheduled();
 }
 
+void
+AraLane::attachAvailability(const WordAvailability &slice, bool range_war,
+                            WarRelease release)
+{
+    fatal_if(availability || nextAdmission != 0,
+             "Lane availability must be attached once, before execution");
+    availability = &slice;
+    warResultGating = range_war && release == WarRelease::Result;
+}
+
 std::vector<VrfRequestPort>
 AraLane::vrfPorts()
 {
@@ -138,10 +161,18 @@ AraLane::vrfPorts()
     // equivalente. Escrituras: un puerto por contexto.
     std::vector<VrfRequestPort> ports;
     ports.reserve(contexts.size() + ReadStreamPorts);
-    const std::array<std::pair<ExecutionClass, const char *>, 2> classes{
-        {{ExecutionClass::IntegerAlu, "Alu"},
-         {ExecutionClass::FloatingPoint, "Fpu"}}};
-    for (const auto &[unit_class, prefix] : classes) {
+    // Cada clase lleva además su grupo para el árbitro del VRF (3.3-C).
+    struct StreamClass
+    {
+        ExecutionClass unit;
+        const char *prefix;
+        VrfRequesterGroup group;
+    };
+    const std::array<StreamClass, 2> classes{
+        {{ExecutionClass::IntegerAlu, "Alu", VrfRequesterGroup::AluOperand},
+         {ExecutionClass::FloatingPoint, "Fpu",
+          VrfRequesterGroup::FpuOperand}}};
+    for (const auto &[unit_class, prefix, group] : classes) {
         const auto unit = unit_class;
         for (const auto role : SourceRoleList) {
             // A, B y C como los operandos de las colas de Ara.
@@ -157,6 +188,7 @@ AraLane::vrfPorts()
                 recvStreamGrant(unit, role, key);
             };
             port.name = std::string(prefix) + suffix;
+            port.group = group;
             ports.push_back(std::move(port));
         }
     }
@@ -165,7 +197,8 @@ AraLane::vrfPorts()
                          [this, i](const VrfAccessKey &key) {
                              recvWritebackGrant(i, key);
                          },
-                         "Dst" + std::to_string(i)});
+                         "Dst" + std::to_string(i),
+                         VrfRequesterGroup::LaneWriteback});
     }
     return ports;
 }
@@ -210,7 +243,9 @@ AraLane::peekWriteback(std::size_t context) const
         return std::nullopt;
     }
     const auto &slot = contexts[context]->writeback;
-    if (!slot || slot->granted) {
+    // Un writeback retenido por WAR/WAW no se ofrece hasta que la palabra
+    // destino queda libre; evaluate lo publica entonces.
+    if (!slot || slot->granted || contexts[context]->writebackHeld) {
         return std::nullopt;
     }
     return VrfOffer{&slot->request, slot->eligibleAt, slot->publishedAt};
@@ -307,16 +342,35 @@ AraLane::makeAccess(const LaneFragmentKey &fragment, AccessRole role,
                      reg, range, ByteEnable(range.size, 1)};
 }
 
+std::pair<std::size_t, std::size_t>
+AraLane::contextRange(ExecutionClass unit) const
+{
+    // Shared: toda la lane. PerClass: primero los de la ALU y después los
+    // de la FPU; los índices fijan también los puertos Dst<i>.
+    if (parameters.admission != LaneAdmission::PerClass) {
+        return {0, contexts.size()};
+    }
+    if (unit == ExecutionClass::FloatingPoint) {
+        return {parameters.aluTaskEntries, contexts.size()};
+    }
+    return {0, parameters.aluTaskEntries};
+}
+
 TransferResult
 AraLane::acceptTask(const LaneTask &task)
 {
-    auto free = std::find_if(contexts.begin(), contexts.end(),
+    // Validar antes de elegir contexto: la clase sale de la ficha.
+    validateTask(task);
+    const auto unit = operationTraits(task.arithmetic.operation)->execution;
+    const auto [first, last] = contextRange(unit);
+    auto free = std::find_if(contexts.begin() + first,
+                             contexts.begin() + last,
                              [](const auto &state) { return !state; });
-    if (free == contexts.end()) {
+    if (free == contexts.begin() + last) {
         ++stats.retries;
+        ++unitClass(unit).admissionRetries;
         return TransferResult::Retry;
     }
-    validateTask(task);
     // Los fragmentos de una tarea llegan en orden creciente. Sólo se puede
     // comprobar frente a los contextos vivos: los cerrados ya no ocupan
     // estado y sus accessId no pueden coincidir con los del nuevo.
@@ -328,16 +382,34 @@ AraLane::acceptTask(const LaneTask &task)
     free->emplace();
     (*free)->task = task;
     (*free)->admission = nextAdmission++;
-    // validateTask ya comprobó la ficha; su clase fija buffers y unidad.
-    (*free)->unit = operationTraits(task.arithmetic.operation)->execution;
+    // La clase resuelta fija buffers, unidad y conjunto de contextos.
+    (*free)->unit = unit;
     // Un operando que el fragmento no usa se da por servido: su flujo lo
     // salta y no ocupa entrada de la cola.
     for (const auto role : SourceRoleList) {
+        const auto index = static_cast<std::size_t>(role);
         if (!usesOperand(task, role)) {
-            const auto index = static_cast<std::size_t>(role);
             (*free)->requested[index] = true;
             (*free)->ready[index] = true;
+            continue;
         }
+        // Con riesgos por rangos, mapear una sola vez la palabra que lee
+        // el operando; validateTask ya comprobó que es una palabra local.
+        const auto read = operandRead(**free, role);
+        if (availability && read) {
+            (*free)->sourceWords[index] =
+                mapper.map(read->reg, read->range, read->byteEnable)
+                    .front();
+        }
+    }
+    // Y la del destino, que consultan la escritura (WAR/WAW) y la política
+    // result antes de leer.
+    if (availability) {
+        (*free)->destinationWord =
+            mapper
+                .map(task.arithmetic.destination, task.destinationRange,
+                     ByteEnable(task.destinationRange.size, 1))
+                .front();
     }
     stats.accept(task.elements.elementCount, task.destinationRange.size);
     wakeup();
@@ -426,6 +498,11 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
         }
         auto &state = *contexts[*target];
         const auto &task = state.task;
+        // Chaining por rangos: sin entrada ni oferta hasta que los bytes
+        // estén escritos. El flujo es en orden, así que espera en cabeza.
+        if (!operandAvailable(state, role)) {
+            return;
+        }
         ++stream.held;
         state.requested[index] = true;
         state.held[index] = true;
@@ -456,36 +533,81 @@ AraLane::advanceStream(ExecutionClass unit, AccessRole role)
             state.phase = Phase::Read;
         }
 
-        const VectorRegRef *source = &task.arithmetic.vectorSource;
-        ByteRange range = task.vectorSourceRange;
-        if (role == AccessRole::Rhs) {
-            source = std::get_if<VectorRegRef>(&task.arithmetic.secondOperand);
-            if (!source) {
-                // Escalar replicado en la entrada RHS, sin lectura.
-                const auto scalar =
-                    std::get<RegVal>(task.arithmetic.secondOperand);
-                for (uint32_t i = 0; i < task.elements.elementCount; ++i) {
-                    ElementCodec::write(state.bundle.rhs, i, task.sewBits,
-                                        scalar, targetByteOrder);
-                }
-                state.ready[index] = true;
-                if (operandsReady(state)) {
-                    state.phase = Phase::Execute;
-                }
-                continue;
+        auto read = operandRead(state, role);
+        if (!read) {
+            // Escalar replicado en la entrada RHS, sin lectura.
+            const auto scalar =
+                std::get<RegVal>(task.arithmetic.secondOperand);
+            for (uint32_t i = 0; i < task.elements.elementCount; ++i) {
+                ElementCodec::write(state.bundle.rhs, i, task.sewBits,
+                                    scalar, targetByteOrder);
             }
-            range = *task.secondVectorSourceRange;
-        } else if (role == AccessRole::Acc) {
-            // El acumulador es el valor previo del propio destino.
-            source = &task.arithmetic.destination;
-            range = *task.accumulatorRange;
+            state.ready[index] = true;
+            if (operandsReady(state)) {
+                state.phase = Phase::Execute;
+            }
+            continue;
         }
-        stream.offer = PendingVrfAccess{
-            VrfReadRequest{makeAccess(task.key, role, laneId, *source, range)},
-            vpuClockEdge(owner, Cycles(1)), curTick()};
+        stream.offer =
+            PendingVrfAccess{VrfReadRequest{std::move(*read)},
+                             vpuClockEdge(owner, Cycles(1)), curTick()};
         stream.offerContext = *target;
         wakeVrf();
     }
+}
+
+std::optional<VrfAccess>
+AraLane::operandRead(const LaneFragmentState &state, AccessRole role) const
+{
+    // LHS es vs2; RHS es vs1 o el escalar, que no se lee del VRF; ACC es el
+    // valor previo del propio destino.
+    const auto &task = state.task;
+    const VectorRegRef *source = &task.arithmetic.vectorSource;
+    ByteRange range = task.vectorSourceRange;
+    if (role == AccessRole::Rhs) {
+        source = std::get_if<VectorRegRef>(&task.arithmetic.secondOperand);
+        if (!source) {
+            return std::nullopt;
+        }
+        range = *task.secondVectorSourceRange;
+    } else if (role == AccessRole::Acc) {
+        source = &task.arithmetic.destination;
+        range = *task.accumulatorRange;
+    }
+    return makeAccess(task.key, role, laneId, *source, range);
+}
+
+bool
+AraLane::operandAvailable(const LaneFragmentState &state,
+                          AccessRole role) const
+{
+    // Sin riesgos por rangos, o un escalar sin lectura del VRF: listo.
+    const auto &word = state.sourceWords[static_cast<std::size_t>(role)];
+    if (!availability || !word) {
+        return true;
+    }
+    const auto command = state.task.key.task.command;
+    if (!availability->readable(command, *word)) {
+        return false;
+    }
+    // Política result de WAR: como en Ara, el escritor no lee sus
+    // operandos hasta que los lectores anteriores de su destino hayan
+    // escrito su resultado de estos elementos.
+    if (warResultGating && state.destinationWord &&
+        !availability->resultsWritten(command, *state.destinationWord)) {
+        return false;
+    }
+    return true;
+}
+
+bool
+AraLane::destinationWritable(const LaneFragmentState &state) const
+{
+    if (!availability || !state.destinationWord) {
+        return true;
+    }
+    return availability->writable(state.task.key.task.command,
+                                  *state.destinationWord);
 }
 
 bool
@@ -595,10 +717,13 @@ AraLane::tryExecute(LaneFragmentState &state)
 void
 AraLane::wakeup()
 {
+    // Un writeback retenido por WAR/WAW se reevalúa cada ciclo hasta que su
+    // palabra destino queda libre.
     bool ready =
         std::any_of(contexts.begin(), contexts.end(), [](const auto &state) {
             return state && (state->phase == Phase::Execute ||
-                             state->phase == Phase::Finish);
+                             state->phase == Phase::Finish ||
+                             state->writebackHeld);
         });
     for (const auto unit :
          {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
@@ -619,17 +744,39 @@ AraLane::evaluate()
             finish(i);
         }
     }
+    // WAR/WAW por rangos: ofrecer sólo los writebacks cuyos bytes destino
+    // ya no tienen lecturas ni escrituras anteriores pendientes. La
+    // retención conserva el buffer y su crédito, sin pedir servicio al LRF.
+    for (const auto i : orderedContexts()) {
+        auto &state = *contexts[i];
+        if (!state.writebackHeld) {
+            continue;
+        }
+        if (destinationWritable(state)) {
+            state.writebackHeld = false;
+            state.writeback->eligibleAt = vpuClockEdge(owner, Cycles(1));
+            wakeVrf();
+        } else {
+            ++unitClass(state.unit).rangeWriteWaitCycles;
+        }
+    }
     // Cada flujo publica, como mucho, una lectura por ciclo.
     for (const auto unit :
          {ExecutionClass::IntegerAlu, ExecutionClass::FloatingPoint}) {
         for (const auto role : SourceRoleList) {
             advanceStream(unit, role);
-            // Espera de capacidad: hay fragmento que leer y la cola llena.
+            // Espera de capacidad (cola llena) o de rango (los bytes aún
+            // no están escritos): hay fragmento que leer y no hay oferta.
             auto &pool = unitClass(unit);
             const auto &stream = pool.streams[static_cast<std::size_t>(role)];
-            if (!stream.offer && nextStreamTarget(unit, role) &&
-                stream.held == pool.parameters.operandEntriesPerSource) {
+            const auto target = nextStreamTarget(unit, role);
+            if (stream.offer || !target) {
+                continue;
+            }
+            if (stream.held == pool.parameters.operandEntriesPerSource) {
                 ++pool.operandWaitCycles;
+            } else if (!operandAvailable(*contexts[*target], role)) {
+                ++pool.rangeWaitCycles;
             }
         }
     }
@@ -738,6 +885,13 @@ AraLane::recvExecutionResult(const ExecutionResult &result)
         vpuClockEdge(owner, Cycles(1)), curTick()};
     state.phase = Phase::Write;
     writebacks.accept(task.elements.elementCount, task.destinationRange.size);
+    // WAR/WAW: si aún hay accesos anteriores a los bytes destino, retener
+    // el resultado con su crédito. evaluate ofrecerá el writeback después.
+    if (!destinationWritable(state)) {
+        state.writebackHeld = true;
+        wakeup();
+        return;
+    }
     wakeVrf();
 }
 

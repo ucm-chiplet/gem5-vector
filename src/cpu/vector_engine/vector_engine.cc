@@ -64,6 +64,17 @@ VectorEngine::makeConfiguration(const Params &params)
                   params.banks_per_lane};
     config.commandQueueEntries = params.command_queue_entries;
     config.maxActiveCommands = params.max_active_commands;
+    config.rangeChaining = params.range_chaining;
+    config.rangeWar = params.range_war;
+    config.rangeWaw = params.range_waw;
+    // Momento de liberación de WAR; sólo actúa con range_war.
+    if (params.range_war_release == "read") {
+        config.warRelease = WarRelease::Read;
+    } else if (params.range_war_release == "result") {
+        config.warRelease = WarRelease::Result;
+    } else {
+        fatal("range_war_release must be read or result");
+    }
     config.elenBits = params.elen_bits;
     const auto word_bytes = config.vrf.laneWordBytes;
     // Cero significa heredar la palabra física, no un recurso de cero bytes.
@@ -77,6 +88,23 @@ VectorEngine::makeConfiguration(const Params &params)
     // Agrupar los parámetros por su consumidor: lane y unidades de cálculo,
     // bancos del VRF, peticiones vectoriales y conexión con memoria.
     config.lane.taskEntries = params.lane_task_entries;
+    // Admisión de la lane (fase 3.3-A2): shared conserva el hito 2.
+    if (params.lane_admission == "shared") {
+        config.lane.admission = LaneAdmission::Shared;
+    } else if (params.lane_admission == "per_class") {
+        config.lane.admission = LaneAdmission::PerClass;
+    } else {
+        fatal("lane_admission must be shared or per_class");
+    }
+    // Cero hereda lane_task_entries; sólo se usan con per_class.
+    config.lane.aluTaskEntries = params.alu_task_entries;
+    if (config.lane.aluTaskEntries == 0) {
+        config.lane.aluTaskEntries = params.lane_task_entries;
+    }
+    config.lane.fpuTaskEntries = params.fpu_task_entries;
+    if (config.lane.fpuTaskEntries == 0) {
+        config.lane.fpuTaskEntries = params.lane_task_entries;
+    }
     config.lane.maxBundleBytes = resolve_width(params.max_bundle_bytes);
     config.lane.alusPerLane = params.alus_per_lane;
     // Cada clase de unidad tiene sus buffers de operandos y resultados.
@@ -106,6 +134,16 @@ VectorEngine::makeConfiguration(const Params &params)
         params.bank_read_ports,       params.bank_write_ports,
         params.bank_read_write_ports, params.bank_access_entries,
         params.bank_latency,          params.bank_initiation_interval};
+    // Árbitro del VRF (fase 3.3-C): round_robin conserva el hito 2.
+    if (params.vrf_arbitration == "round_robin") {
+        config.vrfArbitration.policy = VrfArbitrationPolicy::RoundRobin;
+    } else if (params.vrf_arbitration == "priority") {
+        config.vrfArbitration.policy = VrfArbitrationPolicy::Priority;
+    } else {
+        fatal("vrf_arbitration must be round_robin or priority");
+    }
+    // Cero es prioridad estricta, como Ara; sólo actúa con priority.
+    config.vrfArbitration.maxWait = params.vrf_arbitration_max_wait;
     config.vlsu = {params.memory_max_block_bytes, params.memory_active_blocks,
                    params.memory_vrf_inputs_per_lane};
     config.memory = {params.address_bits,
@@ -165,7 +203,7 @@ VectorEngine::makeConfiguration(const Params &params)
         }
     };
     check_extent({config.vrf.numLanes,
-                  uint64_t{config.lane.taskEntries} + AraLane::ReadStreamPorts,
+                  config.lane.contextCount() + AraLane::ReadStreamPorts,
                   sizeof(VrfRequestPort)});
     check_extent({config.vrf.numLanes, config.vlsu.vrfInputsPerLane,
                   sizeof(VrfRequestPort)});
@@ -276,6 +314,29 @@ VectorEngine::VectorEngine(const Params &params)
         vpuParameters.supportedLmuls, completion_endpoint,
         vpuParameters.elenBits);
 
+    // Riesgos por rangos (RAW, WAR y WAW): una slice de
+    // disponibilidad por LRF. El secuenciador registra y da de baja los
+    // comandos aritméticos; los LRFs publican y las lanes consultan. Sin
+    // ningún riesgo habilitado, los ganchos quedan vacíos.
+    AraSequencer::RangeChaining range_chaining;
+    range_chaining.raw = vpuParameters.rangeChaining;
+    range_chaining.war = vpuParameters.rangeWar;
+    range_chaining.waw = vpuParameters.rangeWaw;
+    if (vpuParameters.rangeChaining || vpuParameters.rangeWar ||
+        vpuParameters.rangeWaw) {
+        for (LaneId lane_id = 0; lane_id < vpuParameters.vrf.numLanes;
+             ++lane_id) {
+            availability.push_back(
+                std::make_unique<WordAvailability>(mapper, lane_id));
+        }
+        range_chaining.open = [this](const VectorCommand &command) {
+            openCommandRanges(command, mapper, availability);
+        };
+        range_chaining.close = [this](CommandKey command) {
+            closeCommandRanges(command, availability);
+        };
+    }
+
     sequencer = std::make_unique<AraSequencer>(
         *this, *commandQueue, completion_endpoint, vpuParameters.vrf.vlenBytes,
         vpuParameters.maxActiveCommands,
@@ -286,12 +347,14 @@ VectorEngine::VectorEngine(const Params &params)
         // Entrega la tarea de carga o store a la VLSU.
         [this](const MemoryTask &task) { return vlsu->acceptTask(task); },
         // Entrega la slide a SlideUnit.
-        [this](const SlideTask &task) { return slideUnit->acceptTask(task); });
+        [this](const SlideTask &task) { return slideUnit->acceptTask(task); },
+        std::move(range_chaining));
 
     // Cada comando aritmético activo tiene como máximo una tarea en el
     // distribuidor, de modo que su capacidad deriva de max_active_commands.
     distributor = std::make_unique<TaskDistributor>(
         *this, mapper, vpuParameters.maxActiveCommands,
+        vpuParameters.lane.admission,
         // Envía cada fragmento a la lane indicada por la tarea.
         [this](const LaneTask &task) {
             panic_if(task.laneId >= lanes.size(),
@@ -308,7 +371,8 @@ VectorEngine::VectorEngine(const Params &params)
     lanes.reserve(num_lanes);
     for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
         registerFiles.push_back(std::make_unique<LaneRegisterFile>(
-            *this, mapper, vpuParameters.bank, lane_id,
+            *this, mapper, vpuParameters.bank, vpuParameters.vrfArbitration,
+            lane_id,
             LaneRegisterFile::ResponsePort{
                 // La lectura de operandos vuelve a la lane solicitante.
                 [this, lane_id](const ReadResponse &response) {
@@ -408,15 +472,23 @@ VectorEngine::VectorEngine(const Params &params)
              ++input) {
             auto port = vlsu->vrfPort(lane_id, input);
             port.name = "Vlsu" + std::to_string(input);
+            port.group = VrfRequesterGroup::Vlsu;
             registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
         for (uint32_t input = 0; input < vpuParameters.slide.vrfInputsPerLane;
              ++input) {
             auto port = slideUnit->vrfPort(lane_id, input);
             port.name = "Slide" + std::to_string(input);
+            port.group = VrfRequesterGroup::Slide;
             registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
         network->bindReceiver(lane_id, slideUnit->receiver(lane_id));
+        if (!availability.empty()) {
+            registerFiles[lane_id]->attachAvailability(*availability[lane_id]);
+            lanes[lane_id]->attachAvailability(*availability[lane_id],
+                                               vpuParameters.rangeWar,
+                                               vpuParameters.warRelease);
+        }
     }
 }
 
@@ -614,6 +686,12 @@ VectorEngine::isIdle() const
     }
     for (const auto &lrf : registerFiles) {
         if (!lrf->isIdle()) {
+            return false;
+        }
+    }
+    // Cada comando registrado se da de baja al cerrarse en el secuenciador.
+    for (const auto &slice : availability) {
+        if (!slice->empty()) {
             return false;
         }
     }

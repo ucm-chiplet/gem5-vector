@@ -10,6 +10,8 @@
 
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/vpu/register_file/vector_reg_bank.hh"
+#include "cpu/vector_engine/vpu/register_file/vrf_arbiter_policy.hh"
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 
 namespace gem5::vector_engine
 {
@@ -21,10 +23,17 @@ namespace gem5::vector_engine
  * de retorno y las del banco representan los mismos accesos, no dos colas.
  *
  * Los puertos se enlazan durante construcción y sus índices son estables.
- * Round-robin por banco/puerto físico garantiza oportunidades a lecturas y
- * writebacks compatibles. Un conflicto no adelanta a otro candidato anterior
- * según (ciclo de elegibilidad, índice de entrada). Las respuestas conservan
- * VrfAccessKey y pueden llegar en distinto orden entre bancos.
+ * VrfArbiterPolicy fija en qué orden prueba cada banco/puerto físico a sus
+ * candidatos (fase 3.3-C): round-robin entre todas las entradas, como en el
+ * hito 2, o dos niveles de prioridad con ascenso por espera. Ninguna
+ * política adelanta un conflicto a otro candidato anterior según (ciclo de
+ * elegibilidad, índice de entrada). Las respuestas conservan VrfAccessKey y
+ * pueden llegar en distinto orden entre bancos.
+ *
+ * Con chaining por rangos (fase 3.3), el LRF publica en su
+ * WordAvailability cada lectura al devolverla y cada escritura al
+ * confirmarla, antes de entregar la respuesta al solicitante. No retiene
+ * peticiones: quien pide comprueba la disponibilidad antes de publicar.
  *
  * Receptores, productores y mapper sobreviven al módulo hasta isIdle().
  * Antes de conceder existe recepción reservada en el emisor, LRF y banco.
@@ -41,15 +50,21 @@ class LaneRegisterFile
     };
 
     LaneRegisterFile(ClockedObject &owner, const AddressMapper &mapper,
-                     const BankParameters &parameters, LaneId lane_id,
-                     ResponsePort lane_responses, ResponsePort vlsu_responses,
+                     const BankParameters &parameters,
+                     const VrfArbitrationParameters &arbitration,
+                     LaneId lane_id, ResponsePort lane_responses,
+                     ResponsePort vlsu_responses,
                      ResponsePort slide_responses);
     ~LaneRegisterFile();
     LaneRegisterFile(const LaneRegisterFile &) = delete;
     LaneRegisterFile &operator=(const LaneRegisterFile &) = delete;
 
     // Sólo construcción; no se pueden cambiar entradas durante ejecución.
+    // El puerto debe traer su grupo de peticionario.
     void bindRequestPort(VrfRequestPort port);
+    // Sólo construcción: activa la publicación de accesos completados. La
+    // slice debe sobrevivir al LRF.
+    void attachAvailability(WordAvailability &slice);
     // Un productor publica trabajo estable; compite desde el siguiente flanco.
     void wakeup();
     bool isIdle() const;
@@ -77,6 +92,14 @@ class LaneRegisterFile
         // otra petición en la misma oferta.
         VrfAccessKey key;
         uint16_t firstReg = 0;
+        VrfRequesterGroup group = VrfRequesterGroup::AluOperand;
+        VrfArbiterPolicy::Standing standing;
+        // Ciclos VPU elegible sin concesión, desde eligibleAt.
+        Cycles waited{0};
+        // Antes de conceder nada en este ciclo, el banco tenía entrada,
+        // un puerto compatible listo y ningún conflicto de fila u orden:
+        // si no se le concede, ha perdido el banco frente a otro candidato.
+        bool serviceable = false;
     };
 
     ModuleStats stats;
@@ -89,6 +112,14 @@ class LaneRegisterFile
     statistics::Vector capacityWaitCycles;
     statistics::Vector portWaitCycles;
     statistics::Vector conflictWaitCycles;
+    // Por grupo de peticionario (fase 3.3-C).
+    statistics::Vector groupGrants;
+    statistics::Vector groupGrantWaitCycles;
+    statistics::Vector groupMaxGrantWaitCycles;
+    statistics::Vector promotedGrants;
+    statistics::Vector arbitrationLossIntraCycles;
+    statistics::Vector arbitrationLossInterCycles;
+    statistics::Vector2d arbitrationLossPairs;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const BankParameters &parameters;
@@ -99,8 +130,10 @@ class LaneRegisterFile
     std::vector<std::unique_ptr<VectorRegBank>> banks;
     std::vector<std::vector<std::optional<PendingAccess>>> pending;
     std::vector<VrfRequestPort> inputs;
-    std::vector<std::vector<std::size_t>> nextInput;
+    VrfArbiterPolicy policy;
     bool started = false;
+    // Nulo sin chaining por rangos: no se publica nada.
+    WordAvailability *availability = nullptr;
     EventFunctionWrapper arbitrationEvent;
 
     bool hasOffers() const;
@@ -110,6 +143,13 @@ class LaneRegisterFile
         std::size_t input,
         const std::vector<std::optional<Candidate>> &candidates) const;
     void arbitrate();
+    bool
+    canBeServed(std::size_t input,
+                const std::vector<std::optional<Candidate>> &candidates) const;
+    void recordArbitrationLosses(
+        const std::vector<std::optional<Candidate>> &candidates);
+    void traceCandidates(
+        const std::vector<std::optional<Candidate>> &candidates) const;
     void grant(std::size_t input, std::size_t port, Candidate &candidate);
     std::optional<PendingAccess> &findPending(BankId bank,
                                               const VrfAccessKey &key);

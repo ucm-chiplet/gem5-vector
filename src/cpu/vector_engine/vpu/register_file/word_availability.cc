@@ -1,0 +1,344 @@
+// Copyright (c) 2026 Félix Garcia Narocki (UCM)
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
+
+#include <algorithm>
+#include <limits>
+#include <optional>
+#include <variant>
+
+#include "base/logging.hh"
+#include "cpu/vector_engine/common/operation_traits.hh"
+#include "cpu/vector_engine/common/vector_support.hh"
+
+namespace gem5::vector_engine
+{
+
+WordAvailability::WordAvailability(const AddressMapper &mapper,
+                                   LaneId lane_id)
+    : mapper(mapper), laneId(lane_id)
+{
+    // La máscara de bytes de una palabra cabe en un entero de 64 bits.
+    fatal_if(mapper.geometry().laneWordBytes >
+                 std::numeric_limits<WordMask>::digits,
+             "Word availability supports lane words of up to 64 bytes");
+    fatal_if(laneId >= mapper.geometry().numLanes,
+             "Word availability slice is outside the VRF geometry");
+}
+
+uint64_t
+WordAvailability::wordIndex(const MappedVrfFragment &word) const
+{
+    panic_if(word.laneId != laneId,
+             "Word availability received a word of another lane");
+    return word.row * mapper.geometry().banksPerLane + word.bankId;
+}
+
+WordAvailability::WordMask
+WordAvailability::maskOf(const MappedVrfFragment &word) const
+{
+    panic_if(word.wordByteEnable.size() != mapper.geometry().laneWordBytes,
+             "Word availability received a malformed word mapping");
+    WordMask mask = 0;
+    for (std::size_t i = 0; i < word.wordByteEnable.size(); ++i) {
+        if (word.wordByteEnable[i]) {
+            mask |= WordMask{1} << i;
+        }
+    }
+    return mask;
+}
+
+std::vector<WordAvailability::CommandState>::iterator
+WordAvailability::find(CommandKey command)
+{
+    return std::find_if(
+        commands.begin(), commands.end(),
+        [&](const CommandState &state) { return state.command == command; });
+}
+
+std::vector<WordAvailability::CommandState>::const_iterator
+WordAvailability::find(CommandKey command) const
+{
+    return std::find_if(
+        commands.begin(), commands.end(),
+        [&](const CommandState &state) { return state.command == command; });
+}
+
+std::vector<WordAvailability::CommandState>::const_iterator
+WordAvailability::registered(CommandKey command) const
+{
+    const auto own = find(command);
+    panic_if(own == commands.end(),
+             "Availability query from an unregistered command");
+    return own;
+}
+
+void
+WordAvailability::open(CommandKey command)
+{
+    panic_if(!command.valid() || find(command) != commands.end(),
+             "Invalid or duplicate word availability registration");
+    commands.push_back(CommandState{command, {}, {}});
+}
+
+void
+WordAvailability::expectRead(CommandKey command,
+                             const MappedVrfFragment &word,
+                             const MappedVrfFragment &result)
+{
+    auto state = find(command);
+    panic_if(state == commands.end(),
+             "Expected read of an unregistered command");
+    // Un grupo puede aparecer dos veces (vs1 == vs2): cada aparición es
+    // una lectura más, con los mismos elementos y la misma palabra
+    // resultado.
+    auto &read = state->reads[wordIndex(word)];
+    const auto result_word = wordIndex(result);
+    panic_if(read.declared != 0 && read.resultWord != result_word,
+             "Reads of one word map to different result words");
+    read.bytes |= maskOf(word);
+    ++read.declared;
+    ++read.pending;
+    read.resultWord = result_word;
+}
+
+void
+WordAvailability::expectWrite(CommandKey command,
+                              const MappedVrfFragment &word)
+{
+    auto state = find(command);
+    panic_if(state == commands.end(),
+             "Expected write of an unregistered command");
+    auto &write = state->writes[wordIndex(word)];
+    const auto mask = maskOf(word);
+    write.expected |= mask;
+    write.pending |= mask;
+}
+
+void
+WordAvailability::close(CommandKey command)
+{
+    auto state = find(command);
+    if (state == commands.end()) {
+        // Comando sin palabras en esta slice ni registro (rango vacío).
+        return;
+    }
+    const bool reads_pending =
+        std::any_of(state->reads.begin(), state->reads.end(),
+                    [](const auto &entry) { return entry.second.pending; });
+    const bool writes_pending = std::any_of(
+        state->writes.begin(), state->writes.end(),
+        [](const auto &entry) { return entry.second.pending != 0; });
+    panic_if(reads_pending || writes_pending,
+             "Closing a command with unpublished VRF accesses");
+    commands.erase(state);
+}
+
+bool
+WordAvailability::readable(CommandKey command,
+                           const MappedVrfFragment &word) const
+{
+    const auto own = registered(command);
+    // Sólo los comandos registrados antes que el lector pueden bloquearlo.
+    // Las escrituras del propio comando a la misma palabra van siempre
+    // después de su lectura (mismo fragmento) o a palabras disjuntas.
+    const auto index = wordIndex(word);
+    const auto mask = maskOf(word);
+    for (auto older = commands.begin(); older != own; ++older) {
+        const auto found = older->writes.find(index);
+        if (found != older->writes.end() &&
+            (found->second.pending & mask) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
+WordAvailability::writable(CommandKey command,
+                           const MappedVrfFragment &word) const
+{
+    const auto own = registered(command);
+    const auto index = wordIndex(word);
+    const auto mask = maskOf(word);
+    for (auto older = commands.begin(); older != own; ++older) {
+        // WAR: una lectura anterior de esos bytes aún no publicada.
+        const auto read = older->reads.find(index);
+        if (read != older->reads.end() && read->second.pending != 0 &&
+            (read->second.bytes & mask) != 0) {
+            return false;
+        }
+        // WAW: una escritura joven sólo puede ofrecerse al LRF tras el
+        // WriteAck de todos los escritores anteriores de esos bytes.
+        const auto write = older->writes.find(index);
+        if (write != older->writes.end() &&
+            (write->second.pending & mask) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
+WordAvailability::resultsWritten(CommandKey command,
+                                 const MappedVrfFragment &word) const
+{
+    const auto own = registered(command);
+    const auto index = wordIndex(word);
+    const auto mask = maskOf(word);
+    for (auto older = commands.begin(); older != own; ++older) {
+        const auto read = older->reads.find(index);
+        if (read == older->reads.end() ||
+            (read->second.bytes & mask) == 0) {
+            continue;
+        }
+        // El lector anterior debe haber escrito ya su resultado de los
+        // mismos elementos, como exige Ara antes de dejar leer al escritor.
+        const auto result = older->writes.find(read->second.resultWord);
+        if (result != older->writes.end() && result->second.pending != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void
+WordAvailability::publishRead(const VrfAccessKey &key,
+                              const MappedVrfFragment &word)
+{
+    auto state = find(key.task.command);
+    if (state == commands.end()) {
+        // Comando no registrado: su riesgo lo resuelve el secuenciador.
+        return;
+    }
+    const auto found = state->reads.find(wordIndex(word));
+    const auto mask = maskOf(word);
+    panic_if(found == state->reads.end() ||
+                 (mask & ~found->second.bytes) != 0 ||
+                 found->second.pending == 0,
+             "Published a read that the command did not declare");
+    // La lane consulta antes de ofrecer el acceso. Revalidarlo aquí
+    // detecta una lectura adelantada independientemente del solicitante.
+    panic_if(!readable(key.task.command, word),
+             "Published a read before an older VRF write completed");
+    --found->second.pending;
+}
+
+void
+WordAvailability::publishWrite(const VrfAccessKey &key,
+                               const MappedVrfFragment &word)
+{
+    auto state = find(key.task.command);
+    if (state == commands.end()) {
+        return;
+    }
+    const auto found = state->writes.find(wordIndex(word));
+    const auto mask = maskOf(word);
+    panic_if(found == state->writes.end() ||
+                 (mask & ~found->second.expected) != 0,
+             "Published a write of bytes that the command did not declare");
+    panic_if((mask & ~found->second.pending) != 0,
+             "Published duplicate VRF write bytes");
+    // Las esperas sólo apuntan hacia atrás y se liberan de forma monótona.
+    // Una oferta elegible sigue siéndolo hasta el WriteAck; esta defensa
+    // comprueba WAR y WAW, también con la política result de WAR.
+    panic_if(!writable(key.task.command, word),
+             "Published a write before older VRF accesses completed");
+    found->second.pending &= ~mask;
+}
+
+namespace
+{
+
+/** Rango [vstart, vl) en bytes de un operando con su EEW. */
+ByteRange
+operandRange(const VectorConfig &config, uint16_t eew_bits)
+{
+    const uint64_t element_bytes = VectorSupport::elementBytes(eew_bits);
+    const uint64_t offset = config.vstart * element_bytes;
+    const uint64_t size = (config.vl - config.vstart) * element_bytes;
+    panic_if(offset + size > std::numeric_limits<uint32_t>::max(),
+             "Operand byte range is not representable");
+    return ByteRange{static_cast<uint32_t>(offset),
+                     static_cast<uint32_t>(size)};
+}
+
+} // anonymous namespace
+
+void
+openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
+                  const std::vector<std::unique_ptr<WordAvailability>> &slices)
+{
+    panic_if(!std::holds_alternative<ArithmeticCommand>(command.payload),
+             "Only arithmetic commands register word availability");
+    for (const auto &slice : slices) {
+        slice->open(command.command);
+    }
+    const auto &config = command.config;
+    if (config.vstart >= config.vl) {
+        return;
+    }
+    const auto operands = describeOperands(command);
+
+    // Palabras del destino, para asociar cada lectura con el resultado de
+    // sus mismos elementos (política result de WAR).
+    std::optional<VrfMapping> destination;
+    for (const auto &operand : operands) {
+        const auto *reg = std::get_if<VectorRegRef>(&operand.value);
+        if (reg && (operand.access == OperandAccess::Write ||
+                    operand.access == OperandAccess::ReadWrite)) {
+            const auto range = operandRange(config, operand.eewBits);
+            destination =
+                mapper.map(*reg, range, ByteEnable(range.size, 1));
+        }
+    }
+    panic_if(!destination, "Arithmetic command without a vector result");
+
+    for (const auto &operand : operands) {
+        const auto *reg = std::get_if<VectorRegRef>(&operand.value);
+        if (!reg) {
+            continue;
+        }
+        // La máscara (v0) tiene su propia disposición; la admisión aún
+        // rechaza los comandos enmascarados (fase 3.2).
+        panic_if(operand.role == OperandRole::Predicate,
+                 "Word availability does not describe masks yet");
+        const auto range = operandRange(config, operand.eewBits);
+        const bool reads = operand.access == OperandAccess::Read ||
+                           operand.access == OperandAccess::ReadWrite;
+        const bool writes = operand.access == OperandAccess::Write ||
+                            operand.access == OperandAccess::ReadWrite;
+        const auto words = mapper.map(*reg, range, ByteEnable(range.size, 1));
+        // Con el mismo EEW, la palabra i de la fuente y la del destino
+        // cubren los mismos elementos y están en la misma lane.
+        panic_if(reads && words.size() != destination->size(),
+                 "Source and destination cover different elements");
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            const auto &word = words[i];
+            auto &slice = *slices.at(word.laneId);
+            if (reads) {
+                const auto &result = (*destination)[i];
+                panic_if(result.laneId != word.laneId ||
+                             result.originalRange != word.originalRange,
+                         "Source word and its result word do not match");
+                slice.expectRead(command.command, word, result);
+            }
+            if (writes) {
+                slice.expectWrite(command.command, word);
+            }
+        }
+    }
+}
+
+void
+closeCommandRanges(
+    CommandKey command,
+    const std::vector<std::unique_ptr<WordAvailability>> &slices)
+{
+    for (const auto &slice : slices) {
+        slice->close(command);
+    }
+}
+
+} // namespace gem5::vector_engine

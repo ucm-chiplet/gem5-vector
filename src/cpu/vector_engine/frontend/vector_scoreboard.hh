@@ -32,10 +32,21 @@ struct HazardSet
 {
     // El nuevo lee un registro que escribe un comando activo.
     bool raw = false;
+    // RAW que se resuelve por palabras (chaining por rangos, fase 3.3-A):
+    // productor y consumidor lo admiten y está activado. No impide iniciar
+    // y no cuenta en any(); el lector espera cada palabra en su lane.
+    bool chainedRaw = false;
     // El nuevo escribe un registro que lee un comando activo.
     bool war = false;
+    // WAR que se resuelve por palabras (fase 3.3-B): lector y escritor lo
+    // admiten y está activado. No impide iniciar y no cuenta en any(); el
+    // escritor espera cada palabra en su lane.
+    bool rangeWar = false;
     // El nuevo escribe un registro que escribe un comando activo.
     bool waw = false;
+    // WAW por palabras (fase 3.3-B2): ambos comandos publican sus rangos.
+    // No bloquea el inicio; el writeback espera a los accesos anteriores.
+    bool rangeWaw = false;
 
     bool
     any() const
@@ -54,7 +65,11 @@ struct HazardSet
  *
  * No asigna registros físicos ni versiones y no conoce disponibilidad por
  * elementos: un consumidor espera a que se libere toda la reserva de su
- * productor, es decir, a que se cierren sus tareas y writebacks.
+ * productor, es decir, a que se cierren sus tareas y writebacks. La
+ * excepción son los riesgos por rangos: RAW (fase 3.3-A), WAR (3.3-B) y
+ * WAW (3.3-B2) frente a una reserva encadenable se informan aparte
+ * (chainedRaw, rangeWar, rangeWaw) si su opción está activa. La espera
+ * pasa a hacerse por palabra en WordAvailability.
  *
  * AraSequencer inicia los comandos en orden, de modo que todas las reservas
  * vivas pertenecen a comandos anteriores al que se consulta. Un comando
@@ -70,11 +85,26 @@ class VectorScoreboard
      */
     static RegisterFootprint footprint(const VectorCommand &command);
 
-    /** Riesgos de footprint frente a todas las reservas activas. */
-    HazardSet hazards(const RegisterFootprint &footprint) const;
+    /**
+     * Riesgos de footprint frente a todas las reservas activas. Con
+     * relax_raw, un RAW frente a una reserva encadenable se informa como
+     * chainedRaw y no como raw; con relax_war, un WAR frente a una reserva
+     * encadenable se informa como rangeWar y no como war; con relax_waw,
+     * WAW se informa como rangeWaw y no como waw. Las reservas que no
+     * publican rangos siguen bloqueando, aunque otra reserva sí los publique.
+     */
+    HazardSet hazards(const RegisterFootprint &footprint,
+                      bool relax_raw = false, bool relax_war = false,
+                      bool relax_waw = false) const;
 
-    /** Reserva al iniciar; la clave no puede estar ya reservada. */
-    void reserve(CommandKey command, const RegisterFootprint &footprint);
+    /**
+     * Reserva al iniciar; la clave no puede estar ya reservada. chainable
+     * indica que sus lecturas y escrituras se publican por palabra, de
+     * modo que un comando posterior puede esperarlas sin esperar al
+     * comando entero.
+     */
+    void reserve(CommandKey command, const RegisterFootprint &footprint,
+                 bool chainable = false);
 
     /** Libera tras cerrar todas las tareas y writebacks del comando. */
     void release(CommandKey command);
@@ -92,7 +122,13 @@ class VectorScoreboard
     }
 
   private:
-    std::map<CommandKey, RegisterFootprint> reservations;
+    struct Reservation
+    {
+        RegisterFootprint footprint;
+        bool chainable = false;
+    };
+
+    std::map<CommandKey, Reservation> reservations;
 };
 
 } // namespace gem5::vector_engine

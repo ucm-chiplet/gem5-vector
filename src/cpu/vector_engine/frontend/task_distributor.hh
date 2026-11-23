@@ -39,6 +39,8 @@
 #include "cpu/vector_engine/common/backend_task.hh"
 #include "cpu/vector_engine/common/lane_completion.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
+#include "cpu/vector_engine/common/operation_traits.hh"
+#include "cpu/vector_engine/common/vpu_parameters.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
 #include "sim/clocked_object.hh"
 #include "sim/eventq.hh"
@@ -54,12 +56,24 @@ namespace gem5::vector_engine
  *
  * Admite hasta max_tasks tareas a la vez, cada una con su estado y sus
  * fragmentos. Las conserva en orden de llegada, que es el orden de inicio
- * del sequencer. En cada lane sólo se intenta enviar el siguiente fragmento
- * de la tarea más antigua que aún tenga fragmentos para ella: una tarea
- * joven no adelanta a otra anterior en la misma lane, aunque ésta reciba
- * Retry. Las finalizaciones se asocian por TaskKey y pueden cerrar tareas
- * en cualquier orden. Las tareas activas no dependen entre sí, porque el
- * scoreboard del sequencer sólo deja coexistir comandos independientes.
+ * del sequencer. El orden de envío depende de la admisión de la lane:
+ *
+ * - Shared: en cada lane sólo se intenta, por ciclo, el siguiente fragmento
+ *   de la tarea más antigua que aún tenga fragmentos para ella. Una tarea
+ *   joven no adelanta a otra anterior en la misma lane, aunque ésta reciba
+ *   Retry.
+ * - PerClass (fase 3.3-A2): la misma regla dentro de cada clase de unidad
+ *   (ALU, FPU), con un intento por lane y clase en cada ciclo. Una tarea
+ *   FPU no espera a que se envíen los fragmentos de una ALU anterior, como
+ *   en las colas de instrucciones por unidad de Ara.
+ *
+ * Las finalizaciones se asocian por TaskKey y pueden cerrar tareas en
+ * cualquier orden. Sin chaining por rangos, las tareas activas no dependen
+ * entre sí. Con él (fase 3.3-A) puede haber RAW entre tareas aritméticas;
+ * lo resuelve cada lane por palabra. El progreso se apoya en que las
+ * dependencias sólo apuntan a tareas más antiguas y en que dentro de cada
+ * conjunto de contextos (toda la lane o una clase) se admite en orden de
+ * edad: la tarea más antigua sin terminar nunca espera a una más joven.
  *
  * Se permiten respuestas síncronas durante el envío. Los callbacks no
  * destruyen el módulo. Propietario, mapper y receptores deben sobrevivirlo;
@@ -72,7 +86,8 @@ class TaskDistributor
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
     TaskDistributor(ClockedObject &owner, const AddressMapper &mapper,
-                    uint32_t max_tasks, LaneSender send_lane,
+                    uint32_t max_tasks, LaneAdmission admission,
+                    LaneSender send_lane,
                     CompletionSender send_completion);
     ~TaskDistributor();
 
@@ -110,6 +125,8 @@ class TaskDistributor
     struct DistributionState
     {
         ArithmeticTask task;
+        // Clase de unidad que ejecuta sus fragmentos: la de la ficha.
+        ExecutionClass unit = ExecutionClass::IntegerAlu;
 
         // El índice es fragmentId; las entradas viven hasta cerrar la tarea.
         // Su tamaño es el siguiente identificador libre durante el reparto.
@@ -129,6 +146,7 @@ class TaskDistributor
     LaneSender sendLane;
     CompletionSender sendCompletion;
     const uint32_t maxTasks;
+    const LaneAdmission admission;
 
     // Tareas aceptadas, de la más antigua a la más joven.
     std::vector<DistributionState> tasks;
@@ -138,7 +156,10 @@ class TaskDistributor
     DistributionState makeDistribution(const ArithmeticTask &task) const;
     static bool hasPending(const DistributionState &state);
     bool needsProgress() const;
-    void sendToLane(std::size_t lane);
+    // Envía el siguiente fragmento de la tarea más antigua con fragmentos
+    // para la lane; con unit, sólo entre las tareas de esa clase.
+    void sendToLane(std::size_t lane,
+                    std::optional<ExecutionClass> unit = std::nullopt);
     void evaluate();
     void finish(std::size_t index);
 };

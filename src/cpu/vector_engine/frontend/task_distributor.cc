@@ -41,7 +41,8 @@ namespace gem5::vector_engine
 
 TaskDistributor::TaskDistributor(ClockedObject &owner,
                                  const AddressMapper &mapper,
-                                 uint32_t max_tasks, LaneSender send_lane,
+                                 uint32_t max_tasks, LaneAdmission admission,
+                                 LaneSender send_lane,
                                  CompletionSender send_completion)
     : stats(&owner, "distributor", "arithmetic tasks"),
       fragmentsCreated(&stats, "fragmentsCreated",
@@ -60,6 +61,7 @@ TaskDistributor::TaskDistributor(ClockedObject &owner,
       sendLane(std::move(send_lane)),
       sendCompletion(std::move(send_completion)),
       maxTasks(max_tasks),
+      admission(admission),
       progressEvent([this] { evaluate(); }, owner.name() + ".task_distributor")
 {
     fatal_if(!sendLane || !sendCompletion,
@@ -128,6 +130,7 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
 {
     DistributionState state;
     state.task = task;
+    state.unit = operationTraits(task.arithmetic.operation)->execution;
     state.pendingByLane.resize(mapper.geometry().numLanes);
 
     const auto &arithmetic = task.arithmetic;
@@ -265,14 +268,16 @@ TaskDistributor::wakeup()
 }
 
 void
-TaskDistributor::sendToLane(std::size_t lane)
+TaskDistributor::sendToLane(std::size_t lane,
+                            std::optional<ExecutionClass> unit)
 {
-    // Elegir la tarea más antigua con fragmentos para esta lane. Las más
-    // jóvenes esperan aunque ésta reciba Retry: la lane recibe las tareas
-    // en orden de inicio y nunca le llega un fragmento fuera de orden.
+    // Elegir la tarea más antigua con fragmentos para esta lane (y de esta
+    // clase, si se indica). Las más jóvenes esperan aunque ésta reciba
+    // Retry: la lane recibe las tareas de cada conjunto de contextos en
+    // orden de inicio y nunca le llega un fragmento fuera de orden.
     for (auto &state : tasks) {
         auto &pending = state.pendingByLane[lane];
-        if (pending.empty()) {
+        if (pending.empty() || (unit && state.unit != *unit)) {
             continue;
         }
 
@@ -321,10 +326,16 @@ TaskDistributor::evaluate()
         }
     }
 
-    // Como máximo un intento por lane en cada evaluación.
+    // Como máximo un intento por lane en cada evaluación; con admisión por
+    // clase, uno por lane y clase, porque cada clase tiene sus contextos.
     const auto num_lanes = mapper.geometry().numLanes;
     for (std::size_t lane = 0; lane < num_lanes; ++lane) {
-        sendToLane(lane);
+        if (admission == LaneAdmission::PerClass) {
+            sendToLane(lane, ExecutionClass::IntegerAlu);
+            sendToLane(lane, ExecutionClass::FloatingPoint);
+        } else {
+            sendToLane(lane);
+        }
     }
 
     // recvCompletion sólo registra estado; el cierre ocurre en otro evento.

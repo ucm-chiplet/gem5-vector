@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cpu/vector_engine/common/lane_completion.hh"
@@ -16,6 +17,7 @@
 #include "cpu/vector_engine/vpu/lanes/alu.hh"
 #include "cpu/vector_engine/vpu/lanes/fpu.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "enums/ByteOrder.hh"
 
 namespace gem5::vector_engine
@@ -24,12 +26,44 @@ namespace gem5::vector_engine
 /**
  * Lane con contextos acotados para fragmentos de tareas aritméticas.
  * Puede solapar lectura, cálculo y writeback de fragmentos de varias
- * instrucciones independientes; el scoreboard del sequencer garantiza que
- * no comparten registros con riesgo RAW, WAR ni WAW.
+ * instrucciones. Sin chaining por rangos, el scoreboard del sequencer
+ * garantiza que no comparten registros con riesgo RAW, WAR ni WAW.
  *
- * Los contextos se ordenan por admisión. El distribuidor entrega en cada
- * lane las tareas en orden de inicio y los fragmentos de cada tarea en
- * orden, así que la admisión coincide con la antigüedad del fragmento.
+ * Con chaining por rangos (fase 3.3-A), el sequencer deja iniciar un
+ * consumidor aritmético con RAW sobre un productor aritmético. Antes de
+ * publicar cada lectura, el flujo consulta la WordAvailability de su
+ * slice y no reserva entrada mientras un comando anterior tenga pendiente
+ * la escritura de esos bytes, como el operand requester de Ara. Con el
+ * mapeo actual y operandos de igual EEW, productor y consumidor de una
+ * palabra son fragmentos de esta misma lane. La espera no puede
+ * bloquearse: las dependencias sólo apuntan a comandos anteriores y, en
+ * cada clase, contextos, flujos, unidad y resultados avanzan en orden de
+ * edad, así que el comando más antiguo sin terminar siempre progresa. Con
+ * PerClass, un consumidor de una clase admitido antes que parte de su
+ * productor de la otra espera en la cabeza de su flujo sin retener
+ * recursos de esa otra clase. Mientras espera, la lane se
+ * evalúa en cada ciclo y cuenta rangeWaitCycles.
+ *
+ * Con WAR (3.3-B) o WAW (3.3-B2) por rangos, el writeback de un fragmento
+ * no se ofrece al LRF mientras un comando anterior tenga pendiente una
+ * lectura o escritura de sus bytes destino; la lane cuenta esa espera en
+ * rangeWriteWaitCycles. El resultado conserva su buffer y crédito hasta
+ * el WriteAck, sin ocupar un puerto del LRF mientras no sea elegible.
+ * Con la política result de WAR, además, el fragmento no
+ * lee sus operandos hasta que cada lector anterior de su palabra destino
+ * haya escrito su propio resultado de esos elementos, como en Ara. El
+ * escritor sólo espera a lectores más antiguos: en su clase, sus lecturas
+ * se pidieron antes; en la otra clase, avanzan con recursos propios.
+ *
+ * Los contextos se ordenan por admisión. Con admisión Shared (hito 2), los
+ * contextos son comunes a todas las clases y el distribuidor entrega en
+ * cada lane las tareas en orden de inicio y los fragmentos de cada tarea
+ * en orden, así que la admisión coincide con la antigüedad del fragmento.
+ * Con PerClass (fase 3.3-A2), cada clase tiene su propio conjunto de
+ * contextos y el orden de inicio se respeta dentro de cada clase: un
+ * fragmento ALU puede admitirse antes que fragmentos FPU de una tarea
+ * anterior. Los flujos y la emisión ya recorren sólo su clase, así que la
+ * antigüedad dentro de la clase sigue fijando su orden.
  *
  * Cada fragmento pertenece a una clase de unidad (grupo de ALUs o FPU),
  * según la ficha de su operación. Cada clase tiene sus colas de operandos
@@ -70,8 +104,8 @@ namespace gem5::vector_engine
  * Sólo WriteAck permite completar el fragmento y liberar su resultado.
  * Las fuentes de cada fragmento, incluido el acumulador, se leen antes de
  * escribir su destino; los rangos de otros fragmentos de la tarea son
- * disjuntos, incluso con alias legal de igual ancho. No se introduce
- * chaining ni predicación.
+ * disjuntos, incluso con alias legal de igual ancho. No hay bypass entre
+ * unidades ni predicación: el consumidor encadenado lee del VRF.
  *
  * El accessId de cada acceso al VRF es fragmentId * 4 + papel, único
  * dentro de su TaskKey y de esta lane sin necesidad de contadores.
@@ -101,6 +135,11 @@ class AraLane
 
     // Un puerto estable por contexto y papel; se enlazan durante construcción.
     std::vector<VrfRequestPort> vrfPorts();
+    // Sólo construcción: activa la consulta de disponibilidad por palabra
+    // (riesgos por rangos). range_war y release fijan la condición de los
+    // escritores con WAR. La slice debe sobrevivir a la lane.
+    void attachAvailability(const WordAvailability &slice, bool range_war,
+                            WarRelease release);
     TransferResult acceptTask(const LaneTask &task);
     void recvVrfReadResponse(const ReadResponse &response);
     void recvVrfWriteAck(const WriteAck &ack);
@@ -163,7 +202,10 @@ class AraLane
         ModuleStats accBuffers;
         ModuleStats resultBuffers;
         statistics::Scalar operandWaitCycles;
+        statistics::Scalar rangeWaitCycles;
+        statistics::Scalar rangeWriteWaitCycles;
         statistics::Scalar resultWaitCycles;
+        statistics::Scalar admissionRetries;
         statistics::Scalar executionRetries;
         std::array<OperandStream, SourceRoles> streams;
         uint32_t resultBundles = 0;
@@ -188,9 +230,19 @@ class AraLane
         std::array<bool, SourceRoles> held{};
         std::array<std::optional<VrfAccessKey>, SourceRoles> inFlight;
         std::array<bool, SourceRoles> ready{};
+        // Palabra local de cada operando leído del VRF, calculada una vez
+        // al admitir el fragmento y sólo con chaining por rangos: la
+        // consulta de disponibilidad se repite cada ciclo de espera.
+        std::array<std::optional<MappedVrfFragment>, SourceRoles>
+            sourceWords;
+        // Palabra local del destino, con el mismo criterio.
+        std::optional<MappedVrfFragment> destinationWord;
         bool resultReserved = false;
         std::optional<ExecutionResult> result;
         std::optional<PendingVrfAccess> writeback;
+        // El writeback existe pero no se ofrece al LRF: un comando
+        // anterior aún no ha leído su palabra destino (WAR por rangos).
+        bool writebackHeld = false;
     };
 
     ModuleStats stats;
@@ -207,6 +259,11 @@ class AraLane
     const ByteOrder targetByteOrder;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
+    // Nulo sin riesgos por rangos: toda lectura y escritura está libre.
+    const WordAvailability *availability = nullptr;
+    // Política result de WAR: las lecturas de un escritor esperan a que
+    // sus lectores anteriores escriban su resultado (momento de Ara).
+    bool warResultGating = false;
     std::vector<std::optional<LaneFragmentState>> contexts;
     uint64_t nextAdmission = 0;
     // Instancias independientes; unique_ptr porque Alu no se puede mover.
@@ -220,6 +277,11 @@ class AraLane
                                 const VectorRegRef &reg,
                                 const ByteRange &range);
     std::vector<std::size_t> orderedContexts() const;
+    // Posiciones [first, last) de contexts que puede ocupar un fragmento de
+    // la clase: toda la lane con admisión Shared, las de su clase con
+    // PerClass.
+    std::pair<std::size_t, std::size_t>
+    contextRange(ExecutionClass unit) const;
     UnitClassState &unitClass(ExecutionClass unit);
     const UnitClassState &unitClass(ExecutionClass unit) const;
     void issue(const std::vector<std::size_t> &order, ExecutionClass unit);
@@ -232,6 +294,12 @@ class AraLane
     std::optional<std::size_t>
     nextStreamTarget(ExecutionClass unit, AccessRole role) const;
     bool streamCanAdvance(ExecutionClass unit, AccessRole role) const;
+    std::optional<VrfAccess> operandRead(const LaneFragmentState &state,
+                                         AccessRole role) const;
+    bool operandAvailable(const LaneFragmentState &state,
+                          AccessRole role) const;
+    // WAR por rangos: ningún comando anterior lee aún la palabra destino.
+    bool destinationWritable(const LaneFragmentState &state) const;
     void advanceStream(ExecutionClass unit, AccessRole role);
     void releaseOperands(LaneFragmentState &state);
     std::optional<VrfOffer> peekStream(ExecutionClass unit,

@@ -44,14 +44,40 @@ VectorScoreboard::footprint(const VectorCommand &command)
 }
 
 HazardSet
-VectorScoreboard::hazards(const RegisterFootprint &footprint) const
+VectorScoreboard::hazards(const RegisterFootprint &footprint,
+                          bool relax_raw, bool relax_war, bool relax_waw) const
 {
     HazardSet result;
 
-    for (const auto &[command, active] : reservations) {
-        result.raw = result.raw || (footprint.reads & active.writes).any();
-        result.war = result.war || (footprint.writes & active.reads).any();
-        result.waw = result.waw || (footprint.writes & active.writes).any();
+    for (const auto &[command, reservation] : reservations) {
+        const auto &active = reservation.footprint;
+        // Un RAW frente a un productor encadenable no bloquea el inicio
+        // si el consumidor también lo es: la espera pasa a cada palabra.
+        if ((footprint.reads & active.writes).any()) {
+            if (relax_raw && reservation.chainable) {
+                result.chainedRaw = true;
+            } else {
+                result.raw = true;
+            }
+        }
+        // Lo mismo para un WAR frente a un lector encadenable: el escritor
+        // espera, palabra a palabra, a que el lector la haya leído.
+        if ((footprint.writes & active.reads).any()) {
+            if (relax_war && reservation.chainable) {
+                result.rangeWar = true;
+            } else {
+                result.war = true;
+            }
+        }
+        // WAW no elimina la reserva: el escritor joven espera el WriteAck
+        // de cada palabra anterior antes de ofrecer su propio writeback.
+        if ((footprint.writes & active.writes).any()) {
+            if (relax_waw && reservation.chainable) {
+                result.rangeWaw = true;
+            } else {
+                result.waw = true;
+            }
+        }
     }
 
     return result;
@@ -59,11 +85,12 @@ VectorScoreboard::hazards(const RegisterFootprint &footprint) const
 
 void
 VectorScoreboard::reserve(CommandKey command,
-                          const RegisterFootprint &footprint)
+                          const RegisterFootprint &footprint, bool chainable)
 {
     panic_if(!command.valid(), "Scoreboard reservation without identity");
 
-    const auto inserted = reservations.emplace(command, footprint);
+    const auto inserted =
+        reservations.emplace(command, Reservation{footprint, chainable});
     panic_if(!inserted.second, "Duplicate scoreboard reservation");
 }
 

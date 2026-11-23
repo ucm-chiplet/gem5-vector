@@ -77,6 +77,52 @@ parser.add_argument(
     default=VpuConfiguration.max_active_commands,
     help="Independent VPU commands that may execute at the same time",
 )
+# Chaining por rangos (fase 3.3-A del hito 3); desactivado por defecto.
+parser.add_argument(
+    "--vpu-range-chaining",
+    action="store_true",
+    help="Let arithmetic RAW consumers start and wait per VRF word",
+)
+# WAR por rangos (fase 3.3-B del hito 3); desactivado por defecto.
+parser.add_argument(
+    "--vpu-range-war",
+    action="store_true",
+    help="Let arithmetic WAR writers start and wait per VRF word",
+)
+# WAW por rangos (fase 3.3-B2); independiente de RAW y WAR.
+parser.add_argument(
+    "--vpu-range-waw",
+    action="store_true",
+    help="Let arithmetic WAW writers start and wait per VRF word",
+)
+parser.add_argument(
+    "--vpu-range-war-release",
+    choices=("read", "result"),
+    default=VpuConfiguration.range_war_release,
+    help="WAR word release: read (RVV limit) or result (Ara timing)",
+)
+# Árbitro de los bancos del VRF (fase 3.3-C del hito 3); round_robin por
+# defecto conserva los tiempos del hito 2.
+parser.add_argument(
+    "--vpu-vrf-arbitration",
+    choices=("round_robin", "priority"),
+    default=VrfConfiguration.arbitration,
+    help="VRF bank arbiter: round_robin or priority (lane over VLSU/slide)",
+)
+parser.add_argument(
+    "--vpu-vrf-arbitration-max-wait",
+    type=int,
+    default=VrfConfiguration.arbitration_max_wait,
+    help="With priority, cycles before a low-priority request competes as "
+    "high; 0 is strict priority",
+)
+# Admisión de la lane (fase 3.3-A2 del hito 3); shared por defecto.
+parser.add_argument(
+    "--vpu-lane-admission",
+    choices=("shared", "per_class"),
+    default=LaneConfiguration.admission,
+    help="Lane fragment contexts shared by ALU and FPU, or per class",
+)
 parser.add_argument(
     "--vpu-lane-task-entries",
     type=int,
@@ -312,9 +358,14 @@ system.memory.port = system.membus.mem_side_ports
 
 if not args.no_offload:
     vpu_config = VpuConfiguration(
-        vrf=VrfConfiguration(vlen_bytes=args.vlen // 8),
+        vrf=VrfConfiguration(
+            vlen_bytes=args.vlen // 8,
+            arbitration=args.vpu_vrf_arbitration,
+            arbitration_max_wait=args.vpu_vrf_arbitration_max_wait,
+        ),
         lane=LaneConfiguration(
             task_entries=args.vpu_lane_task_entries,
+            admission=args.vpu_lane_admission,
             alus_per_lane=args.vpu_alus_per_lane,
             alu=AluConfiguration(
                 operand_entries_per_source=args.vpu_alu_operand_entries,
@@ -345,6 +396,10 @@ if not args.no_offload:
         ),
         command_queue_entries=args.vpu_command_queue_entries,
         max_active_commands=args.vpu_max_active_commands,
+        range_chaining=args.vpu_range_chaining,
+        range_war=args.vpu_range_war,
+        range_waw=args.vpu_range_waw,
+        range_war_release=args.vpu_range_war_release,
     )
     vpu_config = apply_overrides(vpu_config, args.vpu_set)
     system.cpu.vectorEngine = VectorEngine.from_configuration(vpu_config)

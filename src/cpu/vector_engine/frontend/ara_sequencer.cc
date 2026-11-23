@@ -17,7 +17,8 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                            CpuCompletionEndpoint &completion_endpoint,
                            uint32_t vlen_bytes, uint32_t max_active_commands,
                            ArithmeticSender send_arithmetic,
-                           MemorySender send_memory, SlideSender send_slide)
+                           MemorySender send_memory, SlideSender send_slide,
+                           RangeChaining range_chaining)
     : stats(&owner, "sequencer", "commands"),
       arithmeticCommands(&stats, "arithmeticCommands",
                          statistics::units::Count::get(),
@@ -33,6 +34,17 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       overlappedStarts(&stats, "overlappedStarts",
                        statistics::units::Count::get(),
                        "Commands started while another command was active"),
+      chainedStarts(&stats, "chainedStarts", statistics::units::Count::get(),
+                    "Commands started with a RAW hazard left to word "
+                    "availability (range chaining)"),
+      rangeWarStarts(&stats, "rangeWarStarts",
+                     statistics::units::Count::get(),
+                     "Commands started with a WAR hazard left to word "
+                     "availability (range WAR)"),
+      rangeWawStarts(&stats, "rangeWawStarts",
+                     statistics::units::Count::get(),
+                     "Commands started with a WAW hazard left to word "
+                     "availability (range WAW)"),
       multiActiveTicks(&stats, "multiActiveTicks",
                        statistics::units::Tick::get(),
                        "Ticks with two or more active commands; open "
@@ -69,6 +81,7 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       sendArithmetic(std::move(send_arithmetic)),
       sendMemory(std::move(send_memory)),
       sendSlide(std::move(send_slide)),
+      rangeChaining(std::move(range_chaining)),
       progressEvent([this] { evaluate(); }, owner.name() + ".ara_sequencer")
 {
     fatal_if(vlenBytes == 0, "AraSequencer requires nonzero VLEN");
@@ -76,6 +89,9 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
              "AraSequencer requires at least one active command");
     fatal_if(!sendArithmetic || !sendMemory || !sendSlide,
              "AraSequencer requires all task senders");
+    fatal_if(static_cast<bool>(rangeChaining.open) !=
+                 static_cast<bool>(rangeChaining.close),
+             "Range chaining requires both open and close hooks");
     active.reserve(maxActiveCommands);
     // Las esperas de la cabeza y la ocupación son intervalos propios del
     // secuenciador; sin estos ganchos, un volcado perdería el tramo abierto
@@ -127,6 +143,36 @@ bool
 AraSequencer::isMemory(const VectorCommand &command)
 {
     return std::holds_alternative<MemoryCommand>(command.payload);
+}
+
+bool
+AraSequencer::isChainable(const VectorCommand &command)
+{
+    return std::holds_alternative<ArithmeticCommand>(command.payload);
+}
+
+bool
+AraSequencer::registersRanges(const VectorCommand &command) const
+{
+    return rangeChaining.enabled() && isChainable(command);
+}
+
+bool
+AraSequencer::relaxesRaw(const VectorCommand &command) const
+{
+    return registersRanges(command) && rangeChaining.raw;
+}
+
+bool
+AraSequencer::relaxesWar(const VectorCommand &command) const
+{
+    return registersRanges(command) && rangeChaining.war;
+}
+
+bool
+AraSequencer::relaxesWaw(const VectorCommand &command) const
+{
+    return registersRanges(command) && rangeChaining.waw;
 }
 
 AraSequencer::BackendTask
@@ -244,8 +290,10 @@ AraSequencer::blockersFor(const VectorCommand &command) const
         }
     }
 
-    blockers.hazards =
-        scoreboard.hazards(VectorScoreboard::footprint(command));
+    blockers.hazards = scoreboard.hazards(VectorScoreboard::footprint(command),
+                                          relaxesRaw(command),
+                                          relaxesWar(command),
+                                          relaxesWaw(command));
 
     return blockers;
 }
@@ -368,13 +416,34 @@ AraSequencer::start(const VectorCommand &command)
 
     // La reserva se toma antes de crear la tarea: desde este punto los
     // comandos posteriores ven sus registros como ocupados.
-    scoreboard.reserve(command.command, VectorScoreboard::footprint(command));
+    const auto footprint = VectorScoreboard::footprint(command);
+    const auto relaxed = scoreboard.hazards(footprint, relaxesRaw(command),
+                                            relaxesWar(command),
+                                            relaxesWaw(command));
+    if (relaxed.chainedRaw) {
+        ++chainedStarts;
+    }
+    if (relaxed.rangeWar) {
+        ++rangeWarStarts;
+    }
+    if (relaxed.rangeWaw) {
+        ++rangeWawStarts;
+    }
+    scoreboard.reserve(command.command, footprint,
+                       registersRanges(command));
     queue.markStarted(command.command);
 
     noteOccupancyChange();
     active.emplace_back();
     auto &state = active.back();
     state.command = command;
+
+    // Registrar las palabras antes de enviar la tarea: un comando posterior
+    // sólo puede iniciar después y verá este como anterior.
+    if (registersRanges(command)) {
+        rangeChaining.open(command);
+        state.rangesOpen = true;
+    }
 
     if (command.config.vstart >= command.config.vl) {
         // Rango vacío: no hay accesos ni paquetes. Se cierra en la próxima
@@ -569,8 +638,12 @@ AraSequencer::finish(std::size_t index)
     }
 
     // La unidad ya confirmó todos sus writebacks: los registros quedan
-    // libres para los comandos posteriores (sin chaining).
+    // libres para los comandos posteriores, y sus palabras ya no tienen
+    // lecturas ni escrituras pendientes.
     scoreboard.release(completion.command);
+    if (state.rangesOpen) {
+        rangeChaining.close(completion.command);
+    }
 
     // Notificar antes de liberar el crédito: durante la llamada la CPU debe
     // seguir viendo este comando como pendiente. Después se permite avanzar.
