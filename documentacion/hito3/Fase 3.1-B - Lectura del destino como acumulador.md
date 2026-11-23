@@ -1,10 +1,10 @@
 # Fase 3.1-B: lectura del destino como acumulador
 
 Segundo paquete de la fase 3.1 del [plan de evolución][plan-31]. La
-propuesta se aprobó el 16 de noviembre de 2026. El código compila y no
-cambia los casos existentes (véase la comprobación), pero **ninguna de
-las instrucciones de este paquete se ha ejecutado todavía**: son soporte
-implementado, no ejecutado.
+propuesta se aprobó el 16 de noviembre de 2026. El código compila, no
+cambia los casos existentes y las cuatro instrucciones se ejecutan con
+el micro-kernel [`macc`][macc] en offload y native (véase la
+comprobación).
 
 ## Objetivo
 
@@ -122,18 +122,42 @@ El 16 de noviembre de 2026, con 3.1-B y 3.1-D juntas sobre `ca13a95b9c`:
   todos `AluA + AluB`. Es lo mismo que `f31_banks8` tras la 3.1-A.
 
 Estas pruebas acreditan que las operaciones que ya existían no cambian.
-Ninguna ejecuta `vmacc` ni `vfmacc`, así que esas instrucciones siguen
-implementadas y compiladas, pero sin ejecución registrada.
 
-Pendiente, como sugerencia que no se ha creado: un micro-kernel `macc` con `vmacc.vv/.vx`
-  en los 4 anchos y `vfmacc.vv/.vf` FP32, incluido un escalar FP mal
-  NaN-boxed, en offload y native con verificación escalar. Medirlo con 1
-  y 2 entradas por cola y con 1 y 2 puertos por banco: es la fila
-  «Lectura desacoplada de operandos» de la ficha de campaña de la
-  [entrega al hito 3][entrega].
+### Ejecución de las instrucciones nuevas
+
+El mismo día, con el micro-kernel [`macc`][macc] (64 elementos, m1):
+
+- `vmacc.vv/.vx` con SEW 8, 16, 32 y 64, y `vfmacc.vv/.vf` en binary32:
+  PASS en offload y native, verificados elemento a elemento contra una
+  referencia escalar (`fmadd.s` para FP) y con la misma huella en ambos
+  modos.
+- `vfmacc.vf` con `f[rs1] = 0x000000003fc00000`, que no está NaN-boxed:
+  todos los resultados son la NaN canónica `0x7fc00000`, en offload y en
+  native.
+- `fflags` tras el kernel vale NX y nada más, igual en ambos modos: Minor
+  aplica al retirar los flags que agrega la FPU.
+- La regla por palabra se cumple en las 1.576 lecturas con dependencia,
+  también las del acumulador.
+
+Barrido de la fila «Lectura desacoplada de operandos» de la ficha de
+campaña de la [entrega al hito 3][entrega] (ciclos denegados por puerto
+en las cuatro lanes):
+
+| Configuración | Ticks del kernel | `AluB` / `AluC` / `FpuB` / `FpuC` |
+| --- | --- | --- |
+| Por defecto (2 entradas por cola, 1 puerto por banco) | 22.729.000 | 124 / 276 / 16 / 64 |
+| 1 entrada por cola | 22.771.000 (+0,2 %) | 248 / 552 / 32 / 128 |
+| 2 puertos por banco | 22.611.000 (−0,5 %) | 32 / 76 / 0 / 16 |
+
+El flujo del acumulador (`AluC`) es el que más espera, como se esperaba
+con los tres operandos de una palabra en el mismo banco. El tiempo total
+apenas cambia porque la memoria, que sigue siendo una barrera, domina el
+kernel. Sólo se ha ejecutado m1; los valores FP especiales (infinitos,
+NaN de entrada) y otros flags siguen sin ejecución registrada.
 
 [plan-31]: <../Plan de evolución - Hitos 2 a 5.md#fase-31-operandos-resultados-y-contexto-extensibles>
 [f31a]: <Fase 3.1-A - Lectura desacoplada de operandos.md>
 [t1t3]: <Requisitos de T1-T3 para las fronteras del hito 3.md>
 [entrega]: <../hito2/Entrega al hito 3 - Contratos y campaña.md>
+[macc]: <../../benchmarks/macc/README.md>
 [manual]: https://riscv.github.io/riscv-unified-db/manual/html/isa/isa_20240411/chapters/v-st-ext.html

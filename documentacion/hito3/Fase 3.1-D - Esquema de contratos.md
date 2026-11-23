@@ -2,7 +2,9 @@
 
 Último paquete de contratos de la fase 3.1 del [plan de evolución][plan-31],
 aprobado el 16 de noviembre de 2026. La 3.1-C (multiplicación entera en
-una unidad configurable) queda aplazada hasta confirmarla con el equipo.
+una unidad configurable) se aplazó hasta confirmarla con el equipo; se
+aprobó e implementó el 20 de noviembre de 2026
+([documento](<Fase 3.1-C - Unidad de la multiplicación entera.md>)).
 
 El plan pide que el cierre de la 3.1 entregue «un esquema que representa
 las familias de 4--5 sin forzarlas a dos fuentes del mismo tipo», además
@@ -119,7 +121,8 @@ de lane.
 - La alternativa «sin segundo operando» de `ArithmeticOperand`: se añadirá
   con la primera operación unaria, para no tocar ahora cada `std::visit`
   sin un consumidor.
-- La 3.1-C, aplazada.
+- La 3.1-C, entonces aplazada; implementada después en su
+  [propio paquete](<Fase 3.1-C - Unidad de la multiplicación entera.md>).
 
 ## Comprobación
 

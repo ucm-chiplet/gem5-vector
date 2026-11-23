@@ -483,6 +483,12 @@ que los operandos de una tarea se lean en ciclos distintos sin bloquearse
 entre sí, que el número de entradas por cola sea un parámetro y que cada
 cola respete créditos y contrapresión.
 
+La unidad que ejecuta la multiplicación entera (`vmul`, `vmacc`) es
+configurable desde la [3.1-C](<hito3/Fase 3.1-C - Unidad de la multiplicación entera.md>):
+ALU por defecto o FPU, como la VMFPU de Ara. Está implementada, compilada
+y ejecutada; las comprobaciones de benchmark que exigen el trabajo en la
+ALU quedan pendientes de adaptar.
+
 ### Fase 3.2. Predicación y escrituras parciales
 
 **Qué significa predicación.** Es decidir para cada elemento del vector
@@ -543,8 +549,10 @@ todas sus fuentes necesarias estén listas.
 
 Para esta primera fase aritmética, el consumidor leerá el VRF tras recibir
 la confirmación de escritura del rango. El bypass directo entre unidades
-es una optimización posterior. WAW puede seguir siendo conservador para
-evitar renombramiento físico. WAR se resuelve con el mismo mecanismo de
+es una optimización posterior. WAW sigue siendo conservador en la
+implementación hasta 3.3-B, pero la ampliación aprobada el 18 de noviembre
+de 2026 exige resolverlo por rangos en 3.3-B2; ya no es una exclusión
+permitida al cierre del hito 3. WAR se resuelve con el mismo mecanismo de
 rangos: el escritor sólo espera a que el lector haya leído cada rango que va
 a sobrescribir, sin renombrar registros. Mantener WAR conservador limitaría
 el solapamiento en bucles que reutilizan registros, como Pathfinder.
@@ -566,10 +574,62 @@ acceso indefinidamente.
 El cierre exige que un consumidor aritmético empiece antes de terminar todo
 el productor, conserve el resultado funcional y respete puertos, créditos y
 contrapresión. También exige que un escritor con WAR pendiente avance en
-cuanto el lector ha pasado el rango, y que el coste de los conflictos se
-compare con ambas políticas de arbitraje. No se confunde chaining con varias
-unidades trabajando para una sola instrucción ni con concurrencia entre
-instrucciones independientes.
+cuanto el lector ha pasado el rango, que los escritores con WAW puedan
+solaparse respetando el orden de escritura por rango y que el coste de los
+conflictos se compare con ambas políticas de arbitraje. No se confunde
+chaining con varias unidades trabajando para una sola instrucción ni con
+concurrencia entre instrucciones independientes.
+
+<a id="h3-waw-por-rangos"></a>
+
+#### WAW por rangos (3.3-B2)
+
+**Plan y propuesta de implementación aprobados el 18 de noviembre de 2026;
+código implementado, compilado y ejecutado en el perfil registrado.**
+El [documento del
+paquete](<hito3/Fase 3.3-B2 - WAW por rangos.md>) registra el diseño,
+la evidencia, los límites de cobertura y los pendientes de Minor que
+quedan fuera del cambio. `range_waw` permanece desactivado por defecto;
+no se declara cerrada la fase 3.3 ni validado todo su repertorio de casos.
+Se sitúa después de WAR (3.3-B) y
+antes del arbitraje (3.3-C). Sustituye la antigua revisión opcional de WAW
+por un requisito del hito 3. Atiende O2 y O6: representar dependencias con
+recursos finitos y explicar el solapamiento con evidencia trazable.
+
+El objetivo es que dos comandos aritméticos que escriben el mismo registro
+puedan iniciarse sin esperar a que termine el escritor anterior completo.
+Para cada rango compartido, sus escrituras deben conservar el orden de
+programa y sus lecturas la versión correcta, respetando también RAW y WAR.
+Por ejemplo, en `vmin.vv v8, v9, v8` seguido de
+`vadd.vv v8, v10, v8`, relajar RAW no basta mientras WAW impida iniciar la
+suma. El tiny oficial de Pathfinder medido el 17 de noviembre acumula
+46.500 ciclos de espera WAW con ese estado conservador; no se atribuye ese
+tiempo a una ganancia futura garantizada.
+
+La propuesta debe definir las responsabilidades del secuenciador, el
+scoreboard, la disponibilidad por rangos y las lecturas/escrituras del VRF.
+Debe conservar identidades, máscaras de bytes, propiedad de buffers,
+confirmaciones y liberación, con capacidad finita y contrapresión. La
+existencia de `writable` es un punto de partida, no prueba de que baste
+eliminar el bloqueo WAW del secuenciador. Se estudiará la solución por
+rangos sin presuponer renombramiento ni ROB; incorporarlos requeriría una
+propuesta explícita.
+
+El paquete inicial cubre comandos aritméticos del perfil admitido. La
+integración con escritores de memoria y su publicación segura pertenece a
+3.5; la integración con slides y rangos entre lanes, a 3.6. Los casos con
+`vstart`, máscaras, tail, flags, faults, interrupciones y drain deben
+respetar los contratos de cada fase; no se amplía el repertorio ni se
+declara resuelta una combinación aún no integrada.
+
+El cierre de 3.3-B2 requiere evidencia funcional y temporal de escritores
+aritméticos solapados sobre un destino común, orden de escrituras por rango
+y conservación de RAW/WAR con recursos finitos. La evidencia se acordará
+antes de crear pruebas; se proponen la pareja de Pathfinder anterior y
+los acumuladores de `macc`, con comparación frente a WAW conservador.
+Registrar inicios, escrituras, esperas y resultado; más entradas en cola o
+menos ciclos por sí solos no acreditan WAW por rangos. Este paquete no
+resuelve por sí mismo los bloqueos de despacho de Minor de 3.5.
 
 ### Fase 3.4. Varias instrucciones de memoria en vuelo
 
@@ -624,6 +684,12 @@ cargas y hacia stores, y faults precisos. Los mecanismos de 3.3 y 3.4 pueden
 desarrollarse antes bajo restricciones conservadoras; su integración no se
 declara terminada hasta resolver esta fase. Si los faults obligan a vaciar
 siempre toda la VPU, el objetivo de solapamiento sigue pendiente.
+
+Integrar también WAW por rangos de 3.3-B2 cuando intervengan escritores de
+memoria, conservando el orden de las versiones del VRF y la precisión de
+faults. No basta relajar la dependencia si un escritor joven puede destruir
+un resultado que debe seguir disponible al fallar una carga anterior.
+Esta integración es parte del cierre del hito 3, no soporte ya disponible.
 
 La política de arbitraje del VRF de 3.3 se amplía a los peticionarios de la
 VLSU. Con memoria y cálculo solapados, las escrituras de cargas y las
@@ -707,6 +773,12 @@ lane lo consume otra, por lo que la disponibilidad viaja por la misma
 interconexión. En Pathfinder, la cadena crítica es `vslide1down` → `vmin`,
 y la SLDU marca el ritmo del bucle en Ara. El cierre exige que la operación
 consumidora de una slide empiece antes de que termine la slide.
+
+Extender también WAW por rangos de 3.3-B2 a las combinaciones con slides,
+teniendo en cuenta que los rangos fuente y destino pueden pertenecer a
+lanes distintas. Mantener el orden de las escrituras y las versiones
+leídas sin sustituir la dependencia por una barrera de comando completo.
+La propuesta de esta fase concretará su integración y evidencia temporal.
 
 ### Fase 3.7. Preparación para clusterización
 
@@ -823,6 +895,13 @@ y operaciones. `vfmv.v.f` y `vs2r.v` no son requisitos de este adelanto.
 - Un consumidor usa rangos listos antes de completar todo su productor,
   también cuando el productor es una slide. WAR se resuelve por rangos, y
   los operandos de una tarea se leen del VRF de forma independiente.
+- WAW se resuelve por rangos: escritores aritméticos de un destino común
+  pueden solaparse manteniendo el orden correcto de escrituras y lecturas.
+  Se completa su integración con memoria en 3.5 y con slides en 3.6, con
+  publicación segura y excepciones precisas. La planificación aprobada el
+  18 de noviembre de 2026 no permite cerrar el hito 3 dejando WAW
+  globalmente conservador por comando; se requiere evidencia funcional y
+  temporal, no sólo una revisión de la decisión.
 - Hay varias instrucciones de memoria simultáneas desde el programa, con
   capacidades separadas para comandos, bloques y peticiones físicas.
 - Memoria y aritmética pueden progresar juntas, incluido chaining, con
