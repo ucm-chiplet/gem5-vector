@@ -3,6 +3,7 @@
 #ifndef __CPU_VECTOR_ENGINE_VPU_VLSU_VECTOR_MEMORY_BACKEND_HH__
 #define __CPU_VECTOR_ENGINE_VPU_VLSU_VECTOR_MEMORY_BACKEND_HH__
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -21,8 +22,33 @@ namespace gem5::vector_engine
 {
 
 /**
- * Adapta un bloque unit-stride de la VLSU a la memoria timing en modo SE.
- * Conserva una transacción y, como máximo, un paquete físico en vuelo.
+ * Adapta los bloques unit-stride de la VLSU a la memoria timing en modo SE.
+ *
+ * Varias transacciones (fase 3.4-A). Acepta hasta transactionEntries
+ * bloques lógicos y mantiene hasta maxOutstandingPackets paquetes físicos
+ * en vuelo entre todos ellos. Con ambos a 1 se conserva el recorrido del
+ * hito 2, evento a evento.
+ *
+ * Orden y faults precisos, como el generador de direcciones de Ara:
+ *
+ * - Las transacciones se traducen en orden de aceptación, una traducción
+ *   cada vez. Un bloque sólo se envía cuando todos sus fragmentos están
+ *   traducidos, así que cuando una transacción empieza a traducirse todas
+ *   las anteriores ya están libres de fault de traducción.
+ * - Tras un fault de traducción, ninguna transacción más joven se traduce
+ *   ni envía: al emitir la respuesta Fault se cierran como Cancelled. La
+ *   VLSU entrega los bloques en orden de programa, así que los cancelados
+ *   son exactamente los posteriores al elemento que falla.
+ * - Un error de acceso llega con la respuesta del paquete. Si para entonces
+ *   una transacción más joven ya envió algún paquete, su efecto no se puede
+ *   deshacer: es un panic explícito hasta que la fase 3.5 defina retención
+ *   o recuperación. Sin transacciones jóvenes enviadas, se trata como un
+ *   fault preciso. En SE con SimpleMemory no se producen.
+ * - Los fragmentos de una transacción se envían de uno en uno; varias
+ *   transacciones pueden tener su paquete en vuelo a la vez. Bloques de
+ *   una misma instrucción son disjuntos; el orden entre instrucciones con
+ *   stores pertenece a la fase 3.4-C.
+ *
  * El propietario conecta getPort(), resuelve ContextID a ThreadContext y
  * proporciona la función que construye los faults de acceso del objetivo.
  * Los faults de traducción proceden directamente de la MMU del contexto.
@@ -58,7 +84,7 @@ class VectorMemoryBackend
     VectorMemoryBackend &operator=(const VectorMemoryBackend &) = delete;
 
     // Accepted copia petición y datos; obliga a emitir una respuesta terminal.
-    // Si hay una transacción activa, Retry deja la petición en manos de VLSU.
+    // Sin entrada libre, Retry deja la petición en manos de la VLSU.
     TransferResult acceptRequest(const VectorMemoryRequest &request);
 
     // Línea de caché y página del contexto, para formar bloques en la VLSU.
@@ -75,7 +101,7 @@ class VectorMemoryBackend
     bool
     isIdle() const
     {
-        return !active && !progressEvent.scheduled();
+        return transactions.empty() && !progressEvent.scheduled();
     }
 
   private:
@@ -113,9 +139,13 @@ class VectorMemoryBackend
      * lo posee mediante unique_ptr y no se libera dentro de su finish():
      * el evento posterior deja que antes retorne la llamada de la MMU.
      */
+    struct TransactionState;
+
     struct FragmentState : public BaseMMU::Translation
     {
         VectorMemoryBackend &backend;
+        // Transacción dueña; vive mientras viva el fragmento.
+        TransactionState *transaction = nullptr;
         const std::size_t index;
         // Posición de este fragmento dentro del buffer lógico del bloque.
         const uint32_t offset;
@@ -148,6 +178,12 @@ class VectorMemoryBackend
         std::size_t nextFragment = 0;
         // Conserva el primer fallo e impide emitir fragmentos posteriores.
         std::optional<FaultInfo> fault;
+        // Más joven que una transacción con fault: se cierra sin efectos.
+        bool cancelled = false;
+        // Algún paquete suyo llegó a enviarse (para errores imprecisos).
+        bool sentAny = false;
+        // Paquete de esta transacción enviado y sin respuesta.
+        bool packetInFlight = false;
     };
 
     // Viaja en el paquete para recuperar transacción y fragmento al volver.
@@ -176,6 +212,9 @@ class VectorMemoryBackend
     statistics::Scalar packetResponses;
     statistics::Scalar portRetries;
     statistics::Scalar retryNotifications;
+    statistics::Scalar cancelledRequests;
+    statistics::Scalar peakPacketsInFlight;
+    statistics::Scalar peakTransactions;
     ClockedObject &owner;
     const MemoryBackendParameters &parameters;
     Addr addressMask;
@@ -183,23 +222,42 @@ class VectorMemoryBackend
     AccessFaultFactory accessFault;
     ResponseSender sendResponse;
     MemoryPort port;
-    std::unique_ptr<TransactionState> active;
+    // En orden de aceptación, que es el orden de programa de los bloques.
+    std::deque<std::unique_ptr<TransactionState>> transactions;
+    // Paquetes enviados sin respuesta, entre todas las transacciones.
+    uint32_t packetsInFlight = 0;
+    // Fragmento cuyo paquete rechazó el puerto; bloquea nuevos envíos
+    // hasta recvReqRetry, como exige el protocolo timing de gem5.
+    FragmentState *retryFragment = nullptr;
+    // El puerto rechazó un paquete que después se descartó al cancelar su
+    // transacción: hay que esperar su aviso antes de enviar otro.
+    bool retryOwed = false;
     EventFunctionWrapper progressEvent;
 
     MemoryBoundaries contextBoundaries(ThreadContext &context) const;
     void validateRequest(const VectorMemoryRequest &request) const;
-    void makeFragments();
-    BaseMMU::Mode translationMode() const;
+    void makeFragments(TransactionState &transaction);
+    static BaseMMU::Mode translationMode(const TransactionState &transaction);
+    // Transacción con un fragmento por traducir, si el orden lo permite.
+    TransactionState *nextToTranslate() const;
+    // Transacción cuyo siguiente fragmento puede enviarse, en orden.
+    TransactionState *nextToSend() const;
+    static bool finished(const TransactionState &transaction);
     bool hasReadyWork() const;
     void evaluate();
+    void startTranslation(TransactionState &transaction);
     void finishTranslation(FragmentState &fragment, const Fault &fault,
                            const RequestPtr &request, ThreadContext *context,
                            BaseMMU::Mode mode);
-    void sendFragment(FragmentState &fragment);
+    TransactionState &transactionOf(const FragmentState &fragment);
+    void sendFragment(TransactionState &transaction, FragmentState &fragment);
     bool recvTimingResp(PacketPtr packet);
     void recvReqRetry();
-    void recordFault(FragmentState &fragment, const Fault &fault);
-    void finish();
+    void recordFault(TransactionState &transaction, FragmentState &fragment,
+                     const Fault &fault);
+    void respondFinished();
+    void discardRetry(TransactionState &transaction);
+    void respond(TransactionState &transaction);
 };
 
 } // namespace gem5::vector_engine

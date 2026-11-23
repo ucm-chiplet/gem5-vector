@@ -88,10 +88,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
 {
-    fatal_if(parameters.activeBlocks != 1 || !parameters.maxBlockBytes ||
+    fatal_if(!parameters.activeBlocks || !parameters.maxBlockBytes ||
                  !parameters.vrfInputsPerLane || !parameters.predicateEntries,
-             "VLSU supports one active block with positive byte and VRF "
-             "input limits");
+             "VLSU requires positive block, byte, VRF input and predicate "
+             "limits");
     fatal_if(address_bits != 32 && address_bits != 64,
              "VLSU requires a 32-bit or 64-bit target address width");
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
@@ -234,9 +234,8 @@ AraVLSU::reservePredicate(const TransferKey &key, TransferKind kind)
                  key.transferId >= state.predicateWords,
              "VLSU predicate out of order or for an unknown word");
     // Tras un fault los predicados se aceptan y se descartan al recibirlos.
-    if (state.phase != Phase::MemoryFault &&
-        state.predicates.size() + state.predicatesReserved >=
-            parameters.predicateEntries) {
+    const auto in_use = state.predicates.size() + state.predicatesReserved;
+    if (!state.fault && in_use >= parameters.predicateEntries) {
         ++predicateRetries;
         return false;
     }
@@ -255,7 +254,7 @@ AraVLSU::receivePredicate(const InterconnectPacket &packet)
     auto &state = *active;
     --state.predicatesReserved;
     ++state.predicatesReceived;
-    if (state.phase == Phase::MemoryFault) {
+    if (state.fault) {
         ++discardedPredicates;
         wakeup();
         return;
@@ -322,7 +321,7 @@ AraVLSU::PrepareResult
 AraVLSU::prepareBlock()
 {
     auto &state = *active;
-    panic_if(state.block ||
+    panic_if(state.blocks.size() >= parameters.activeBlocks || state.fault ||
                  state.nextElement >= state.task.task.elements.end() ||
                  state.nextRequestId == InvalidRequestId,
              "Invalid VLSU block progress or exhausted request identifiers");
@@ -380,8 +379,7 @@ AraVLSU::prepareBlock()
         }
     }
 
-    state.block.emplace();
-    auto &block = *state.block;
+    BlockState block;
     auto &request = block.request;
     request.taskKey = state.task.task.key;
     request.requestId = state.nextRequestId++;
@@ -458,18 +456,22 @@ AraVLSU::prepareBlock()
     // recibe del backend; un store lo llena con las lecturas del VRF y no
     // se envía a memoria hasta tenerlo completo.
     if (request.direction == MemoryDirection::Load) {
-        state.phase = Phase::SendMemory;
+        block.phase = Phase::SendMemory;
     } else {
         request.storeData.assign(plan.bytes, 0);
-        state.phase = Phase::PublishReads;
+        block.phase = Phase::PublishReads;
     }
+    // El siguiente bloque empieza tras éste aunque aún no haya terminado:
+    // los bloques de una tarea son disjuntos.
+    state.nextElement = request.elements.end();
+    releasePredicates(state);
+    state.blocks.push_back(std::move(block));
     return PrepareResult::Ready;
 }
 
 void
-AraVLSU::publishAccesses(bool write)
+AraVLSU::publishAccesses(BlockState &block, bool write)
 {
-    auto &block = *active->block;
     panic_if(block.pendingAccesses || (write && !block.load),
              "VLSU publishes VRF accesses with pending work or no load data");
     // Todas las ofertas del bloque son elegibles desde el siguiente flanco.
@@ -497,9 +499,9 @@ AraVLSU::publishAccesses(bool write)
     block.pendingAccesses = block.accesses.size();
     block.phaseStart = curTick();
     if (write) {
-        active->phase = Phase::ScatterWrites;
+        block.phase = Phase::ScatterWrites;
     } else {
-        active->phase = Phase::GatherReads;
+        block.phase = Phase::GatherReads;
     }
     // Wakeup sólo programa arbitraje: ningún LRF responde dentro de él.
     for (LaneId lane_id = 0; lane_id < lanes.size(); ++lane_id) {
@@ -512,25 +514,31 @@ AraVLSU::publishAccesses(bool write)
 std::optional<VrfOffer>
 AraVLSU::peekOffer(LaneId lane_id, uint32_t input) const
 {
-    if (!active || !active->block ||
-        (active->phase != Phase::GatherReads &&
-         active->phase != Phase::ScatterWrites)) {
+    if (!active) {
         return std::nullopt;
     }
     // La entrada input muestra el input-ésimo acceso aún no concedido de
-    // esta lane, en orden de bytes. Al conceder uno, los siguientes avanzan
-    // de entrada; la petición y su dirección en memoria no cambian.
+    // esta lane, recorriendo los bloques en orden y cada uno en orden de
+    // bytes. Al conceder uno, los siguientes avanzan de entrada; la
+    // petición y su dirección en memoria no cambian.
     uint32_t seen = 0;
-    for (const auto &access : active->block->accesses) {
-        if (access.laneId != lane_id || access.phase != AccessPhase::Offered) {
+    for (const auto &block : active->blocks) {
+        if (block.phase != Phase::GatherReads &&
+            block.phase != Phase::ScatterWrites) {
             continue;
         }
-        if (seen == input) {
-            panic_if(!access.request, "VLSU offer has no stable request");
-            return VrfOffer{&*access.request, access.eligibleAt,
-                            access.publishedAt};
+        for (const auto &access : block.accesses) {
+            if (access.laneId != lane_id ||
+                access.phase != AccessPhase::Offered) {
+                continue;
+            }
+            if (seen == input) {
+                panic_if(!access.request, "VLSU offer has no stable request");
+                return VrfOffer{&*access.request, access.eligibleAt,
+                                access.publishedAt};
+            }
+            ++seen;
         }
-        ++seen;
     }
     return std::nullopt;
 }
@@ -545,16 +553,25 @@ AraVLSU::vrfPort(LaneId lane_id, uint32_t input)
             [this](const VrfAccessKey &key) { recvVrfGrant(key); }};
 }
 
-AraVLSU::BlockVrfAccess &
-AraVLSU::findAccess(const VrfAccessKey &key, AccessPhase phase)
+AraVLSU::BlockState &
+AraVLSU::blockOfAccess(const VrfAccessKey &key)
 {
-    panic_if(!active || !active->block, "VLSU VRF event without a block");
-    auto &block = *active->block;
-    // accessId es consecutivo dentro del bloque: el índice localiza el
-    // acceso y la clave completa detecta respuestas ajenas o duplicadas.
-    panic_if(key.accessId < block.firstAccessId ||
-                 key.accessId - block.firstAccessId >= block.accesses.size(),
-             "VLSU VRF event for an access outside the active block");
+    panic_if(!active, "VLSU VRF event without a task");
+    // accessId es consecutivo dentro de cada bloque: su rango localiza el
+    // bloque y la clave completa detecta respuestas ajenas o duplicadas.
+    for (auto &block : active->blocks) {
+        if (key.accessId >= block.firstAccessId &&
+            key.accessId - block.firstAccessId < block.accesses.size()) {
+            return block;
+        }
+    }
+    panic("VLSU VRF event for an access outside the active blocks");
+}
+
+AraVLSU::BlockVrfAccess &
+AraVLSU::findAccess(BlockState &block, const VrfAccessKey &key,
+                    AccessPhase phase)
+{
     auto &access = block.accesses[key.accessId - block.firstAccessId];
     panic_if(access.access.key != key || access.phase != phase,
              "VLSU VRF event has wrong identity or access phase");
@@ -564,30 +581,66 @@ AraVLSU::findAccess(const VrfAccessKey &key, AccessPhase phase)
 void
 AraVLSU::recvVrfGrant(const VrfAccessKey &key)
 {
-    auto &access = findAccess(key, AccessPhase::Offered);
+    auto &block = blockOfAccess(key);
+    auto &access = findAccess(block, key, AccessPhase::Offered);
     panic_if(access.eligibleAt > curTick(), "Early VLSU VRF grant");
     // El LRF ya copió la petición; se conserva hasta la respuesta.
     access.phase = AccessPhase::Granted;
-    if (active->phase == Phase::GatherReads) {
+    if (block.phase == Phase::GatherReads) {
         ++vrfReadsGranted;
     } else {
-        panic_if(active->phase != Phase::ScatterWrites,
+        panic_if(block.phase != Phase::ScatterWrites,
                  "VLSU VRF grant in a phase without offers");
         ++vrfWritesGranted;
     }
 }
 
 bool
-AraVLSU::hasReadyWork() const
+AraVLSU::canPlan() const
 {
-    // En GATHER, SCATTER y WAIT_MEMORY hay operaciones aceptadas: sólo sus
-    // respuestas pueden avanzar el estado. Sondear duplicaría sus efectos.
+    return active && !active->fault &&
+           active->blocks.size() < parameters.activeBlocks &&
+           active->nextElement < active->task.task.elements.end();
+}
+
+bool
+AraVLSU::canFinish() const
+{
     if (!active) {
         return false;
     }
-    return active->phase != Phase::GatherReads &&
-           active->phase != Phase::ScatterWrites &&
-           active->phase != Phase::WaitMemory;
+    // Con fault: sólo queda el bloque que falló y ya llegaron todos los
+    // predicados que MaskUnit debía entregar (se descartan al recibirlos).
+    if (active->fault) {
+        return active->blocks.size() == 1 &&
+               active->blocks.front().phase == Phase::Faulted &&
+               active->predicatesReceived == active->predicateWords;
+    }
+    return active->blocks.empty() &&
+           active->nextElement == active->task.task.elements.end();
+}
+
+bool
+AraVLSU::hasReadyWork() const
+{
+    // En GATHER, SCATTER y WAIT_MEMORY hay operaciones aceptadas: sólo sus
+    // respuestas pueden avanzar el bloque. Sondear duplicaría sus efectos.
+    if (!active) {
+        return false;
+    }
+    for (const auto &block : active->blocks) {
+        switch (block.phase) {
+            case Phase::PublishReads:
+            case Phase::SendMemory:
+            case Phase::PublishWrites:
+            case Phase::NextBlock:
+            case Phase::Discard:
+                return true;
+            default:
+                break;
+        }
+    }
+    return canPlan() || canFinish();
 }
 
 void
@@ -600,7 +653,7 @@ AraVLSU::wakeup()
 }
 
 void
-AraVLSU::handleMemoryTransfer(TransferResult result)
+AraVLSU::handleMemoryTransfer(BlockState &block, TransferResult result)
 {
     switch (result) {
         case TransferResult::Accepted:
@@ -612,12 +665,34 @@ AraVLSU::handleMemoryTransfer(TransferResult result)
             ++memoryRetries;
             // El backend rechazó la entrega: se conserva el mismo descriptor
             // y buffer. Responder y rechazar a la vez rompe el contrato.
-            panic_if(active->phase != Phase::WaitMemory,
+            panic_if(block.phase != Phase::WaitMemory,
                      "Memory responded to a VLSU block it rejected");
-            active->phase = Phase::SendMemory;
+            block.phase = Phase::SendMemory;
             break;
         default:
             panic("Invalid VLSU transfer result");
+    }
+}
+
+bool
+AraVLSU::stepBlock(BlockState &block)
+{
+    // Una transición por bloque y evento, como el recorrido del hito 2.
+    switch (block.phase) {
+        case Phase::PublishReads:
+            publishAccesses(block, false);
+            return true;
+        case Phase::SendMemory:
+            block.phase = Phase::WaitMemory;
+            handleMemoryTransfer(block, sendMemory(block.request));
+            // Tras un Retry, los bloques posteriores esperan: el backend
+            // debe recibirlos en orden de elementos.
+            return block.phase != Phase::SendMemory;
+        case Phase::PublishWrites:
+            publishAccesses(block, true);
+            return true;
+        default:
+            return true;
     }
 }
 
@@ -628,48 +703,42 @@ AraVLSU::evaluate()
         return;
     }
     auto &state = *active;
-    // One transition per event. VRF offers wait for arbitration without
-    // polling. Memory keeps the Accepted/Retry protocol, installing WAIT
-    // before sending because backend callbacks may be synchronous.
-    switch (state.phase) {
-        case Phase::Prepare:
-            // Sin activos, el bloque se salta: puede ser el último.
-            if (prepareBlock() == PrepareResult::Skipped &&
-                state.nextElement == state.task.task.elements.end()) {
-                finish();
-                return;
-            }
-            break;
-        case Phase::PublishReads:
-            publishAccesses(false);
-            break;
-        case Phase::SendMemory:
-            state.phase = Phase::WaitMemory;
-            handleMemoryTransfer(sendMemory(state.block->request));
-            break;
-        case Phase::PublishWrites:
-            publishAccesses(true);
-            break;
-        case Phase::NextBlock:
-            closeBlock();
-            if (state.nextElement == state.task.task.elements.end()) {
-                finish();
-                return;
-            }
-            state.phase = Phase::Prepare;
-            break;
-        case Phase::MemoryFault:
-            // Recibir y descartar antes los predicados que MaskUnit aún
-            // tiene que enviar: su tarea sólo termina al entregarlos todos.
-            if (state.predicatesReceived != state.predicateWords) {
-                return;
-            }
+    // La capacidad se mide al empezar el evento: un bloque que se cierra
+    // en este evento deja su sitio al siguiente a partir del próximo, como
+    // en el recorrido del hito 2 (cerrar y preparar en eventos distintos).
+    const bool plan = canPlan();
+
+    // Avanzar cada bloque, en orden. Se cierran los terminados y se
+    // eliminan los descartados tras un fault. Tras un Retry del backend no
+    // se entrega ningún bloque posterior en este evento.
+    bool send_allowed = true;
+    for (auto it = state.blocks.begin(); it != state.blocks.end();) {
+        auto &block = *it;
+        if (block.phase == Phase::NextBlock) {
+            closeBlock(block);
+            it = state.blocks.erase(it);
+            continue;
+        }
+        if (block.phase == Phase::Discard) {
+            it = state.blocks.erase(it);
+            continue;
+        }
+        if (block.phase != Phase::SendMemory || send_allowed) {
+            send_allowed = stepBlock(block) && send_allowed;
+        }
+        ++it;
+    }
+
+    if (canFinish()) {
+        finish();
+        return;
+    }
+    if (plan && canPlan()) {
+        // Sin activos, el bloque se salta: puede ser el último.
+        if (prepareBlock() == PrepareResult::Skipped && canFinish()) {
             finish();
             return;
-        case Phase::GatherReads:
-        case Phase::WaitMemory:
-        case Phase::ScatterWrites:
-            break;
+        }
     }
     wakeup();
 }
@@ -677,10 +746,10 @@ AraVLSU::evaluate()
 void
 AraVLSU::recvVrfReadResponse(const ReadResponse &response)
 {
-    panic_if(!active || active->phase != Phase::GatherReads,
+    auto &block = blockOfAccess(response.key);
+    panic_if(block.phase != Phase::GatherReads,
              "Unexpected VLSU VRF read response");
-    auto &block = *active->block;
-    auto &access = findAccess(response.key, AccessPhase::Granted);
+    auto &access = findAccess(block, response.key, AccessPhase::Granted);
     panic_if(response.data.size() != access.access.range.size,
              "VLSU VRF read response has wrong size");
     // La posición procede del acceso, no del orden de llegada. Los bytes se
@@ -691,10 +760,11 @@ AraVLSU::recvVrfReadResponse(const ReadResponse &response)
     access.phase = AccessPhase::Done;
     --block.pendingAccesses;
     if (!block.pendingAccesses) {
-        // Buffer completo: el bloque puede enviarse a memoria.
         vrfGatherTicks += curTick() - block.phaseStart;
         block.phaseStart = curTick();
-        active->phase = Phase::SendMemory;
+        // Buffer completo: el bloque puede enviarse a memoria, salvo que
+        // un fault anterior lo haya cancelado mientras reunía datos.
+        block.phase = block.cancelled ? Phase::Discard : Phase::SendMemory;
         wakeup();
     }
 }
@@ -702,17 +772,17 @@ AraVLSU::recvVrfReadResponse(const ReadResponse &response)
 void
 AraVLSU::recvVrfWriteAck(const WriteAck &ack)
 {
-    panic_if(!active || active->phase != Phase::ScatterWrites,
+    auto &block = blockOfAccess(ack.key);
+    panic_if(block.phase != Phase::ScatterWrites,
              "Unexpected VLSU VRF write acknowledgement");
-    auto &block = *active->block;
-    auto &access = findAccess(ack.key, AccessPhase::Granted);
+    auto &access = findAccess(block, ack.key, AccessPhase::Granted);
     access.request.reset();
     access.phase = AccessPhase::Done;
     --block.pendingAccesses;
     if (!block.pendingAccesses) {
         // Un WriteAck sólo cierra su palabra; el bloque termina con el último.
         vrfScatterTicks += curTick() - block.phaseStart;
-        active->phase = Phase::NextBlock;
+        block.phase = Phase::NextBlock;
         wakeup();
     }
 }
@@ -720,21 +790,25 @@ AraVLSU::recvVrfWriteAck(const WriteAck &ack)
 void
 AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
 {
-    // La asociación se comprueba por clave completa y fase, aunque sólo haya
-    // un bloque activo. Así se detectan respuestas ajenas o duplicadas.
-    panic_if(!active || !active->block || active->phase != Phase::WaitMemory,
+    // La asociación se comprueba por clave completa y fase: con varios
+    // bloques en vuelo, requestId localiza el bloque, nunca el orden.
+    panic_if(!active || response.taskKey != active->task.task.key,
              "Unexpected VLSU memory response");
-    auto &block = *active->block;
+    auto found = std::find_if(
+        active->blocks.begin(), active->blocks.end(), [&](const auto &block) {
+            return block.request.requestId == response.requestId;
+        });
+    panic_if(found == active->blocks.end() ||
+                 found->phase != Phase::WaitMemory,
+             "VLSU memory response has wrong identity or phase");
+    auto &block = *found;
     const auto &request = block.request;
-    panic_if(response.taskKey != request.taskKey ||
-                 response.requestId != request.requestId,
-             "VLSU memory response has wrong identity");
     memoryTicks += curTick() - block.phaseStart;
     switch (response.status) {
         case MemoryResponseStatus::LoadData:
             panic_if(request.direction != MemoryDirection::Load ||
                          response.data.size() != request.size ||
-                         response.fault,
+                         response.fault || block.cancelled,
                      "Invalid load response");
             // Los metadatos de destino proceden de la petición conservada.
             // Todavía falta repartir los bytes y recibir todos los WriteAck.
@@ -742,13 +816,14 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                                   request.registerRef,  request.elements,
                                   request.elementBytes, request.dataRange,
                                   response.data};
-            active->phase = Phase::PublishWrites;
+            block.phase = Phase::PublishWrites;
             break;
         case MemoryResponseStatus::StoreAck:
             panic_if(request.direction != MemoryDirection::Store ||
-                         !response.data.empty() || response.fault,
+                         !response.data.empty() || response.fault ||
+                         block.cancelled,
                      "Invalid store acknowledgement");
-            active->phase = Phase::NextBlock;
+            block.phase = Phase::NextBlock;
             break;
         case MemoryResponseStatus::Fault:
             // El backend sólo responde Fault cuando ha cerrado sus accesos.
@@ -760,19 +835,25 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                          !response.fault->address ||
                          !response.fault->elementIndex ||
                          *response.fault->elementIndex !=
-                             request.elements.firstElement,
-                     "Incomplete or mismatched memory fault");
+                             request.elements.firstElement ||
+                         active->fault,
+                     "Incomplete, mismatched or second memory fault");
             panic_if(*response.fault->address > addressMask ||
                          ((*response.fault->address - request.virtualAddress) &
                           addressMask) >= request.size,
                      "Memory fault address is outside the active block");
             active->fault = response.fault;
-            // Los predicados guardados ya no se usan; los que falten se
-            // descartarán al llegar.
-            active->predicates.clear();
-            // No se escribe una carga fallida ni se inicia otro bloque.
+            // No se escribe una carga fallida ni se planifica otro bloque.
             // El sequencer usará este elementIndex como finalVstart.
-            active->phase = Phase::MemoryFault;
+            block.phase = Phase::Faulted;
+            cancelAfterFault();
+            break;
+        case MemoryResponseStatus::Cancelled:
+            // Posterior a un fault: el backend no tradujo ni envió nada.
+            panic_if(!response.data.empty() || response.fault ||
+                         !active->fault,
+                     "Cancelled memory response without an older fault");
+            block.phase = Phase::Discard;
             break;
         default:
             panic("Invalid memory response status");
@@ -781,14 +862,45 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
 }
 
 void
-AraVLSU::closeBlock()
+AraVLSU::cancelAfterFault()
 {
-    // Sólo el último WriteAck o StoreAck llega aquí: ningún efecto pendiente
-    // del bloque anterior se solapa con la preparación del siguiente.
     auto &state = *active;
-    panic_if(!state.block || state.block->pendingAccesses,
+    // Los predicados guardados ya no se usan; los que falten se descartarán
+    // al llegar.
+    state.predicates.clear();
+    // Los bloques posteriores al que falló no producen efectos. Los que el
+    // backend ya aceptó volverán como Cancelled; los demás se eliminan aquí
+    // en cuanto no tengan lecturas del VRF pendientes. Un bloque anterior
+    // no puede ser posterior en elementos: se entregan en orden.
+    bool after = false;
+    for (auto &block : state.blocks) {
+        if (block.phase == Phase::Faulted) {
+            after = true;
+            continue;
+        }
+        if (!after) {
+            continue;
+        }
+        panic_if(block.phase == Phase::PublishWrites ||
+                     block.phase == Phase::ScatterWrites ||
+                     block.phase == Phase::NextBlock,
+                 "A block after a memory fault already has effects");
+        block.cancelled = true;
+        if (block.phase == Phase::PublishReads ||
+            block.phase == Phase::SendMemory) {
+            block.phase = Phase::Discard;
+        }
+    }
+}
+
+void
+AraVLSU::closeBlock(const BlockState &block)
+{
+    // Sólo el último WriteAck o StoreAck llega aquí: ningún efecto del
+    // bloque queda pendiente. nextElement ya avanzó al planificarlo.
+    panic_if(block.pendingAccesses,
              "Cannot close a VLSU block with pending VRF accesses");
-    const auto &request = state.block->request;
+    const auto &request = block.request;
     if (request.direction == MemoryDirection::Load) {
         loadElements += request.elements.elementCount;
         loadBytes += request.size;
@@ -796,26 +908,15 @@ AraVLSU::closeBlock()
         storeElements += request.elements.elementCount;
         storeBytes += request.size;
     }
-    state.nextElement = request.elements.end();
-    state.block.reset();
-    releasePredicates(state);
 }
 
 void
 AraVLSU::finish()
 {
-    // Un fault llega con el bloque aún presente pero sin accesos VRF: una
-    // carga no publica escrituras y un store termina sus lecturas antes de
-    // enviar memoria.
-    panic_if(!active ||
-                 (active->phase == Phase::MemoryFault &&
-                  (!active->block || active->block->pendingAccesses)) ||
-                 (active->phase != Phase::MemoryFault &&
-                  (active->block ||
-                   active->nextElement != active->task.task.elements.end())),
-             "Cannot finish a VLSU task with unfinished blocks");
+    panic_if(!canFinish(), "Cannot finish a VLSU task with unfinished blocks");
     panic_if(active->predicatesReceived != active->predicateWords ||
-                 active->predicatesReserved || !active->predicates.empty(),
+                 active->predicatesReserved ||
+                 (!active->fault && !active->predicates.empty()),
              "Cannot finish a VLSU task with pending predicates");
     const UnitCompletion completion{active->task.task.key,
                                     active->fault

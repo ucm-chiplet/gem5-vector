@@ -301,11 +301,18 @@ struct VlsuParameters
     uint32_t predicateEntries = 0;
 };
 
-/** Tamaño de dirección de la CPU y peticiones pendientes hacia memoria. */
+/**
+ * Tamaño de dirección de la CPU y capacidades del backend de memoria.
+ * maxOutstandingPackets son paquetes físicos enviados sin respuesta.
+ * transactionEntries son bloques lógicos aceptados, de la traducción a la
+ * respuesta terminal; VectorEngine lo iguala a los bloques activos de la
+ * VLSU (fase 3.4-A).
+ */
 struct MemoryBackendParameters
 {
     unsigned addressBits = 64;
     uint32_t maxOutstandingPackets = 1;
+    uint32_t transactionEntries = 1;
 };
 
 /**

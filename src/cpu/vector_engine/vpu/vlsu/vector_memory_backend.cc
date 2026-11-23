@@ -98,6 +98,16 @@ VectorMemoryBackend::VectorMemoryBackend(
       retryNotifications(&stats, "retryNotifications",
                          statistics::units::Count::get(),
                          "recvReqRetry notifications received"),
+      cancelledRequests(&stats, "cancelledRequests",
+                        statistics::units::Count::get(),
+                        "Logical requests younger than a fault, closed "
+                        "without effects"),
+      peakPacketsInFlight(&stats, "peakPacketsInFlight",
+                          statistics::units::Count::get(),
+                          "Most physical packets in flight at once"),
+      peakTransactions(&stats, "peakTransactions",
+                       statistics::units::Count::get(),
+                       "Most logical requests accepted at once"),
       owner(owner),
       parameters(parameters),
       resolveContext(std::move(resolve_context)),
@@ -107,8 +117,9 @@ VectorMemoryBackend::VectorMemoryBackend(
       progressEvent([this] { evaluate(); }, owner.name() + ".vector_memory")
 {
     const auto address_bits = parameters.addressBits;
-    fatal_if(parameters.maxOutstandingPackets != 1,
-             "Vector memory supports one physical packet in flight");
+    fatal_if(!parameters.maxOutstandingPackets ||
+                 !parameters.transactionEntries,
+             "Vector memory requires positive packet and request limits");
     fatal_if(FullSystem, "Vector memory backend only supports SE mode");
     fatal_if(address_bits != 32 && address_bits != 64,
              "Vector memory requires a 32-bit or 64-bit address width");
@@ -181,11 +192,16 @@ VectorMemoryBackend::validateRequest(const VectorMemoryRequest &request) const
 TransferResult
 VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
 {
-    if (active) {
+    if (transactions.size() >= parameters.transactionEntries) {
         ++stats.retries;
         return TransferResult::Retry;
     }
     validateRequest(request);
+    for (const auto &transaction : transactions) {
+        panic_if(transaction->request.taskKey == request.taskKey &&
+                     transaction->request.requestId == request.requestId,
+                 "Duplicate vector memory request identity");
+    }
     auto *context = resolveContext(request.taskKey.command.contextId);
     panic_if(!context ||
                  context->contextId() != request.taskKey.command.contextId ||
@@ -196,28 +212,32 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
              "Vector memory requires a connected timing memory port");
     // Reservar el estado y copiar los buffers antes de aceptar. El emisor
     // puede reutilizar sus objetos al volver de esta llamada.
-    active = std::make_unique<TransactionState>();
-    active->request = request;
+    auto transaction = std::make_unique<TransactionState>();
+    transaction->request = request;
     if (request.direction == MemoryDirection::Load) {
         ++loads;
     } else {
         ++stores;
     }
     stats.accept(request.elements.elementCount, request.size);
-    active->context = context;
-    active->data = request.direction == MemoryDirection::Store
-                       ? request.storeData
-                       : ByteBuffer(request.size, 0);
-    makeFragments();
+    transaction->context = context;
+    transaction->data = request.direction == MemoryDirection::Store
+                            ? request.storeData
+                            : ByteBuffer(request.size, 0);
+    makeFragments(*transaction);
+    transactions.push_back(std::move(transaction));
+    if (transactions.size() > peakTransactions.value()) {
+        peakTransactions = transactions.size();
+    }
     wakeup();
     return TransferResult::Accepted;
 }
 
 void
-VectorMemoryBackend::makeFragments()
+VectorMemoryBackend::makeFragments(TransactionState &transaction)
 {
-    const auto &logical = active->request;
-    const auto limits = contextBoundaries(*active->context);
+    const auto &logical = transaction.request;
+    const auto limits = contextBoundaries(*transaction.context);
     const Addr line_bytes = limits.lineBytes;
     const Addr page_bytes = limits.pageBytes;
 
@@ -243,8 +263,10 @@ VectorMemoryBackend::makeFragments()
             std::vector<bool> enable(first, first + size);
             request->setByteEnable(enable);
         }
-        active->fragments.push_back(std::make_unique<FragmentState>(
-            *this, active->fragments.size(), offset, std::move(request)));
+        auto fragment = std::make_unique<FragmentState>(
+            *this, transaction.fragments.size(), offset, std::move(request));
+        fragment->transaction = &transaction;
+        transaction.fragments.push_back(std::move(fragment));
         ++fragmentsCreated;
         offset += size;
     }
@@ -253,33 +275,102 @@ VectorMemoryBackend::makeFragments()
     // segundo fragmento dejaría escritos elementos del primero sin poder
     // asociarlos a firstElement: es un error del generador de bloques.
     panic_if(logical.elements.elementCount > 1 &&
-                 active->fragments.size() != 1,
+                 transaction.fragments.size() != 1,
              "A multi-element vector block crosses a line or page boundary");
-    if (active->fragments.size() > 1) {
+    if (transaction.fragments.size() > 1) {
         ++fragmentedRequests;
     }
 }
 
 BaseMMU::Mode
-VectorMemoryBackend::translationMode() const
+VectorMemoryBackend::translationMode(const TransactionState &transaction)
 {
-    return active->request.direction == MemoryDirection::Load ? BaseMMU::Read
-                                                              : BaseMMU::Write;
+    return transaction.request.direction == MemoryDirection::Load
+               ? BaseMMU::Read
+               : BaseMMU::Write;
+}
+
+VectorMemoryBackend::TransactionState *
+VectorMemoryBackend::nextToTranslate() const
+{
+    // Una traducción cada vez y en orden de aceptación: nada más joven que
+    // una transacción con fault, cancelada o aún traduciendo puede
+    // traducirse. Así, al traducir una, las anteriores ya no pueden fallar
+    // por traducción.
+    for (const auto &transaction : transactions) {
+        if (transaction->fault || transaction->cancelled ||
+            transaction->pendingTranslations) {
+            return nullptr;
+        }
+        if (transaction->nextTranslation < transaction->fragments.size()) {
+            return transaction.get();
+        }
+    }
+    return nullptr;
+}
+
+VectorMemoryBackend::TransactionState *
+VectorMemoryBackend::nextToSend() const
+{
+    // El puerto rechazó un paquete: hasta su aviso no se envía otro, y
+    // después se reintenta ese mismo antes que ningún otro.
+    if (retryOwed) {
+        return nullptr;
+    }
+    if (retryFragment) {
+        if (retryFragment->phase == Phase::Ready) {
+            return retryFragment->transaction;
+        }
+        return nullptr;
+    }
+    if (packetsInFlight >= parameters.maxOutstandingPackets) {
+        return nullptr;
+    }
+    // En orden: la transacción más antigua con su siguiente fragmento
+    // listo. Una transacción sólo envía cuando todos sus fragmentos están
+    // traducidos, y nada más joven que un fault o una cancelación.
+    for (const auto &transaction : transactions) {
+        if (transaction->fault || transaction->cancelled) {
+            return nullptr;
+        }
+        const auto &fragments = transaction->fragments;
+        if (transaction->packetInFlight || transaction->pendingTranslations ||
+            transaction->nextTranslation != fragments.size() ||
+            transaction->nextFragment == fragments.size()) {
+            continue;
+        }
+        if (fragments[transaction->nextFragment]->phase == Phase::Ready) {
+            return transaction.get();
+        }
+    }
+    return nullptr;
+}
+
+bool
+VectorMemoryBackend::finished(const TransactionState &transaction)
+{
+    // No puede quedar ninguna traducción ni paquete que la referencie.
+    if (transaction.pendingTranslations || transaction.packetInFlight) {
+        return false;
+    }
+    if (transaction.cancelled || transaction.fault) {
+        return true;
+    }
+    return transaction.nextFragment == transaction.fragments.size();
 }
 
 bool
 VectorMemoryBackend::hasReadyWork() const
 {
-    // Dormir mientras se espera a la MMU o al puerto. En particular, WaitRetry
-    // sólo se desbloquea con recvReqRetry; no se sondea memoria cada ciclo.
-    if (!active || active->pendingTranslations) {
-        return false;
+    // Dormir mientras se espera a la MMU o al puerto. En particular, un
+    // paquete rechazado sólo se desbloquea con recvReqRetry; no se sondea
+    // memoria cada ciclo.
+    for (const auto &transaction : transactions) {
+        if (finished(*transaction)) {
+            return true;
+        }
     }
-    if (active->fault || active->nextTranslation < active->fragments.size() ||
-        active->nextFragment == active->fragments.size()) {
-        return true;
-    }
-    return active->fragments[active->nextFragment]->phase == Phase::Ready;
+    return nextToTranslate() || nextToSend();
 }
 
 void
@@ -293,40 +384,55 @@ VectorMemoryBackend::wakeup()
 void
 VectorMemoryBackend::evaluate()
 {
-    if (!hasReadyWork()) {
-        return;
+    // Por evento: respuestas terminales, como mucho una traducción y como
+    // mucho un paquete. Una transacción que empieza a traducir no envía en
+    // el mismo evento, aunque la MMU responda al instante: con una sola
+    // transacción se conserva el recorrido del hito 2.
+    respondFinished();
+    TransactionState *translated = nextToTranslate();
+    if (translated) {
+        startTranslation(*translated);
     }
-    if (active->fault) {
-        finish();
-        return;
+    auto *sender = nextToSend();
+    if (sender && sender != translated) {
+        sendFragment(*sender, *sender->fragments[sender->nextFragment]);
     }
+    wakeup();
+}
+
+void
+VectorMemoryBackend::startTranslation(TransactionState &transaction)
+{
     // Traducir todos los fragmentos antes del primer envío. Así un fallo de
     // traducción en el segundo fragmento de un elemento dividido no deja
     // escrito el primero. Las cargas siguen el mismo recorrido.
-    if (active->nextTranslation < active->fragments.size()) {
-        auto &fragment = *active->fragments[active->nextTranslation];
-        panic_if(fragment.phase != Phase::PendingTranslation,
-                 "Vector memory fragment translated more than once");
-        // La traducción puede terminar dentro de translateTiming: registrar
-        // fase y contador antes de llamar, sin sobrescribirlos al retornar.
-        fragment.phase = Phase::Translating;
-        ++active->pendingTranslations;
-        ++translations;
-        active->context->getMMUPtr()->translateTiming(
-            fragment.request, active->context, &fragment, translationMode());
-        // finishTranslation programa progreso incluso si responde al instante.
-        return;
-    }
-    if (active->nextFragment == active->fragments.size()) {
-        finish();
-        return;
-    }
-    auto &fragment = *active->fragments[active->nextFragment];
-    panic_if(fragment.phase != Phase::Ready,
-             "Vector memory fragment is not ready to send");
-    // El índice sólo avanza al recibir la respuesta; nunca hay dos paquetes
-    // físicos esperando respuesta simultáneamente.
-    sendFragment(fragment);
+    auto &fragment = *transaction.fragments[transaction.nextTranslation];
+    panic_if(fragment.phase != Phase::PendingTranslation,
+             "Vector memory fragment translated more than once");
+    // La traducción puede terminar dentro de translateTiming: registrar
+    // fase y contador antes de llamar, sin sobrescribirlos al retornar.
+    fragment.phase = Phase::Translating;
+    ++transaction.pendingTranslations;
+    ++translations;
+    transaction.context->getMMUPtr()->translateTiming(
+        fragment.request, transaction.context, &fragment,
+        translationMode(transaction));
+    // finishTranslation programa progreso incluso si responde al instante.
+}
+
+VectorMemoryBackend::TransactionState &
+VectorMemoryBackend::transactionOf(const FragmentState &fragment)
+{
+    const auto found =
+        std::find_if(transactions.begin(), transactions.end(),
+                     [&](const auto &transaction) {
+                         return transaction.get() == fragment.transaction;
+                     });
+    panic_if(found == transactions.end() ||
+                 fragment.index >= (*found)->fragments.size() ||
+                 (*found)->fragments[fragment.index].get() != &fragment,
+             "Vector memory fragment without its transaction");
+    return **found;
 }
 
 void
@@ -336,21 +442,24 @@ VectorMemoryBackend::finishTranslation(FragmentState &fragment,
                                        ThreadContext *context,
                                        BaseMMU::Mode mode)
 {
-    panic_if(!active || fragment.index != active->nextTranslation ||
-                 fragment.index >= active->fragments.size() ||
-                 active->fragments[fragment.index].get() != &fragment ||
+    auto &transaction = transactionOf(fragment);
+    panic_if(fragment.index != transaction.nextTranslation ||
                  fragment.phase != Phase::Translating ||
-                 active->pendingTranslations != 1 ||
-                 fragment.request != request || active->context != context ||
-                 mode != translationMode(),
+                 transaction.pendingTranslations != 1 ||
+                 fragment.request != request ||
+                 transaction.context != context ||
+                 mode != translationMode(transaction),
              "Unexpected vector memory translation completion");
     // Este callback registra el resultado. El cierre de la transacción queda
     // para otro evento, cuando la MMU ya no esté ejecutando este método.
-    --active->pendingTranslations;
-    ++active->nextTranslation;
-    if (fault != NoFault) {
+    --transaction.pendingTranslations;
+    ++transaction.nextTranslation;
+    if (transaction.cancelled) {
+        // Cancelada mientras traducía: el resultado no se usa.
+        fragment.phase = Phase::Complete;
+    } else if (fault != NoFault) {
         ++translationFaults;
-        recordFault(fragment, fault);
+        recordFault(transaction, fragment, fault);
     } else {
         panic_if(!request->hasPaddr() || request->isLocalAccess(),
                  "SE vector translation must produce a memory address");
@@ -364,10 +473,12 @@ VectorMemoryBackend::finishTranslation(FragmentState &fragment,
 }
 
 void
-VectorMemoryBackend::sendFragment(FragmentState &fragment)
+VectorMemoryBackend::sendFragment(TransactionState &transaction,
+                                  FragmentState &fragment)
 {
     if (!fragment.retryPacket) {
-        const bool load = active->request.direction == MemoryDirection::Load;
+        const bool load =
+            transaction.request.direction == MemoryDirection::Load;
         auto *packet = new Packet(fragment.request,
                                   load ? MemCmd::ReadReq : MemCmd::WriteReq);
         // El paquete posee su buffer. Copiar los bytes evita compartir memoria
@@ -380,10 +491,11 @@ VectorMemoryBackend::sendFragment(FragmentState &fragment)
         } else {
             const auto size = fragment.request->getSize();
             auto *bytes = new uint8_t[size];
-            std::copy_n(active->data.data() + fragment.offset, size, bytes);
+            std::copy_n(transaction.data.data() + fragment.offset, size,
+                        bytes);
             packet->dataDynamic(bytes);
         }
-        packet->pushSenderState(new ReturnState(active.get(), fragment.index));
+        packet->pushSenderState(new ReturnState(&transaction, fragment.index));
         fragment.retryPacket = packet;
     }
 
@@ -392,12 +504,21 @@ VectorMemoryBackend::sendFragment(FragmentState &fragment)
     // su fase permite saber si el callback ya completó la operación.
     PacketPtr packet = fragment.retryPacket;
     fragment.retryPacket = nullptr;
+    if (retryFragment == &fragment) {
+        retryFragment = nullptr;
+    }
     fragment.phase = Phase::Sending;
+    transaction.packetInFlight = true;
+    ++packetsInFlight;
     ++sendAttempts;
     const auto packet_size = fragment.request->getSize();
     if (port.sendTimingReq(packet)) {
         ++packetsSent;
         packetBytes += packet_size;
+        transaction.sentAny = true;
+        if (packetsInFlight > peakPacketsInFlight.value()) {
+            peakPacketsInFlight = packetsInFlight;
+        }
         if (fragment.phase == Phase::Sending) {
             fragment.phase = Phase::WaitResponse;
         }
@@ -407,56 +528,85 @@ VectorMemoryBackend::sendFragment(FragmentState &fragment)
         // El puerto no adquirió el paquete. Conservar exactamente este objeto
         // y sus datos hasta que recvReqRetry permita un nuevo intento.
         ++portRetries;
+        transaction.packetInFlight = false;
+        --packetsInFlight;
         fragment.retryPacket = packet;
         fragment.phase = Phase::WaitRetry;
+        retryFragment = &fragment;
     }
 }
 
 void
 VectorMemoryBackend::recvReqRetry()
 {
-    panic_if(!active || active->nextFragment >= active->fragments.size(),
-             "Vector memory retry without a transaction");
-    auto &fragment = *active->fragments[active->nextFragment];
-    panic_if(fragment.phase != Phase::WaitRetry || !fragment.retryPacket,
+    // Aviso por un paquete ya descartado: sólo vuelve a permitir envíos.
+    if (retryOwed) {
+        panic_if(retryFragment, "Vector memory owes two retries");
+        retryOwed = false;
+        ++retryNotifications;
+        wakeup();
+        return;
+    }
+    panic_if(!retryFragment || retryFragment->phase != Phase::WaitRetry ||
+                 !retryFragment->retryPacket,
              "Vector memory retry without a rejected packet");
     // El aviso autoriza un intento nuevo, no un sondeo periódico. Si vuelve
     // a fallar el envío, se esperará otro aviso con el mismo paquete.
     ++retryNotifications;
-    fragment.phase = Phase::Ready;
+    retryFragment->phase = Phase::Ready;
     wakeup();
 }
 
 bool
 VectorMemoryBackend::recvTimingResp(PacketPtr packet)
 {
-    panic_if(!active || !packet || !packet->isResponse(),
+    panic_if(!packet || !packet->isResponse(),
              "Unexpected vector memory packet response");
     // Recuperar la asociación explícita; no inferirla del orden de llegada.
     // La fase y el RequestPtr también deben coincidir con el acceso pendiente.
     auto *state = dynamic_cast<ReturnState *>(packet->senderState);
-    panic_if(!state || state->transaction != active.get() ||
-                 state->fragment != active->nextFragment ||
-                 state->fragment >= active->fragments.size(),
+    panic_if(!state, "Vector memory response has invalid correlation state");
+    const auto found =
+        std::find_if(transactions.begin(), transactions.end(),
+                     [&](const auto &transaction) {
+                         return transaction.get() == state->transaction;
+                     });
+    panic_if(found == transactions.end() ||
+                 state->fragment != (*found)->nextFragment ||
+                 state->fragment >= (*found)->fragments.size(),
              "Vector memory response has invalid correlation state");
-    auto &fragment = *active->fragments[state->fragment];
+    auto &transaction = **found;
+    auto &fragment = *transaction.fragments[state->fragment];
     panic_if((fragment.phase != Phase::Sending &&
               fragment.phase != Phase::WaitResponse) ||
+                 !transaction.packetInFlight ||
                  packet->req != fragment.request ||
                  packet->getSize() != fragment.request->getSize(),
              "Duplicate or mismatched vector memory packet response");
 
     ++packetResponses;
+    transaction.packetInFlight = false;
+    --packetsInFlight;
     if (packet->isError()) {
         ++accessFaults;
+        // Un bloque más joven que ya llegó a memoria no se puede deshacer:
+        // sin la retención de la fase 3.5 el fault sería impreciso. Es un
+        // límite explícito del modelo (fase 3.4), no un efecto silencioso.
+        for (auto younger = std::next(found); younger != transactions.end();
+             ++younger) {
+            panic_if((*younger)->sentAny,
+                     "Imprecise vector memory access error: a younger "
+                     "block already reached memory (pending phase 3.5)");
+        }
         // Un error del puerto se convierte en un fault del objetivo. Los de
         // traducción ya llegan como Fault directamente desde la MMU.
         const Fault fault = accessFault(fragment.request->getVaddr(),
-                                        active->request.direction);
+                                        transaction.request.direction);
         panic_if(fault == NoFault, "Access-fault factory returned NoFault");
-        recordFault(fragment, fault);
+        recordFault(transaction, fragment, fault);
     } else {
-        const bool load = active->request.direction == MemoryDirection::Load;
+        const bool load =
+            transaction.request.direction == MemoryDirection::Load;
         panic_if(load ? !packet->isRead() : !packet->isWrite(),
                  "Vector memory response has the wrong direction");
         if (load) {
@@ -464,10 +614,10 @@ VectorMemoryBackend::recvTimingResp(PacketPtr packet)
             // Reunir bytes en su posición original, sin publicar todavía una
             // carga parcial ni reinterpretar su orden según el host.
             std::copy_n(packet->getConstPtr<uint8_t>(), packet->getSize(),
-                        active->data.data() + fragment.offset);
+                        transaction.data.data() + fragment.offset);
         }
         fragment.phase = Phase::Complete;
-        ++active->nextFragment;
+        ++transaction.nextFragment;
     }
     // La respuesta devuelve la propiedad del paquete. Retirar nuestro estado
     // y liberarlo una sola vez; RequestPtr conserva su gestión compartida.
@@ -480,32 +630,82 @@ VectorMemoryBackend::recvTimingResp(PacketPtr packet)
 }
 
 void
-VectorMemoryBackend::recordFault(FragmentState &fragment, const Fault &fault)
+VectorMemoryBackend::recordFault(TransactionState &transaction,
+                                 FragmentState &fragment, const Fault &fault)
 {
     panic_if(fault == NoFault, "Cannot record an empty vector memory fault");
     fragment.fault = fault;
     fragment.phase = Phase::Failed;
-    if (!active->fault) {
+    if (!transaction.fault) {
         // Conservar la dirección del fragmento y firstElement. Un bloque de
         // varios elementos es un único paquete en una página: si falla, no
         // se ha escrito ninguno de sus bytes. Un bloque de un elemento sólo
         // puede fallar en ese elemento. Un error de acceso no revierte
         // stores de bloques anteriores, ya confirmados.
-        active->fault = FaultInfo{fault, fragment.request->getVaddr(),
-                                  active->request.elements.firstElement};
+        transaction.fault =
+            FaultInfo{fault, fragment.request->getVaddr(),
+                      transaction.request.elements.firstElement};
     }
 }
 
 void
-VectorMemoryBackend::finish()
+VectorMemoryBackend::respondFinished()
+{
+    // Sacar primero de la cola todas las transacciones terminadas, en
+    // orden, y responder después: un callback puede aceptar otra petición
+    // sin invalidar este recorrido. Al responder un fault, todo lo más
+    // joven queda cancelado: o aún no ha traducido, o está traducido sin
+    // enviar (un envío joven habría sido un panic de error impreciso).
+    std::vector<std::unique_ptr<TransactionState>> done;
+    bool cancel_younger = false;
+    for (auto it = transactions.begin(); it != transactions.end();) {
+        auto &transaction = **it;
+        if (cancel_younger && !transaction.cancelled) {
+            panic_if(transaction.sentAny,
+                     "Cancelling a vector memory block already sent");
+            transaction.cancelled = true;
+            discardRetry(transaction);
+        }
+        if (!finished(transaction)) {
+            ++it;
+            continue;
+        }
+        if (transaction.fault) {
+            cancel_younger = true;
+        }
+        done.push_back(std::move(*it));
+        it = transactions.erase(it);
+    }
+    for (auto &transaction : done) {
+        respond(*transaction);
+    }
+}
+
+void
+VectorMemoryBackend::discardRetry(TransactionState &transaction)
+{
+    // Un paquete rechazado de una transacción cancelada no se enviará: se
+    // libera, pero el puerto aún debe su aviso de reintento y no se puede
+    // enviar otro paquete antes de recibirlo.
+    if (!retryFragment || retryFragment->transaction != &transaction) {
+        return;
+    }
+    auto *packet = retryFragment->retryPacket;
+    panic_if(!packet, "Vector memory retry fragment without its packet");
+    delete packet->popSenderState();
+    delete packet;
+    retryFragment->retryPacket = nullptr;
+    retryFragment->phase = Phase::Complete;
+    retryFragment = nullptr;
+    retryOwed = true;
+}
+
+void
+VectorMemoryBackend::respond(TransactionState &transaction)
 {
     // Sólo una respuesta terminal por petición. Antes de emitirla no puede
     // quedar ningún objeto que memoria o la MMU todavía puedan referenciar.
-    panic_if(!active || active->pendingTranslations ||
-                 (!active->fault &&
-                  active->nextFragment != active->fragments.size()),
-             "Cannot complete unfinished vector memory work");
-    for (const auto &fragment : active->fragments) {
+    for (const auto &fragment : transaction.fragments) {
         panic_if(fragment->retryPacket ||
                      fragment->phase == Phase::Translating ||
                      fragment->phase == Phase::Sending ||
@@ -515,23 +715,25 @@ VectorMemoryBackend::finish()
     }
 
     VectorMemoryResponse response;
-    response.taskKey = active->request.taskKey;
-    response.requestId = active->request.requestId;
-    if (active->fault) {
+    response.taskKey = transaction.request.taskKey;
+    response.requestId = transaction.request.requestId;
+    if (transaction.cancelled) {
+        response.status = MemoryResponseStatus::Cancelled;
+        ++cancelledRequests;
+    } else if (transaction.fault) {
         response.status = MemoryResponseStatus::Fault;
-        response.fault = active->fault;
-    } else if (active->request.direction == MemoryDirection::Load) {
+        response.fault = transaction.fault;
+    } else if (transaction.request.direction == MemoryDirection::Load) {
         response.status = MemoryResponseStatus::LoadData;
-        response.data = active->data;
+        response.data = transaction.data;
     } else {
         response.status = MemoryResponseStatus::StoreAck;
     }
 
-    // Liberar capacidad antes del callback permite una nueva petición en él.
-    // completed conserva la transacción anterior hasta que el callback vuelva;
-    // la respuesta lleva su propia copia de los datos y del fault.
-    stats.complete(active->fault.has_value());
-    auto completed = std::move(active);
+    // La capacidad ya se liberó al sacarla de la cola; la transacción vive
+    // hasta que el callback vuelva. La respuesta lleva su propia copia de
+    // los datos y del fault.
+    stats.complete(transaction.fault.has_value() || transaction.cancelled);
     sendResponse(response);
 }
 

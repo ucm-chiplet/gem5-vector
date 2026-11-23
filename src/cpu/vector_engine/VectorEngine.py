@@ -177,7 +177,9 @@ class VectorEngine(ClockedObject):
     memory_max_block_bytes = Param.UInt32(
         64, "Maximum bytes per unit-stride block and block buffer"
     )
-    memory_active_blocks = Param.UInt32(1, "One active unit-stride block")
+    memory_active_blocks = Param.UInt32(
+        1, "VLSU blocks in flight per task, from planning to close"
+    )
     memory_predicate_entries = Param.UInt32(
         0,
         "VLSU predicate entries for masked memory; zero resolves to the "
@@ -186,7 +188,9 @@ class VectorEngine(ClockedObject):
     memory_vrf_inputs_per_lane = Param.UInt32(
         1, "Persistent VLSU word-access inputs per lane register file"
     )
-    memory_max_outstanding_packets = Param.UInt32(1, "Physical packet limit")
+    memory_max_outstanding_packets = Param.UInt32(
+        1, "Physical packets sent to memory without response"
+    )
     interconnect_model = Param.String(
         "crossbar", "Inter-lane transport model; only crossbar exists"
     )

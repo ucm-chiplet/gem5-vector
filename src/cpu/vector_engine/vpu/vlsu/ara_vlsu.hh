@@ -32,9 +32,19 @@ namespace gem5::vector_engine
  * - Carga: envía el bloque, recibe todos sus bytes y escribe cada palabra
  *   en su LRF; el bloque termina al recibir todos los WriteAck.
  *
- * El siguiente bloque no prepara accesos hasta cerrar memoria y VRF del
- * actual. Los bloques se forman con planMemoryBlock() a partir de las
- * fronteras de línea y página que proporciona el backend.
+ * Varios bloques en vuelo (fase 3.4-A). Hasta activeBlocks bloques de la
+ * tarea avanzan a la vez, cada uno con su fase: mientras uno espera a
+ * memoria, otro reúne datos del VRF o reparte una carga. Los bloques se
+ * planifican y se entregan al backend en orden creciente de elementos,
+ * que es el orden en que el backend los traduce; con activeBlocks = 1 el
+ * recorrido es el del hito 2, evento a evento. Los bloques se forman con
+ * planMemoryBlock() a partir de las fronteras de línea y página que
+ * proporciona el backend.
+ *
+ * Faults. Si un bloque informa Fault, no se planifica ninguno más; los
+ * anteriores terminan, los posteriores ya entregados vuelven Cancelled
+ * del backend y los aún no entregados se descartan aquí sin efectos. La
+ * tarea termina con el fault cuando sólo queda el bloque que falló.
  *
  * El propietario conecta los callbacks al backend, los LRF y el sequencer.
  * El backend copia los mensajes aceptados y puede responder dentro de la
@@ -144,13 +154,14 @@ class AraVLSU
         Skipped,
     };
 
-    // Fases del bloque activo. PUBLISH crea las ofertas al VRF; GATHER y
+    // Fases de un bloque. PUBLISH crea las ofertas al VRF; GATHER y
     // SCATTER esperan todas sus respuestas. WAIT_MEMORY espera la única
     // respuesta terminal del backend. Sólo las fases sin operación aceptada
-    // pendiente programan progreso (véase hasReadyWork()).
+    // pendiente programan progreso (véase hasReadyWork()). Faulted conserva
+    // el bloque que falló hasta terminar la tarea; Discard, uno posterior
+    // a un fault que se elimina sin efectos.
     enum class Phase
     {
-        Prepare,
         PublishReads,
         GatherReads,
         SendMemory,
@@ -158,7 +169,8 @@ class AraVLSU
         PublishWrites,
         ScatterWrites,
         NextBlock,
-        MemoryFault,
+        Faulted,
+        Discard,
     };
 
     // Estado de un acceso por palabra. Offered: visible para su LRF hasta
@@ -204,6 +216,10 @@ class AraVLSU
         std::optional<LoadData> load;
         // Inicio de la fase actual, para separar esperas de VRF y memoria.
         Tick phaseStart = 0;
+        Phase phase = Phase::SendMemory;
+        // Posterior a un fault: no produce efectos y se elimina en cuanto
+        // no tiene accesos al VRF ni petición de memoria pendientes.
+        bool cancelled = false;
     };
 
     struct TaskState
@@ -216,8 +232,8 @@ class AraVLSU
         // Contadores separados; un retry no consume identificadores nuevos.
         RequestId nextRequestId = 0;
         VrfAccessId nextAccessId = 0;
-        Phase phase = Phase::Prepare;
-        std::optional<BlockState> block;
+        // Bloques planificados y aún no cerrados, en orden de elementos.
+        std::deque<BlockState> blocks;
         std::optional<FaultInfo> fault;
         // Predicación: palabras del grupo de datos que enviará MaskUnit,
         // recibidas, reservadas y guardadas en orden creciente.
@@ -264,7 +280,9 @@ class AraVLSU
     EventFunctionWrapper progressEvent;
 
     std::optional<VrfOffer> peekOffer(LaneId lane_id, uint32_t input) const;
-    BlockVrfAccess &findAccess(const VrfAccessKey &key, AccessPhase phase);
+    BlockState &blockOfAccess(const VrfAccessKey &key);
+    BlockVrfAccess &findAccess(BlockState &block, const VrfAccessKey &key,
+                               AccessPhase phase);
     void recvVrfGrant(const VrfAccessKey &key);
     void validateTask(const MemoryTask &task) const;
     PrepareResult prepareBlock();
@@ -274,11 +292,17 @@ class AraVLSU
     void releasePredicates(TaskState &state);
     bool reservePredicate(const TransferKey &key, TransferKind kind);
     void receivePredicate(const InterconnectPacket &packet);
-    void publishAccesses(bool write);
+    void publishAccesses(BlockState &block, bool write);
+    // Un paso de un bloque en una fase que no espera respuesta. Devuelve
+    // false si el backend pidió reintentar y los posteriores deben esperar.
+    bool stepBlock(BlockState &block);
     bool hasReadyWork() const;
+    bool canPlan() const;
+    bool canFinish() const;
     void evaluate();
-    void handleMemoryTransfer(TransferResult result);
-    void closeBlock();
+    void handleMemoryTransfer(BlockState &block, TransferResult result);
+    void cancelAfterFault();
+    void closeBlock(const BlockState &block);
     void finish();
 };
 

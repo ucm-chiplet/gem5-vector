@@ -102,13 +102,16 @@ enum class MemoryResponseStatus : uint8_t
     LoadData,
     StoreAck,
     Fault,
+    Cancelled,
 };
 
 /**
  * Única respuesta terminal de una petición aceptada, sin fragmentos en vuelo.
  * LoadData lleva los bytes del bloque y ningún fault; StoreAck sin datos ni
  * fault. Fault sólo lleva causa, dirección virtual del paquete o fragmento
- * que falla e índice firstElement del bloque.
+ * que falla e índice firstElement del bloque. Cancelled (fase 3.4) cierra
+ * sin efectos una petición más joven que otra que ha fallado: no se tradujo
+ * ni envió ningún paquete suyo.
  * La respuesta de carga aún debe repartirse en writebacks al VRF.
  */
 struct VectorMemoryResponse

@@ -264,12 +264,14 @@ VectorEngine::makeConfiguration(const Params &params)
     fatal_if(config.memory.addressBits != 32 &&
                  config.memory.addressBits != 64,
              "VectorEngine requires a 32-bit or 64-bit address width");
-    // Fase 4: un bloque unit-stride activo y un paquete físico en vuelo.
-    fatal_if(config.memory.maxOutstandingPackets != 1 ||
-                 config.vlsu.activeBlocks != 1 ||
-                 !config.vlsu.vrfInputsPerLane,
-             "Memory profile has one block/packet and positive VLSU VRF "
+    // Fase 3.4-A: varios bloques activos y paquetes en vuelo. El backend
+    // acepta tantos bloques lógicos como la VLSU puede tener activos.
+    fatal_if(!config.memory.maxOutstandingPackets ||
+                 !config.vlsu.activeBlocks || !config.vlsu.vrfInputsPerLane,
+             "Memory profile requires positive blocks, packets and VLSU VRF "
              "inputs");
+    config.memory.transactionEntries = config.vlsu.activeBlocks;
+    check_extent({config.vlsu.activeBlocks, config.vlsu.maxBlockBytes});
     fatal_if(params.mapping_policy != "word_striped",
              "Only word_striped VRF mapping is implemented");
     fatal_if(params.target_byte_order != ByteOrder::little &&

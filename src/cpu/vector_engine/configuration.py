@@ -182,6 +182,9 @@ class VlsuConfiguration:
     predicate_entries son los predicados de palabras del VRF que guarda
     para la memoria enmascarada (fase 3.2-C); cero usa el mínimo que
     garantiza progreso, las palabras que puede abarcar un bloque.
+    active_blocks son los bloques de una tarea en vuelo a la vez, desde su
+    planificación hasta su cierre (fase 3.4-A); cada uno reserva su buffer
+    de max_block_bytes. Con 1 se conserva el recorrido del hito 2.
     """
 
     max_block_bytes: int = 64
@@ -192,7 +195,12 @@ class VlsuConfiguration:
 
 @dataclass(frozen=True)
 class MemoryBackendConfiguration:
-    """Tamaño de las direcciones y peticiones pendientes hacia memoria."""
+    """Tamaño de las direcciones y paquetes físicos pendientes.
+
+    max_outstanding_packets son paquetes enviados a memoria sin respuesta,
+    entre todos los bloques en vuelo (fase 3.4-A). El backend acepta tantos
+    bloques lógicos como vlsu.active_blocks.
+    """
 
     address_bits: int = 64
     max_outstanding_packets: int = 1
