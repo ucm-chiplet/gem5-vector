@@ -192,7 +192,8 @@ de la VPU en instrucción ilegal.
 ## Fuera de este paquete
 
 - **3.2-B:** slides enmascaradas, incluida la inserción del escalar.
-  Hay que comprobar en el manual cómo afecta la máscara a esa inserción.
+  Implementada después en su
+  [propio paquete](<Fase 3.2-B - Slides enmascaradas.md>).
 - **3.2-C:** memoria enmascarada, con byte enable por bloque, bloques sin
   elementos activos y faults sólo de elementos activos.
 - **3.2-D:** contrato del retorno escalar, sólo documentado.
