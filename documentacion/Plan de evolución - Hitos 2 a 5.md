@@ -698,7 +698,10 @@ fase. La configuración de referencia puede seguir usando un solo puerto.
   ejecutar desde el programa.
 
 La [3.4-A](<hito3/Fase 3.4-A - Varios bloques y paquetes en vuelo.md>)
-está implementada, compilada y ejecutada.
+está implementada, compilada y ejecutada. La
+[3.4-B](<hito3/Fase 3.4-B - Varias cargas en vuelo.md>) está implementada
+y compilada; su concurrencia entre instrucciones espera a las tareas de
+Minor.
 
 ### Fase 3.5. Integrar memoria, chaining y faults precisos
 

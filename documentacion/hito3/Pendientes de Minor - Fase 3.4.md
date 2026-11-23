@@ -8,7 +8,8 @@ qué falta, por qué y qué contrato ofrece ya la VPU.
 
 Documentos relacionados:
 
-- [Fase 3.4-A](<Fase 3.4-A - Varios bloques y paquetes en vuelo.md>).
+- [Fase 3.4-A](<Fase 3.4-A - Varios bloques y paquetes en vuelo.md>) y
+  [Fase 3.4-B](<Fase 3.4-B - Varias cargas en vuelo.md>).
 - La sección 3.4 del [plan de evolución][plan-34].
 - Los [pendientes de Minor de WAW por rangos](<Fase 3.3-B2 - WAW por rangos.md>),
   que siguen vigentes.
@@ -39,8 +40,8 @@ Documentos relacionados:
 | --- | --- | --- | --- |
 | M1 | Admitir en la ventana joven pares de memoria vectorial consecutivos (load–load en 3.4-B; load–store, store–load y store–store en 3.4-C), con `execSeqNum` consecutivos como ahora. Los pares memoria–aritmética siguen fuera hasta 3.5. | Varias instrucciones de memoria en vuelo desde el programa (criterio de cierre del hito 3) | La VPU ordena los accesos entre instrucciones: traducción en orden y, en 3.4-C, comparación de rangos físicos con stores |
 | M2 | Exigir el store buffer escalar vacío en **cada** despacho de memoria vectorial, no sólo en cabeza | Regla de CVA6: la memoria vectorial espera a los stores escalares pendientes | — |
-| M3 | Dejar de despachar en cuanto llegue una finalización con fault de cualquier comando en vuelo, hasta tomar el trap | Faults precisos: lo despachado después no sabría que debe cancelarse | Al dar un fault, la VPU cancela (`CompletionStatus::Cancelled`) los comandos más jóvenes que ya tiene (3.4-B) |
-| M4 | Retirar como `Cancelled`, sin efectos, las instrucciones jóvenes protegidas del descarte tras un trap | Hoy la ruta existe, pero ningún comando llegaba a cancelarse | Cada comando cancelado tiene su finalización terminal única |
+| M3 | Dejar de despachar en cuanto llegue una finalización con fault de cualquier comando en vuelo, hasta tomar el trap. Tampoco usar una reserva (`GrantToken`) obtenida antes para un comando posterior | Faults precisos: lo despachado después no sabría que debe cancelarse | Al cerrar un fault, la VPU cancela (`CompletionStatus::Cancelled`) los comandos posteriores que ya tiene, activos o en cola (3.4-B) |
+| M4 | Retirar como `Cancelled`, sin efectos, las instrucciones jóvenes protegidas del descarte tras un trap. Hoy `commitInst()` escribe `vstart` (y aplica `fflags`) a partir de la finalización **antes** de mirar su estado: con `Cancelled` dejaría `vstart = 0` después del trap de la instrucción que falló. Esas escrituras deben limitarse a `Success` y `MemoryFault`. | Hoy la ruta existe, pero ningún comando llegaba a cancelarse | Cada comando cancelado tiene su finalización terminal única, sin fault, flags ni `vstart` (3.4-B); puede llegar antes o después que la del fault |
 | M5 | Estadísticas: tiempo con memoria vectorial lista pero sin despacho por la regla de la ventana o por el store buffer, y comandos cancelados | O6: separar las esperas de Minor de las de la VPU | La VPU expone comandos, bloques y paquetes en vuelo |
 | M6 | Al final de la fase 3, revisar con el equipo los valores por defecto de `--minor-vector-window`, `vlsu.active_blocks`, `memory.max_outstanding_packets` y los futuros `vlsu.task_entries` | Hoy los valores por defecto conservan los tiempos del hito 2 | — |
 
