@@ -87,6 +87,7 @@ class TaskDistributor
 
     TaskDistributor(ClockedObject &owner, const AddressMapper &mapper,
                     uint32_t max_tasks, LaneAdmission admission,
+                    IntegerMultiplyUnit integer_multiply_unit,
                     LaneSender send_lane,
                     CompletionSender send_completion);
     ~TaskDistributor();
@@ -125,7 +126,8 @@ class TaskDistributor
     struct DistributionState
     {
         ArithmeticTask task;
-        // Clase de unidad que ejecuta sus fragmentos: la de la ficha.
+        // Clase de unidad que ejecuta sus fragmentos: la de la ficha,
+        // salvo la multiplicación entera, que sigue integerMultiplyUnit.
         ExecutionClass unit = ExecutionClass::IntegerAlu;
 
         // El índice es fragmentId; las entradas viven hasta cerrar la tarea.
@@ -147,6 +149,9 @@ class TaskDistributor
     CompletionSender sendCompletion;
     const uint32_t maxTasks;
     const LaneAdmission admission;
+    // Debe coincidir con la de las lanes: con PerClass, la tarea se envía
+    // por la cola de la clase en la que la lane admitirá sus fragmentos.
+    const IntegerMultiplyUnit integerMultiplyUnit;
 
     // Tareas aceptadas, de la más antigua a la más joven.
     std::vector<DistributionState> tasks;

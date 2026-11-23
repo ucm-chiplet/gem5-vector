@@ -92,6 +92,11 @@ class VectorEngine(ClockedObject):
     )
     max_bundle_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alus_per_lane = Param.UInt32(1, "Independent ALU instances per lane")
+    # Fase 3.1-C: unidad que ejecuta vmul y vmacc. alu conserva el hito 2;
+    # fpu es la organización de Ara (simd_mul dentro de la VMFPU).
+    integer_multiply_unit = Param.String(
+        "alu", "Lane unit for integer vmul/vmacc: alu or fpu"
+    )
     # Grupo de ALUs: buffers propios de la clase y perfil por operación.
     alu_width_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alu_capacity = Param.UInt32(1, "Pending bundles per ALU instance")
@@ -143,6 +148,17 @@ class VectorEngine(ClockedObject):
     )
     fpu_add_multiply_initiation_interval = Param.Cycles(
         1, "Minimum VPU cycles between FP add/multiply admissions"
+    )
+    # Multiplicación entera en la FPU: comparte entradas y emisión con el
+    # pipeline de suma/multiplicación, con perfil propio. Los valores por
+    # defecto replican alu_multiply_* para comparar sólo la ubicación.
+    fpu_integer_multiply_latency = Param.Cycles(
+        3, "Integer multiply latency in the FPU, in VPU cycles"
+    )
+    fpu_integer_multiply_initiation_interval = Param.Cycles(
+        1,
+        "Minimum VPU cycles before the next FPU admission after an "
+        "integer multiply",
     )
     fpu_divide_latency = Param.Cycles(
         12, "Unpipelined FP32 divide latency in VPU cycles"

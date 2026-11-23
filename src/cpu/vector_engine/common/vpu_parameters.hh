@@ -36,6 +36,7 @@
 
 #include "base/types.hh"
 #include "cpu/vector_engine/common/interconnect_types.hh"
+#include "cpu/vector_engine/common/operation_traits.hh"
 #include "cpu/vector_engine/common/vrf_types.hh"
 
 namespace gem5::vector_engine
@@ -125,18 +126,24 @@ struct AluParameters
  * interna) comparten un pipeline segmentado con unit.capacity entradas. La
  * división usa un divisor no segmentado con un bundle como máximo, de modo
  * que una división larga no bloquea el pipeline de suma/multiplicación.
+ *
+ * Con IntegerMultiplyUnit::Fpu (fase 3.1-C), vmul y vmacc entran en ese
+ * mismo pipeline: ocupan sus entradas y su hueco de emisión, pero con la
+ * latencia y el intervalo de integerMultiply. Así lo hace la VMFPU de Ara:
+ * datapaths separados (simd_mul y fpnew) tras una única emisión en orden.
  */
 struct FpuParameters
 {
     ExecutionParameters unit;
     OperationTiming addMultiply;
+    OperationTiming integerMultiply;
     Cycles divideLatency{1};
 
     bool
     currentProfile(uint32_t word_bytes) const
     {
         return unit.currentProfile(word_bytes) && addMultiply.valid() &&
-               divideLatency >= Cycles(1);
+               integerMultiply.valid() && divideLatency >= Cycles(1);
     }
 };
 
@@ -181,8 +188,10 @@ enum class WarRelease : uint8_t
  * (aluTaskEntries y fpuTaskEntries, ya resueltos por VectorEngine). Los
  * buffers de operandos y resultados pertenecen siempre a cada clase.
  * alusPerLane crea instancias de ALU independientes con los mismos
- * parámetros. VectorEngine fija los tamaños antes de construir la lane;
- * ésta sólo los consulta durante la ejecución.
+ * parámetros. integerMultiplyUnit elige la clase que ejecuta vmul y vmacc;
+ * el distribuidor recibe el mismo valor para que la tarea y sus fragmentos
+ * usen la misma clase. VectorEngine fija los tamaños antes de construir la
+ * lane; ésta sólo los consulta durante la ejecución.
  */
 struct LaneParameters
 {
@@ -192,6 +201,7 @@ struct LaneParameters
     uint32_t fpuTaskEntries = 0;
     uint32_t maxBundleBytes = 0;
     uint32_t alusPerLane = 1;
+    IntegerMultiplyUnit integerMultiplyUnit = IntegerMultiplyUnit::Alu;
     AluParameters alu;
     FpuParameters fpu;
 

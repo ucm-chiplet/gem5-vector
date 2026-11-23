@@ -138,6 +138,13 @@ parser.add_argument(
     default=LaneConfiguration.alus_per_lane,
     help="Independent ALU instances per lane",
 )
+# Unidad de vmul y vmacc (fase 3.1-C del hito 3); alu por defecto.
+parser.add_argument(
+    "--vpu-integer-multiply-unit",
+    choices=("alu", "fpu"),
+    default=LaneConfiguration.integer_multiply_unit,
+    help="Lane unit for integer vmul/vmacc; fpu follows Ara's VMFPU",
+)
 parser.add_argument(
     "--vpu-alu-multiply-latency",
     type=int,
@@ -157,6 +164,18 @@ parser.add_argument(
     type=int,
     default=FpuConfiguration.add_multiply_latency,
     help="Pipelined FP add/multiply latency",
+)
+parser.add_argument(
+    "--vpu-fpu-integer-multiply-latency",
+    type=int,
+    default=FpuConfiguration.integer_multiply_latency,
+    help="Integer multiply latency when placed in the FPU",
+)
+parser.add_argument(
+    "--vpu-fpu-integer-multiply-initiation-interval",
+    type=int,
+    default=FpuConfiguration.integer_multiply_initiation_interval,
+    help="Cycles before the next FPU admission after an integer multiply",
 )
 parser.add_argument(
     "--vpu-fpu-divide-latency",
@@ -367,6 +386,7 @@ if not args.no_offload:
             task_entries=args.vpu_lane_task_entries,
             admission=args.vpu_lane_admission,
             alus_per_lane=args.vpu_alus_per_lane,
+            integer_multiply_unit=args.vpu_integer_multiply_unit,
             alu=AluConfiguration(
                 operand_entries_per_source=args.vpu_alu_operand_entries,
                 result_entries=args.vpu_alu_result_entries,
@@ -377,6 +397,12 @@ if not args.no_offload:
                 operand_entries_per_source=args.vpu_fpu_operand_entries,
                 result_entries=args.vpu_fpu_result_entries,
                 add_multiply_latency=args.vpu_fpu_add_multiply_latency,
+                integer_multiply_latency=(
+                    args.vpu_fpu_integer_multiply_latency
+                ),
+                integer_multiply_initiation_interval=(
+                    args.vpu_fpu_integer_multiply_initiation_interval
+                ),
                 divide_latency=args.vpu_fpu_divide_latency,
             ),
         ),

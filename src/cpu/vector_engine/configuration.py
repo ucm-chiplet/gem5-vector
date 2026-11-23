@@ -109,11 +109,18 @@ class FpuConfiguration(ExecutionConfiguration):
     """FPU: pipeline de suma/multiplicación y divisor FP32 no segmentado.
 
     capacity se aplica al pipeline; el divisor admite un bundle cada vez.
-    Son parámetros del modelo, no latencias de hardware verificadas.
+    integer_multiply_* es el perfil de vmul/vmacc cuando
+    LaneConfiguration.integer_multiply_unit es "fpu" (fase 3.1-C del hito
+    3): comparten entradas y emisión con el pipeline, con latencia propia.
+    Por defecto replican AluConfiguration.multiply_*, para que una
+    comparación alu/fpu sólo cambie la ubicación. Son parámetros del
+    modelo, no latencias de hardware verificadas.
     """
 
     add_multiply_latency: int = 4
     add_multiply_initiation_interval: int = 1
+    integer_multiply_latency: int = 3
+    integer_multiply_initiation_interval: int = 1
     divide_latency: int = 12
 
 
@@ -127,13 +134,16 @@ class LaneConfiguration:
     hito 3) cada clase tiene alu.task_entries y fpu.task_entries contextos
     y el orden de tarea se respeta dentro de cada clase. alus_per_lane
     crea instancias de ALU independientes con la misma configuración; no
-    cambia el ancho de cada bundle.
+    cambia el ancho de cada bundle. integer_multiply_unit elige la clase
+    que ejecuta vmul y vmacc (fase 3.1-C): "alu" (por defecto, hito 2) o
+    "fpu", la organización de Ara, que usa sus contextos, colas y créditos.
     """
 
     task_entries: int = 4
     admission: str = "shared"
     max_bundle_bytes: int = 0
     alus_per_lane: int = 1
+    integer_multiply_unit: str = "alu"
     alu: AluConfiguration = field(default_factory=AluConfiguration)
     fpu: FpuConfiguration = field(default_factory=FpuConfiguration)
 
@@ -302,6 +312,7 @@ class VpuConfiguration:
             "lane_admission": self.lane.admission,
             "max_bundle_bytes": self.lane.max_bundle_bytes,
             "alus_per_lane": self.lane.alus_per_lane,
+            "integer_multiply_unit": self.lane.integer_multiply_unit,
             "memory_max_block_bytes": self.vlsu.max_block_bytes,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,

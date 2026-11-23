@@ -107,6 +107,14 @@ VectorEngine::makeConfiguration(const Params &params)
     }
     config.lane.maxBundleBytes = resolve_width(params.max_bundle_bytes);
     config.lane.alusPerLane = params.alus_per_lane;
+    // Unidad de vmul y vmacc (fase 3.1-C): alu conserva el hito 2.
+    if (params.integer_multiply_unit == "alu") {
+        config.lane.integerMultiplyUnit = IntegerMultiplyUnit::Alu;
+    } else if (params.integer_multiply_unit == "fpu") {
+        config.lane.integerMultiplyUnit = IntegerMultiplyUnit::Fpu;
+    } else {
+        fatal("integer_multiply_unit must be alu or fpu");
+    }
     // Cada clase de unidad tiene sus buffers de operandos y resultados.
     auto &alu = config.lane.alu;
     alu.unit = {resolve_width(params.alu_width_bytes), params.alu_capacity,
@@ -129,6 +137,8 @@ VectorEngine::makeConfiguration(const Params &params)
                 params.fpu_result_entries};
     fpu.addMultiply = {params.fpu_add_multiply_latency,
                        params.fpu_add_multiply_initiation_interval};
+    fpu.integerMultiply = {params.fpu_integer_multiply_latency,
+                           params.fpu_integer_multiply_initiation_interval};
     fpu.divideLatency = params.fpu_divide_latency;
     config.bank = {
         params.bank_read_ports,       params.bank_write_ports,
@@ -354,7 +364,7 @@ VectorEngine::VectorEngine(const Params &params)
     // distribuidor, de modo que su capacidad deriva de max_active_commands.
     distributor = std::make_unique<TaskDistributor>(
         *this, mapper, vpuParameters.maxActiveCommands,
-        vpuParameters.lane.admission,
+        vpuParameters.lane.admission, vpuParameters.lane.integerMultiplyUnit,
         // Envía cada fragmento a la lane indicada por la tarea.
         [this](const LaneTask &task) {
             panic_if(task.laneId >= lanes.size(),

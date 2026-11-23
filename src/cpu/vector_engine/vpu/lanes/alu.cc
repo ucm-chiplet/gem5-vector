@@ -11,6 +11,7 @@
 #include "base/logging.hh"
 #include "cpu/vector_engine/common/element_codec.hh"
 #include "cpu/vector_engine/common/vector_support.hh"
+#include "cpu/vector_engine/vpu/lanes/integer_multiply.hh"
 
 namespace gem5::vector_engine
 {
@@ -121,7 +122,9 @@ integerMinimum(ElementSignedness signedness, uint64_t lhs, uint64_t rhs,
  *
  * Suma, multiplicación y multiplicación-acumulación usan uint64_t, que es
  * aritmética módulo 2^64 sin overflow con signo del host; sus SEW bits
- * bajos no dependen del signo.
+ * bajos no dependen del signo. La multiplicación se delega en
+ * computeIntegerMultiply, que también usa la FPU cuando ejecuta vmul y
+ * vmacc (fase 3.1-C).
  * Referencia: RVV 1.0, edición 20240411, Vector Single-Width Integer Add
  * and Subtract, Vector Single-Width Integer Multiply Instructions, Vector
  * Integer Divide Instructions (casos extremos de la extensión M), Vector
@@ -136,11 +139,9 @@ computeInteger(const ExecutionBundle &bundle, uint64_t lhs, uint64_t rhs,
         case ArithmeticOperation::Add:
             return lhs + rhs;
         case ArithmeticOperation::Multiply:
-            return lhs * rhs;
         case ArithmeticOperation::MultiplyAdd:
-            // vmacc: vd = vs1 * vs2 + vd. Los SEW bits bajos no dependen
-            // del signo; write descarta los bits altos del producto.
-            return rhs * lhs + accumulator;
+            return computeIntegerMultiply(bundle.operation, lhs, rhs,
+                                          accumulator);
         case ArithmeticOperation::Divide:
         case ArithmeticOperation::Remainder:
             if (bundle.signedness == ElementSignedness::Signed) {

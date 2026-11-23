@@ -11,7 +11,9 @@
 
 #include "base/logging.hh"
 #include "cpu/vector_engine/common/element_codec.hh"
+#include "cpu/vector_engine/common/operation_traits.hh"
 #include "cpu/vector_engine/common/vector_support.hh"
+#include "cpu/vector_engine/vpu/lanes/integer_multiply.hh"
 
 namespace gem5::vector_engine
 {
@@ -169,6 +171,14 @@ Fpu::Fpu(ClockedObject &owner, LaneId lane_id, ResultSender send_result,
                             statistics::units::Count::get(),
                             "Admitted elements of binary32 fused "
                             "multiply-adds"),
+      integerMultiplyElements(&stats, "integerMultiplyElements",
+                              statistics::units::Count::get(),
+                              "Admitted elements of integer multiplications "
+                              "placed in the FPU"),
+      integerMultiplyAddElements(&stats, "integerMultiplyAddElements",
+                                 statistics::units::Count::get(),
+                                 "Admitted elements of integer "
+                                 "multiply-adds placed in the FPU"),
       inexactBundles(&stats, "inexactBundles", statistics::units::Count::get(),
                      "Completed bundles reporting inexact"),
       underflowBundles(&stats, "underflowBundles",
@@ -203,6 +213,8 @@ Fpu::Fpu(ClockedObject &owner, LaneId lane_id, ResultSender send_result,
              "FPU capacity exceeds host container capacity");
     vpuClockEdge(owner, parameters.addMultiply.latency);
     vpuClockEdge(owner, parameters.addMultiply.initiationInterval);
+    vpuClockEdge(owner, parameters.integerMultiply.latency);
+    vpuClockEdge(owner, parameters.integerMultiply.initiationInterval);
     vpuClockEdge(owner, parameters.divideLatency);
 }
 
@@ -214,11 +226,23 @@ Fpu::~Fpu()
 void
 Fpu::validateBundle(const ExecutionBundle &bundle) const
 {
-    panic_if(!VectorSupport::supportsFloatingPointOperation(bundle.operation,
-                                                            bundle.sewBits) ||
-                 bundle.signedness != ElementSignedness::NotApplicable ||
-                 !bundle.fpContext || !isValid(bundle.fpContext->roundingMode),
-             "Unsupported operation or missing FP execution context");
+    if (isIntegerMultiply(bundle.operation)) {
+        // Multiplicación entera ubicada en la FPU: misma comprobación que
+        // en la ALU. No lleva contexto FP ni signo de comando.
+        panic_if(bundle.fpContext ||
+                     !VectorSupport::supportsIntegerOperation(
+                         bundle.operation, bundle.sewBits) ||
+                     !operationTraits(bundle.operation)
+                          ->acceptsSignedness(bundle.signedness),
+                 "Unsupported integer multiplication in the FPU");
+    } else {
+        panic_if(!VectorSupport::supportsFloatingPointOperation(
+                     bundle.operation, bundle.sewBits) ||
+                     bundle.signedness != ElementSignedness::NotApplicable ||
+                     !bundle.fpContext ||
+                     !isValid(bundle.fpContext->roundingMode),
+                 "Unsupported operation or missing FP execution context");
+    }
     const auto element_bytes = VectorSupport::elementBytes(bundle.sewBits);
     const uint64_t offset =
         uint64_t{bundle.elements.firstElement} * element_bytes;
@@ -269,9 +293,26 @@ Fpu::countElements(const ExecutionBundle &bundle)
         case ArithmeticOperation::FloatMultiplyAdd:
             multiplyAdd32Elements += count;
             break;
+        case ArithmeticOperation::Multiply:
+            integerMultiplyElements += count;
+            break;
+        case ArithmeticOperation::MultiplyAdd:
+            integerMultiplyAddElements += count;
+            break;
         default:
             panic("Unsupported operation in an admitted FPU bundle");
     }
+}
+
+const OperationTiming &
+Fpu::pipelineTiming(const ExecutionBundle &bundle) const
+{
+    // El multiplicador entero tiene su propia latencia, pero se emite por
+    // el mismo pipeline: comparte entradas e intervalo con el FP.
+    if (isIntegerMultiply(bundle.operation)) {
+        return parameters.integerMultiply;
+    }
+    return parameters.addMultiply;
 }
 
 TransferResult
@@ -305,9 +346,9 @@ Fpu::acceptBundle(const ExecutionBundle &bundle)
         ready = vpuClockEdge(owner, parameters.divideLatency);
         dividerBusy = true;
     } else {
-        ready = vpuClockEdge(owner, parameters.addMultiply.latency);
-        pipelineNextIssue =
-            vpuClockEdge(owner, parameters.addMultiply.initiationInterval);
+        const auto &timing = pipelineTiming(bundle);
+        ready = vpuClockEdge(owner, timing.latency);
+        pipelineNextIssue = vpuClockEdge(owner, timing.initiationInterval);
         ++pipelineEntries;
     }
     panic_if(ready <= curTick(), "Execution timing overflow");
@@ -338,11 +379,31 @@ void
 Fpu::compute(ExecutionState &state) const
 {
     const auto &bundle = state.bundle;
+    const bool has_accumulator = !bundle.accumulator.empty();
+    if (isIntegerMultiply(bundle.operation)) {
+        // Sin SoftFloat ni flags: la semántica entera es la de la ALU.
+        for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
+            const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
+                                                bundle.byteOrder);
+            const auto rhs = ElementCodec::read(bundle.rhs, i, bundle.sewBits,
+                                                bundle.byteOrder);
+            uint64_t accumulator = 0;
+            if (has_accumulator) {
+                accumulator = ElementCodec::read(
+                    bundle.accumulator, i, bundle.sewBits, bundle.byteOrder);
+            }
+            ElementCodec::write(state.result.values, i, bundle.sewBits,
+                                computeIntegerMultiply(bundle.operation, lhs,
+                                                       rhs, accumulator),
+                                bundle.byteOrder);
+        }
+        state.result.fpFlags = 0;
+        return;
+    }
     // Restaurar el estado antes del callback evita contaminar la CPU o una
     // ejecución posterior, incluso si el receptor admite trabajo. Los flags
     // reúnen sólo los elementos de este bundle, todos ellos ejecutados.
     const SoftFloatScope scope(bundle.fpContext->roundingMode);
-    const bool has_accumulator = !bundle.accumulator.empty();
     for (std::size_t i = 0; i < bundle.elements.elementCount; ++i) {
         const auto lhs = ElementCodec::read(bundle.lhs, i, bundle.sewBits,
                                             bundle.byteOrder);

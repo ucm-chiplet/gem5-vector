@@ -43,13 +43,35 @@ struct VectorCommand;
 // la matriz objetivo SEW x LMUL ni una lista de rutas de decode comprobadas.
 inline constexpr std::array<uint16_t, 4> IntegerElementWidths{8, 16, 32, 64};
 
-/** Indica qué tipo de unidad se encarga de una operación enviada por CPU. */
+/**
+ * Indica qué tipo de unidad se encarga de una operación enviada por CPU.
+ *
+ * En OperationTraits es la clase semántica: IntegerAlu significa cálculo
+ * entero sin contexto FP. La unidad física de la lane que ejecuta cada
+ * fragmento la resuelve laneExecutionUnit(), que puede llevar la
+ * multiplicación entera a la FPU sin cambiar su semántica.
+ */
 enum class ExecutionClass : uint8_t
 {
     IntegerAlu,
     FloatingPoint,
     Memory,
     Slide
+};
+
+/**
+ * Unidad de la lane que ejecuta la multiplicación entera, vmul y vmacc
+ * (fase 3.1-C del hito 3).
+ *
+ * - Alu: en las ALU enteras, como en el hito 2. Es el valor por defecto.
+ * - Fpu: en la FPU, con sus contextos, colas, créditos y grupo del árbitro.
+ *   Es la organización de Ara, donde toda la familia [VMUL:VSMUL] usa el
+ *   simd_mul de la VMFPU y comparte su emisión con el FP (vmfpu.sv).
+ */
+enum class IntegerMultiplyUnit : uint8_t
+{
+    Alu,
+    Fpu,
 };
 
 /** Tabla de anchos de una ficha; un cero deja una posición sin usar. */
@@ -96,6 +118,22 @@ struct OperationTraits
     /** Comprueba que el signo del comando corresponde a la operación. */
     bool acceptsSignedness(ElementSignedness signedness) const;
 };
+
+/**
+ * Indica si la operación pertenece a la multiplicación entera que
+ * IntegerMultiplyUnit puede reubicar: vmul y vmacc.
+ */
+bool isIntegerMultiply(ArithmeticOperation operation);
+
+/**
+ * Clase de unidad de la lane que ejecuta una operación aritmética ya
+ * admitida: IntegerAlu o FloatingPoint. Parte de la clase de la ficha y
+ * sólo cambia la multiplicación entera cuando placement es Fpu. El
+ * distribuidor y la lane deben usar la misma placement para que la tarea
+ * y sus fragmentos coincidan en la clase.
+ */
+ExecutionClass laneExecutionUnit(ArithmeticOperation operation,
+                                 IntegerMultiplyUnit placement);
 
 /** Busca la ficha de cálculo; devuelve nullptr si no conoce la operación.
  * La ficha es compartida y permanece válida durante toda la simulación. */

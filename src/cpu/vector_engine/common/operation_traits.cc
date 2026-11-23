@@ -30,6 +30,7 @@
 
 #include <algorithm>
 
+#include "base/logging.hh"
 #include "cpu/vector_engine/interface/vector_command.hh"
 
 namespace gem5::vector_engine
@@ -190,6 +191,31 @@ operationTraits(ArithmeticOperation operation)
         default:
             return nullptr;
     }
+}
+
+bool
+isIntegerMultiply(ArithmeticOperation operation)
+{
+    // Las dos usan el multiplicador entero; vmacc sólo añade el
+    // acumulador. Ara ejecuta ambas en el mismo simd_mul.
+    return operation == ArithmeticOperation::Multiply ||
+           operation == ArithmeticOperation::MultiplyAdd;
+}
+
+ExecutionClass
+laneExecutionUnit(ArithmeticOperation operation, IntegerMultiplyUnit placement)
+{
+    const auto *traits = operationTraits(operation);
+    panic_if(!traits || (traits->execution != ExecutionClass::IntegerAlu &&
+                         traits->execution != ExecutionClass::FloatingPoint),
+             "Operation is not executed by a lane unit");
+    // Sólo cambia la unidad física; la ficha sigue siendo entera, sin
+    // contexto FP, y la admisión no depende de la ubicación.
+    if (placement == IntegerMultiplyUnit::Fpu &&
+        isIntegerMultiply(operation)) {
+        return ExecutionClass::FloatingPoint;
+    }
+    return traits->execution;
 }
 
 const OperationTraits *

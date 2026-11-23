@@ -4,4 +4,5 @@ Import("*")
 
 Source("ara_lane.cc")
 Source("alu.cc")
+Source("integer_multiply.cc")
 Source("fpu.cc")

@@ -359,9 +359,11 @@ AraLane::contextRange(ExecutionClass unit) const
 TransferResult
 AraLane::acceptTask(const LaneTask &task)
 {
-    // Validar antes de elegir contexto: la clase sale de la ficha.
+    // Validar antes de elegir contexto. La clase sale de la ficha, salvo
+    // la multiplicación entera, que va a la unidad configurada (3.1-C).
     validateTask(task);
-    const auto unit = operationTraits(task.arithmetic.operation)->execution;
+    const auto unit = laneExecutionUnit(task.arithmetic.operation,
+                                        parameters.integerMultiplyUnit);
     const auto [first, last] = contextRange(unit);
     auto free = std::find_if(contexts.begin() + first,
                              contexts.begin() + last,

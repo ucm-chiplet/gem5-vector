@@ -42,6 +42,7 @@ namespace gem5::vector_engine
 TaskDistributor::TaskDistributor(ClockedObject &owner,
                                  const AddressMapper &mapper,
                                  uint32_t max_tasks, LaneAdmission admission,
+                                 IntegerMultiplyUnit integer_multiply_unit,
                                  LaneSender send_lane,
                                  CompletionSender send_completion)
     : stats(&owner, "distributor", "arithmetic tasks"),
@@ -62,6 +63,7 @@ TaskDistributor::TaskDistributor(ClockedObject &owner,
       sendCompletion(std::move(send_completion)),
       maxTasks(max_tasks),
       admission(admission),
+      integerMultiplyUnit(integer_multiply_unit),
       progressEvent([this] { evaluate(); }, owner.name() + ".task_distributor")
 {
     fatal_if(!sendLane || !sendCompletion,
@@ -130,7 +132,8 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
 {
     DistributionState state;
     state.task = task;
-    state.unit = operationTraits(task.arithmetic.operation)->execution;
+    state.unit =
+        laneExecutionUnit(task.arithmetic.operation, integerMultiplyUnit);
     state.pendingByLane.resize(mapper.geometry().numLanes);
 
     const auto &arithmetic = task.arithmetic;

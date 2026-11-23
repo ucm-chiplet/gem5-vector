@@ -217,7 +217,8 @@ class AraLane
         LaneTask task;
         // Orden de admisión en esta lane; fija la prioridad de inicio.
         uint64_t admission = 0;
-        // Clase de unidad que ejecuta el fragmento, fijada al admitirlo.
+        // Clase de unidad que ejecuta el fragmento, fijada al admitirlo
+        // con laneExecutionUnit y la integerMultiplyUnit de la lane.
         ExecutionClass unit = ExecutionClass::IntegerAlu;
         Phase phase = Phase::Prepare;
         ExecutionBundle bundle;
