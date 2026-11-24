@@ -21,7 +21,7 @@ Documentos relacionados:
 | Evento | Cuándo llega | Garantía |
 | --- | --- | --- |
 | `accepted` | Al entrar el comando en la cola de la VPU | Sin cambios |
-| `addressesChecked` (3.5-A) | Sólo memoria, una vez, entre `accepted` y un `completed` con `Success` | Ya no puede terminar con un fault de traducción. Los accesos pueden seguir en vuelo |
+| `addressesChecked` (3.5-A) | Sólo memoria, una vez, después de `accepted` y antes de todo `completed` con `Success` | Ya no puede terminar con un fault de traducción. Los accesos pueden seguir en vuelo y un error de acceso tardío aún puede dar `MemoryFault` (3.5-C) |
 | `completed` | Al terminar | Con `Success`, `MemoryFault` o `Cancelled` (3.4-B) |
 
 Con `memory_compute_overlap`, la VPU no deja que un comando aritmético o
@@ -41,15 +41,16 @@ que la VPU produzca efectos jóvenes indebidos ante un fault de traducción.
 | N6 | Dejar progresar el trabajo escalar independiente (aritmética, punteros, control de bucle) con comandos vectoriales pendientes, sin enviar comandos por caminos especulativos. Mantener las reglas escalar–vector de CVA6 (M2) | Apartado «Progreso escalar» del plan |
 | N7 | Drain y cambios de configuración (`vsetvli`, CSR vectoriales) con comandos ya retirados y aún en la VPU | El seguimiento pendiente vive más que la instrucción |
 | N8 | Estadísticas: tiempo con capacidad vectorial libre pero sin despacho por la ventana, ocupación del seguimiento y solapamiento escalar/vectorial | O6 |
+| N9 | Si llega un `completed` con `MemoryFault` de una instrucción ya retirada en `addressesChecked` (error de acceso tardío), terminar con `fatal()`; si no se había retirado, tomar el trap como hoy | Contrato de la [3.5-C](<Fase 3.5-C - Errores de acceso tardíos.md>) |
 
 ## Errores de acceso tardíos
 
 Un error de acceso (`isError`) llega con la respuesta del paquete, después
-de `addressesChecked`. Hoy es un `panic` del backend; la 3.5-C lo
-convertirá en un fault preciso cuando nada posterior tenga efectos, y en
-`fatal()` en los demás casos, como Minor con un error escalar
-(`Execute::handleMemResponse`). No hace falta que Minor lo trate como un
-fault de una instrucción ya retirada.
+de `addressesChecked`. Desde la 3.5-C, la VPU lo entrega como fault
+preciso cuando ninguna instrucción posterior tiene efectos ni se ha
+notificado como segura. En los demás casos termina con `fatal()`, como
+Minor con un error escalar (`Execute::handleMemResponse`). La tarea N9
+cubre el caso en que Minor ya hubiera retirado la instrucción que falla.
 
 [plan-35]: <../Plan de evolución - Hitos 2 a 5.md#fase-35-integrar-memoria-chaining-y-faults-precisos>
 [entrega]: <../hito2/Entrega al hito 3 - Contratos y campaña.md>

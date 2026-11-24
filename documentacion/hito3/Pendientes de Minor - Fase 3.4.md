@@ -52,9 +52,11 @@ La retirada al aceptar, el progreso escalar y la memoria solapada con
 aritmética siguen en la 3.5, con los pendientes ya registrados en la
 3.3-B2.
 
-La VPU detiene hoy con un `panic` explícito un error de acceso tardío
-(`isError`) cuando un bloque posterior ya ha llegado a memoria. **Tarea de
-la 3.5:** sustituirlo por la retención o recuperación que se elija allí.
-También habrá que definir cómo lo ve Minor si la instrucción ya se retiró.
+El `panic` ante un error de acceso tardío (`isError`) con un bloque
+posterior ya en memoria se sustituyó en la
+[3.5-C](<Fase 3.5-C - Errores de acceso tardíos.md>): fault preciso
+cuando nada posterior tiene efectos y `fatal()` en otro caso. Cómo lo ve
+Minor si ya retiró la instrucción es la tarea N9 de los
+[pendientes de la 3.5](<Pendientes de Minor - Fase 3.5.md>).
 
 [plan-34]: <../Plan de evolución - Hitos 2 a 5.md#fase-34-varias-instrucciones-de-memoria-en-vuelo>
