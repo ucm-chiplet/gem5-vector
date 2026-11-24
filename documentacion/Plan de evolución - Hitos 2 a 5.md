@@ -741,6 +741,27 @@ memoria detiene con un `panic` explícito un error de acceso tardío
 debe sustituirlo por el mecanismo de retención o recuperación que elija,
 y definir cómo lo ve Minor si la instrucción ya se retiró.
 
+**Decisiones y estado (24 de noviembre de 2026).**
+
+- **Mecanismo:** barrera de seguridad de fault, sin retener versiones
+  jóvenes. Un comando aritmético o una slide no inicia mientras quede
+  memoria anterior sin sus direcciones traducidas sin fault; la memoria
+  posterior sí, porque la traducción va en orden.
+- **Paquetes:**
+  - 3.5-A: memoria y cálculo a la vez, con el evento `addressesChecked`
+    hacia la CPU;
+  - 3.5-B: chaining desde cargas y hacia stores, y WAR/WAW con memoria;
+  - 3.5-C: error de acceso tardío como fault preciso cuando nada posterior
+    tiene efectos, y `fatal()` en los demás casos.
+- **Capacidades:** `memory_compute_overlap` queda desactivado por defecto
+  hasta el final de la fase 3.
+- **Minor:** no se modifica. Sus tareas están en
+  [Pendientes de Minor - Fase 3.5](<hito3/Pendientes de Minor - Fase 3.5.md>).
+
+La [3.5-A](<hito3/Fase 3.5-A - Memoria y cálculo a la vez.md>) está
+implementada y compilada; su convivencia de memoria y cálculo espera a
+las tareas de Minor.
+
 La política de arbitraje del VRF de 3.3 se amplía a los peticionarios de la
 VLSU. Con memoria y cálculo solapados, las escrituras de cargas y las
 lecturas de stores compiten con la ALU en los mismos bancos. En Ara estas
