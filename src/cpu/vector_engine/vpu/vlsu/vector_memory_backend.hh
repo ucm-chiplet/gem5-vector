@@ -39,11 +39,14 @@ namespace gem5::vector_engine
  *   ni envía: al emitir la respuesta Fault se cierran como Cancelled. La
  *   VLSU entrega los bloques en orden de programa, así que los cancelados
  *   son exactamente los posteriores al elemento que falla.
- * - Un error de acceso llega con la respuesta del paquete. Si para entonces
- *   una transacción más joven ya envió algún paquete, su efecto no se puede
- *   deshacer: es un panic explícito hasta que la fase 3.5 defina retención
- *   o recuperación. Sin transacciones jóvenes enviadas, se trata como un
- *   fault preciso. En SE con SimpleMemory no se producen.
+ * - Un error de acceso llega con la respuesta del paquete (fase 3.5-C). Es
+ *   un fault preciso si ninguna instrucción posterior ha llegado a memoria
+ *   y no hay otro fault pendiente; los bloques posteriores de la misma
+ *   instrucción ya enviados se dejan terminar y responden antes que el
+ *   fault (RVV permite que la instrucción que falla haya actualizado
+ *   elementos posteriores a vstart). En otro caso la simulación termina
+ *   con fatal(), como Minor ante un error escalar. En SE con SimpleMemory
+ *   no se producen.
  * - Los fragmentos de una transacción se envían de uno en uno; varias
  *   transacciones pueden tener su paquete en vuelo a la vez.
  *
@@ -216,7 +219,7 @@ class VectorMemoryBackend
         std::optional<FaultInfo> fault;
         // Más joven que una transacción con fault: se cierra sin efectos.
         bool cancelled = false;
-        // Algún paquete suyo llegó a enviarse (para errores imprecisos).
+        // Algún paquete suyo llegó a enviarse (errores de acceso, 3.5-C).
         bool sentAny = false;
         // Paquete de esta transacción enviado y sin respuesta.
         bool packetInFlight = false;
@@ -291,6 +294,14 @@ class VectorMemoryBackend
     // Cuenta los fragmentos que esperan por orden en este evento.
     void recordOrderWaits();
     static bool finished(const TransactionState &transaction);
+    // Terminada y, si tiene fault, sin bloques posteriores de su
+    // instrucción ya enviados pendientes de responder (fase 3.5-C).
+    bool responseReady(const TransactionState &transaction) const;
+    bool youngerSentPending(const TransactionState &transaction) const;
+    // fatal() si el error de acceso de found no puede ser preciso.
+    void checkPreciseAccessError(
+        std::deque<std::unique_ptr<TransactionState>>::iterator found,
+        const FragmentState &fragment);
     bool hasReadyWork() const;
     void evaluate();
     void startTranslation(TransactionState &transaction);

@@ -148,11 +148,14 @@ class CpuCompletionEndpoint
      * Fase 3.5-A: todas las direcciones activas de un comando de memoria se
      * han traducido sin fault, así que ya no puede terminar con un fault de
      * traducción. Llega como mucho una vez, después de accepted y antes de
-     * un completed con Success, y nunca para un comando que termina con
-     * fault o cancelado. Es el punto en que CVA6 con Ara puede retirar la
-     * memoria (decisión del 13 de noviembre de 2026). No es la finalización:
-     * los accesos pueden seguir en vuelo. Un error de acceso posterior
-     * (isError) es un límite del modelo, no un fault arquitectónico.
+     * su completed; todo completed con Success va precedido de él, y un
+     * comando cancelado no lo recibe. Es el punto en que CVA6 con Ara puede
+     * retirar la memoria (decisión del 13 de noviembre de 2026). No es la
+     * finalización: los accesos pueden seguir en vuelo.
+     * Excepción (fase 3.5-C): un error de acceso de memoria (isError)
+     * llega después y puede terminar el comando con MemoryFault. La VPU
+     * sólo lo entrega si ningún comando posterior tiene efectos; si la CPU
+     * ya hubiera retirado la instrucción, debe tratarlo como fatal().
      * Por defecto no hace nada: MinorCPU no lo usa todavía.
      */
     virtual void

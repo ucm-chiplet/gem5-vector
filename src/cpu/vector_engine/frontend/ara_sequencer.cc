@@ -629,6 +629,34 @@ AraSequencer::notifyAddressChecks()
     }
 }
 
+void
+AraSequencer::checkPreciseFault(std::size_t index) const
+{
+    // RVV 1.0 (edición 20240411, «Precise vector traps»): ninguna
+    // instrucción posterior puede haber modificado el estado. Con la
+    // barrera de seguridad sólo un error de acceso (isError) llega aquí con
+    // posteriores en esta situación; un fault de traducción nunca.
+    const auto &faulted = active[index];
+    const auto address = faulted.completion->fault->address.value_or(0);
+    fatal_if(faulted.youngerFinished,
+             "Vector memory fault at %#x after a younger vector command "
+             "completed: imprecise, not supported",
+             address);
+    for (std::size_t i = index + 1; i < active.size(); ++i) {
+        const auto &younger = active[i];
+        if (younger.cancelled) {
+            continue;
+        }
+        // Lo que no es memoria pudo escribir el VRF; una memoria con sus
+        // direcciones comprobadas pudo ser retirada por la CPU.
+        fatal_if(!isMemory(younger.command) || younger.addressesChecked,
+                 "Vector memory fault at %#x after a younger vector command "
+                 "had effects or was reported safe: imprecise, not "
+                 "supported",
+                 address);
+    }
+}
+
 bool
 AraSequencer::sendPendingTasks()
 {
@@ -885,6 +913,9 @@ AraSequencer::finish(std::size_t index)
 
     bool fault = false;
     if (state.completion->status == UnitCompletionStatus::MemoryFault) {
+        // Antes de notificar: un fault que ya no puede ser preciso termina
+        // la simulación en lugar de llegar a la CPU.
+        checkPreciseFault(index);
         completion.status = CompletionStatus::MemoryFault;
         completion.fault = state.completion->fault;
         completion.finalVstart = *completion.fault->elementIndex;
@@ -917,6 +948,13 @@ AraSequencer::finish(std::size_t index)
     queue.release(completion.command);
 
     noteOccupancyChange();
+    // Un comando que termina con efectos impide que un fault posterior de
+    // los anteriores aún activos sea preciso (fase 3.5-C).
+    if (completion.status != CompletionStatus::Cancelled) {
+        for (std::size_t i = 0; i < index; ++i) {
+            active[i].youngerFinished = true;
+        }
+    }
     // Tras un fault, nada posterior puede tener efectos (fase 3.4-B). Se
     // marca antes de eliminar la entrada: los índices siguen siendo válidos.
     if (fault) {

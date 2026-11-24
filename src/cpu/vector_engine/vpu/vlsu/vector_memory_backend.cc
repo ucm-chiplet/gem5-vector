@@ -337,10 +337,22 @@ VectorMemoryBackend::nextToSend() const
     }
     // En orden: la transacción más antigua con su siguiente fragmento
     // listo y con permiso de orden (fase 3.4-C). Nada más joven que un
-    // fault o una cancelación se envía.
+    // fault o una cancelación se envía, salvo un bloque de la misma
+    // instrucción que ya envió algún paquete: tras un error de acceso
+    // (fase 3.5-C) debe terminar antes de responder el fault.
+    std::optional<CommandKey> faulted;
     for (const auto &transaction : transactions) {
-        if (transaction->fault || transaction->cancelled) {
+        if (transaction->cancelled) {
             return nullptr;
+        }
+        if (faulted) {
+            if (transaction->fault || !transaction->sentAny ||
+                transaction->request.taskKey.command != *faulted) {
+                continue;
+            }
+        } else if (transaction->fault) {
+            faulted = transaction->request.taskKey.command;
+            continue;
         }
         const auto *fragment = sendable(*transaction);
         if (fragment && !overlapsOlder(*transaction, *fragment)) {
@@ -379,10 +391,11 @@ VectorMemoryBackend::overlapsOlder(const TransactionState &transaction,
         if (older.get() == &transaction) {
             return false;
         }
-        // Dos cargas no se ordenan entre sí. Una cancelada no envía nada.
+        // Dos cargas no se ordenan entre sí. Una cancelada no envía nada,
+        // y una con fault ya no enviará ninguno de sus fragmentos.
         const bool older_store =
             older->request.direction == MemoryDirection::Store;
-        if (older->cancelled || (!store && !older_store)) {
+        if (older->cancelled || older->fault || (!store && !older_store)) {
             continue;
         }
         // Pendiente es todo fragmento sin respuesta: listo, rechazado por
@@ -447,7 +460,7 @@ VectorMemoryBackend::hasReadyWork() const
     // paquete rechazado sólo se desbloquea con recvReqRetry; no se sondea
     // memoria cada ciclo.
     for (const auto &transaction : transactions) {
-        if (finished(*transaction)) {
+        if (responseReady(*transaction)) {
             return true;
         }
     }
@@ -683,15 +696,7 @@ VectorMemoryBackend::recvTimingResp(PacketPtr packet)
     --packetsInFlight;
     if (packet->isError()) {
         ++accessFaults;
-        // Un bloque más joven que ya llegó a memoria no se puede deshacer:
-        // sin la retención de la fase 3.5 el fault sería impreciso. Es un
-        // límite explícito del modelo (fase 3.4), no un efecto silencioso.
-        for (auto younger = std::next(found); younger != transactions.end();
-             ++younger) {
-            panic_if((*younger)->sentAny,
-                     "Imprecise vector memory access error: a younger "
-                     "block already reached memory (pending phase 3.5)");
-        }
+        checkPreciseAccessError(found, fragment);
         // Un error del puerto se convierte en un fault del objetivo. Los de
         // traducción ya llegan como Fault directamente desde la MMU.
         const Fault fault = accessFault(fragment.request->getVaddr(),
@@ -749,7 +754,9 @@ VectorMemoryBackend::respondFinished()
     // orden, y responder después: un callback puede aceptar otra petición
     // sin invalidar este recorrido. Al responder un fault, todo lo más
     // joven queda cancelado: o aún no ha traducido, o está traducido sin
-    // enviar (un envío joven habría sido un panic de error impreciso).
+    // enviar. Los bloques de su instrucción ya enviados respondieron antes
+    // (responseReady) y un envío de otra instrucción habría sido fatal
+    // (checkPreciseAccessError).
     std::vector<std::unique_ptr<TransactionState>> done;
     bool cancel_younger = false;
     for (auto it = transactions.begin(); it != transactions.end();) {
@@ -760,7 +767,7 @@ VectorMemoryBackend::respondFinished()
             transaction.cancelled = true;
             discardRetry(transaction);
         }
-        if (!finished(transaction)) {
+        if (!responseReady(transaction)) {
             ++it;
             continue;
         }
@@ -772,6 +779,74 @@ VectorMemoryBackend::respondFinished()
     }
     for (auto &transaction : done) {
         respond(*transaction);
+    }
+}
+
+bool
+VectorMemoryBackend::youngerSentPending(
+    const TransactionState &transaction) const
+{
+    // Bloques posteriores de la misma instrucción que ya enviaron algún
+    // paquete: siguen en la cola hasta responder.
+    bool younger = false;
+    for (const auto &other : transactions) {
+        if (other.get() == &transaction) {
+            younger = true;
+            continue;
+        }
+        if (younger && other->sentAny &&
+            other->request.taskKey.command ==
+                transaction.request.taskKey.command) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+VectorMemoryBackend::responseReady(const TransactionState &transaction) const
+{
+    if (!finished(transaction)) {
+        return false;
+    }
+    // Fase 3.5-C: el fault espera a que respondan los bloques posteriores
+    // de su instrucción ya enviados. Así la VLSU recibe sus datos o su
+    // StoreAck antes del fault y no los confunde con bloques cancelados.
+    return !transaction.fault || !youngerSentPending(transaction);
+}
+
+void
+VectorMemoryBackend::checkPreciseAccessError(
+    std::deque<std::unique_ptr<TransactionState>>::iterator found,
+    const FragmentState &fragment)
+{
+    // RVV 1.0 (edición 20240411, «Precise vector traps») exige que ninguna
+    // instrucción posterior haya modificado el estado; sólo la propia
+    // puede haber actualizado elementos posteriores a vstart. Un error de
+    // acceso llega con la respuesta del paquete, cuando lo posterior quizá
+    // ya escribió memoria. Si no se puede entregar como fault preciso, la
+    // simulación termina con fatal(), como hace Minor con un error escalar.
+    // El sequencer comprueba además los comandos posteriores que ya
+    // escribieron el VRF o se notificaron a la CPU.
+    const auto &transaction = **found;
+    const auto command = transaction.request.taskKey.command;
+    const Addr address = fragment.request->getVaddr();
+    for (const auto &other : transactions) {
+        // Dos faults en vuelo: el posterior pudo responderse antes.
+        fatal_if(other.get() != &transaction && other->fault,
+                 "Vector memory access error at %#x while another vector "
+                 "memory fault is pending: imprecise, not supported",
+                 address);
+    }
+    for (auto younger = std::next(found); younger != transactions.end();
+         ++younger) {
+        // Un bloque de la misma instrucción ya enviado está permitido: se
+        // deja terminar antes de responder el fault (responseReady).
+        fatal_if((*younger)->sentAny &&
+                     (*younger)->request.taskKey.command != command,
+                 "Vector memory access error at %#x after a younger vector "
+                 "instruction reached memory: imprecise, not supported",
+                 address);
     }
 }
 

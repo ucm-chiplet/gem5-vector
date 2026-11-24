@@ -1072,8 +1072,14 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                          !response.fault->elementIndex ||
                          *response.fault->elementIndex !=
                              request.elements.firstElement ||
-                         state->fault || state->cancelled,
-                     "Incomplete, mismatched or second memory fault");
+                         state->cancelled,
+                     "Incomplete or mismatched memory fault");
+            // Un error de acceso de un bloque anterior que llega después del
+            // fault de uno posterior no puede ser preciso (fase 3.5-C).
+            fatal_if(state->fault.has_value(),
+                     "Vector memory fault at %#x after a younger fault of "
+                     "the same instruction: imprecise, not supported",
+                     *response.fault->address);
             panic_if(*response.fault->address > addressMask ||
                          ((*response.fault->address - request.virtualAddress) &
                           addressMask) >= request.size,
@@ -1104,17 +1110,24 @@ AraVLSU::cancelAfterFault(TaskState &faulted)
     // Los predicados guardados ya no se usan; los que falten se descartarán
     // al llegar.
     faulted.predicates.clear();
-    // Los bloques posteriores al que falló no producen efectos. Los que el
-    // backend ya aceptó volverán como Cancelled; los demás se eliminan aquí
-    // en cuanto no tengan lecturas del VRF pendientes. Un bloque anterior
-    // no puede ser posterior en elementos: se entregan en orden.
+    // Los bloques posteriores al que falló no producen más efectos. Los
+    // que el backend ya aceptó volverán como Cancelled; los demás se
+    // eliminan aquí en cuanto no tengan lecturas del VRF pendientes. Un
+    // bloque anterior no puede ser posterior en elementos: se entregan en
+    // orden. Tras un error de acceso (fase 3.5-C), los posteriores que ya
+    // llegaron a memoria respondieron antes que el fault y terminan: RVV
+    // permite que la instrucción que falla actualice elementos posteriores
+    // a vstart si reejecutarla desde vstart los sobrescribe.
     bool after = false;
     for (auto &block : faulted.blocks) {
         if (block.phase == Phase::Faulted) {
             after = true;
             continue;
         }
-        if (after) {
+        const bool has_effects = block.phase == Phase::PublishWrites ||
+                                 block.phase == Phase::ScatterWrites ||
+                                 block.phase == Phase::NextBlock;
+        if (after && !has_effects) {
             cancelBlock(block);
         }
     }

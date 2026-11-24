@@ -90,6 +90,10 @@ struct ActiveCommandState
     bool checkNotified = false;
     Tick startedAt = 0;
 
+    // Fase 3.5-C: un comando posterior terminó (con Success o con fault)
+    // mientras éste seguía activo. Un fault de éste ya no sería preciso.
+    bool youngerFinished = false;
+
     // Todas las finalizaciones esperadas han llegado.
     bool
     completed() const
@@ -152,6 +156,15 @@ namespace gem5::vector_engine
  * aritmético o una slide escribe el VRF ninguna memoria anterior puede
  * tener ya un fault de traducción: sus efectos son seguros sin retener
  * versiones jóvenes (decisión de la fase 3.5, como CVA6 con Ara).
+ *
+ * Error de acceso tardío (fase 3.5-C). Un fault de traducción nunca deja
+ * detrás comandos con efectos (barrera de seguridad), pero un error de
+ * acceso llega después de comprobar las direcciones. Antes de cancelar,
+ * finish() termina la simulación con fatal() si algún comando posterior
+ * ya tiene efectos o la CPU pudo retirarlo: uno que no es memoria activo,
+ * una memoria con sus direcciones comprobadas o uno que ya terminó. El
+ * backend comprueba aparte los bloques de instrucciones posteriores que
+ * ya llegaron a memoria.
  *
  * Fault de memoria (fase 3.4-B). Al cerrar un comando con MemoryFault, los
  * posteriores no deben tener efectos: Minor los descartará al tomar el
@@ -352,6 +365,8 @@ class AraSequencer
     void startCancelled(const VectorCommand &command);
     // Cancela los posteriores a active[index], que acaba de fallar.
     void cancelYounger(std::size_t index);
+    // fatal() si el fault de active[index] no puede ser preciso (3.5-C).
+    void checkPreciseFault(std::size_t index) const;
     // Notifica a la CPU, en orden de inicio, las comprobaciones recibidas.
     void notifyAddressChecks();
     bool sendPendingTasks();
