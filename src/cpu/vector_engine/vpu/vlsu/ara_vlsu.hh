@@ -41,14 +41,21 @@ namespace gem5::vector_engine
  * planMemoryBlock() a partir de las fronteras de línea y página que
  * proporciona el backend.
  *
- * Varias instrucciones (fase 3.4-B). Acepta hasta taskEntries tareas de
- * carga. Sus bloques se planifican en orden de programa, como en el addrgen
- * de Ara: la tarea más antigua con elementos pendientes forma los suyos y
- * las siguientes esperan; la capacidad de bloques es común. Los bloques de
- * tareas distintas pueden estar en vuelo a la vez y las tareas pueden
- * terminar en otro orden: una carga joven sólo traduce cuando las
- * anteriores ya no pueden fallar por traducción. Los stores conviven con
- * otras tareas desde la fase 3.4-C.
+ * Varias instrucciones (fases 3.4-B y 3.4-C). Acepta hasta taskEntries
+ * tareas de carga o store. Sus bloques se planifican en orden de programa,
+ * como en el addrgen de Ara: la tarea más antigua con elementos pendientes
+ * forma los suyos y las siguientes esperan; la capacidad de bloques es
+ * común. Los bloques de tareas distintas pueden estar en vuelo a la vez y
+ * las tareas pueden terminar en otro orden: un bloque joven sólo traduce
+ * cuando los anteriores ya no pueden fallar por traducción.
+ *
+ * Stores (fase 3.4-C): datos separados del permiso para escribir. Un
+ * bloque de store reúne sus bytes del VRF en cuanto se planifica y se
+ * entrega al backend con ellos; el backend decide cuándo puede producir
+ * su efecto. Lo envía a memoria sólo cuando ningún acceso anterior aún
+ * pendiente se solapa con él en direcciones físicas (load→store,
+ * store→load y store→store; véase VectorMemoryBackend). Esta VLSU no
+ * compara direcciones: las virtuales no bastan para probar independencia.
  *
  * Faults. Si un bloque informa Fault, no se planifica ninguno más; los
  * anteriores terminan, los posteriores ya entregados vuelven Cancelled

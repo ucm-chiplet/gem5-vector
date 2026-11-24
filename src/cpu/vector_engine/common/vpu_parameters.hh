@@ -299,8 +299,9 @@ struct VlsuParameters
     // enmascarada (fase 3.2-C). VectorEngine resuelve el cero al mínimo
     // que garantiza progreso: las palabras que puede abarcar un bloque.
     uint32_t predicateEntries = 0;
-    // Instrucciones de memoria aceptadas a la vez (fase 3.4-B). Sus bloques
-    // se planifican en orden de programa y comparten activeBlocks.
+    // Instrucciones de memoria, cargas o stores, aceptadas a la vez (fases
+    // 3.4-B y 3.4-C). Sus bloques se planifican en orden de programa y
+    // comparten activeBlocks.
     uint32_t taskEntries = 1;
 };
 

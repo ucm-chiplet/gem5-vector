@@ -185,9 +185,10 @@ class VlsuConfiguration:
     active_blocks son los bloques de una tarea en vuelo a la vez, desde su
     planificación hasta su cierre (fase 3.4-A); cada uno reserva su buffer
     de max_block_bytes. Con 1 se conserva el recorrido del hito 2.
-    task_entries son instrucciones de memoria aceptadas a la vez (fase
-    3.4-B); sus bloques se planifican en orden de programa y comparten
-    active_blocks. En 3.4-B sólo conviven cargas.
+    task_entries son instrucciones de memoria, cargas o stores, aceptadas
+    a la vez (fases 3.4-B y 3.4-C); sus bloques se planifican en orden de
+    programa y comparten active_blocks. El backend ordena los accesos que
+    se solapan en direcciones físicas cuando uno de ellos es un store.
     """
 
     max_block_bytes: int = 64

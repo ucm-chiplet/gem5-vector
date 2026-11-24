@@ -154,13 +154,6 @@ AraSequencer::isMemory(const VectorCommand &command)
 }
 
 bool
-AraSequencer::isStore(const VectorCommand &command)
-{
-    const auto *memory = std::get_if<MemoryCommand>(&command.payload);
-    return memory && memory->direction == MemoryDirection::Store;
-}
-
-bool
 AraSequencer::isChainable(const VectorCommand &command)
 {
     return std::holds_alternative<ArithmeticCommand>(command.payload);
@@ -320,20 +313,17 @@ AraSequencer::blockersFor(const VectorCommand &command) const
 
     // La memoria actúa como barrera frente a lo que no es memoria (diseño,
     // sección 7.1): una carga o un store no se solapa con aritmética ni con
-    // slides; eso pertenece a la fase 3.5. Desde la 3.4-B varias cargas
-    // pueden estar activas a la vez: la VLSU las ordena y limita. Un store
-    // sigue empezando solo y nada empieza a su lado hasta la 3.4-C.
+    // slides; eso pertenece a la fase 3.5. Varias instrucciones de memoria,
+    // cargas (3.4-B) o stores (3.4-C), pueden estar activas a la vez: la
+    // VLSU limita cuántas acepta y el backend ordena sus accesos que se
+    // solapan en memoria. Las dependencias de registros entre ellas siguen
+    // en el scoreboard.
     // Un comando con vstart != 0 reanuda una instrucción interrumpida y se
     // ejecuta aislado (sección 7). Las reglas se aplican en los dos
     // sentidos: al comando que quiere iniciar y a los ya activos.
     const bool memory = isMemory(command);
     for (const auto &state : active) {
-        const bool active_memory = isMemory(state.command);
-        const bool both_loads = memory && active_memory && !isStore(command) &&
-                                !isStore(state.command);
-        const bool mixed = memory != active_memory;
-        const bool any_memory = memory || active_memory;
-        if (mixed || (any_memory && !both_loads)) {
+        if (memory != isMemory(state.command)) {
             blockers.memoryBarrier = true;
         }
         if (state.command.config.vstart != 0) {

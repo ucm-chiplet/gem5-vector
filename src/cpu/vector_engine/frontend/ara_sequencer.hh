@@ -105,8 +105,8 @@ namespace gem5::vector_engine
  *
  * - capacidad: hay menos de max_active_commands activos;
  * - barrera de memoria: la memoria no convive con aritmética ni slides.
- *   Desde la fase 3.4-B varias cargas pueden estar activas a la vez (la
- *   VLSU limita cuántas acepta); un store sigue empezando solo hasta 3.4-C;
+ *   Varias instrucciones de memoria, cargas (fase 3.4-B) o stores
+ *   (3.4-C), pueden estar activas a la vez; la VLSU limita cuántas acepta;
  * - aislamiento: un comando con vstart != 0 se ejecuta solo;
  * - dependencias: VectorScoreboard no detecta RAW, WAR ni WAW con los
  *   comandos activos (todos anteriores, porque el inicio es en orden).
@@ -313,7 +313,6 @@ class AraSequencer
     void startCancelled(const VectorCommand &command);
     // Cancela los posteriores a active[index], que acaba de fallar.
     void cancelYounger(std::size_t index);
-    static bool isStore(const VectorCommand &command);
     bool sendPendingTasks();
     bool finishCompleted();
     void finish(std::size_t index);

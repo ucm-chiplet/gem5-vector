@@ -177,12 +177,10 @@ AraVLSU::acceptTask(const MemoryTask &task)
     for (const auto &state : tasks) {
         panic_if(state.task.task.key == task.task.key,
                  "Duplicate memory task in the VLSU");
-        // Hasta la fase 3.4-C sólo conviven cargas: el orden de un store
-        // frente a otros accesos aún no se comprueba entre instrucciones.
-        panic_if(state.task.memory.direction != MemoryDirection::Load ||
-                     task.memory.direction != MemoryDirection::Load,
-                 "Concurrent memory tasks must be loads until phase 3.4-C");
     }
+    // Cargas y stores conviven (fase 3.4-C). El orden entre sus accesos
+    // que se solapan en memoria lo impone el backend con las direcciones
+    // físicas; las dependencias de registros, el scoreboard del sequencer.
     // Las fronteras pertenecen al contexto y no cambian durante la tarea:
     // se consultan una vez, antes de formar el primer bloque.
     const auto boundaries = queryBoundaries(task.task.key.command.contextId);

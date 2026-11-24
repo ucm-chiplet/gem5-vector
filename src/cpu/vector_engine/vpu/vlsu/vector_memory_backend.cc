@@ -108,6 +108,12 @@ VectorMemoryBackend::VectorMemoryBackend(
       peakTransactions(&stats, "peakTransactions",
                        statistics::units::Count::get(),
                        "Most logical requests accepted at once"),
+      orderWaits(&stats, "orderWaits", statistics::units::Count::get(),
+                 "Translated fragments held because an older pending "
+                 "access overlaps them and one of both is a store"),
+      orderWaitTicks(&stats, "orderWaitTicks", statistics::units::Tick::get(),
+                     "Ticks fragments waited for older overlapping "
+                     "accesses, from the first evaluation that held them"),
       owner(owner),
       parameters(parameters),
       resolveContext(std::move(resolve_context)),
@@ -327,23 +333,95 @@ VectorMemoryBackend::nextToSend() const
         return nullptr;
     }
     // En orden: la transacción más antigua con su siguiente fragmento
-    // listo. Una transacción sólo envía cuando todos sus fragmentos están
-    // traducidos, y nada más joven que un fault o una cancelación.
+    // listo y con permiso de orden (fase 3.4-C). Nada más joven que un
+    // fault o una cancelación se envía.
     for (const auto &transaction : transactions) {
         if (transaction->fault || transaction->cancelled) {
             return nullptr;
         }
-        const auto &fragments = transaction->fragments;
-        if (transaction->packetInFlight || transaction->pendingTranslations ||
-            transaction->nextTranslation != fragments.size() ||
-            transaction->nextFragment == fragments.size()) {
-            continue;
-        }
-        if (fragments[transaction->nextFragment]->phase == Phase::Ready) {
+        const auto *fragment = sendable(*transaction);
+        if (fragment && !overlapsOlder(*transaction, *fragment)) {
             return transaction.get();
         }
     }
     return nullptr;
+}
+
+VectorMemoryBackend::FragmentState *
+VectorMemoryBackend::sendable(const TransactionState &transaction)
+{
+    // Una transacción sólo envía cuando todos sus fragmentos están
+    // traducidos, y de uno en uno.
+    const auto &fragments = transaction.fragments;
+    if (transaction.packetInFlight || transaction.pendingTranslations ||
+        transaction.nextTranslation != fragments.size() ||
+        transaction.nextFragment == fragments.size()) {
+        return nullptr;
+    }
+    auto *fragment = fragments[transaction.nextFragment].get();
+    if (fragment->phase != Phase::Ready) {
+        return nullptr;
+    }
+    return fragment;
+}
+
+bool
+VectorMemoryBackend::overlapsOlder(const TransactionState &transaction,
+                                   const FragmentState &fragment) const
+{
+    const bool store = transaction.request.direction == MemoryDirection::Store;
+    const Addr first = fragment.request->getPaddr();
+    const Addr end = first + fragment.request->getSize();
+    for (const auto &older : transactions) {
+        if (older.get() == &transaction) {
+            return false;
+        }
+        // Dos cargas no se ordenan entre sí. Una cancelada no envía nada.
+        const bool older_store =
+            older->request.direction == MemoryDirection::Store;
+        if (older->cancelled || (!store && !older_store)) {
+            continue;
+        }
+        // Pendiente es todo fragmento sin respuesta: listo, rechazado por
+        // el puerto o en vuelo. Los anteriores ya están traducidos, porque
+        // la traducción va en orden y éste lo está.
+        for (const auto &other : older->fragments) {
+            if (other->phase == Phase::Complete) {
+                continue;
+            }
+            panic_if(other->phase == Phase::PendingTranslation ||
+                         other->phase == Phase::Translating ||
+                         other->phase == Phase::Failed,
+                     "Older vector memory fragment not translated");
+            const Addr other_first = other->request->getPaddr();
+            const Addr other_end = other_first + other->request->getSize();
+            if (first < other_end && other_first < end) {
+                return true;
+            }
+        }
+    }
+    panic("Vector memory fragment outside its transaction list");
+}
+
+void
+VectorMemoryBackend::recordOrderWaits()
+{
+    // Sólo estadística (O6): un fragmento listo que no sale por solape con
+    // un acceso anterior pendiente. Se cuenta una vez por fragmento y la
+    // espera se mide desde la primera evaluación que lo retiene.
+    for (const auto &transaction : transactions) {
+        if (transaction->fault || transaction->cancelled) {
+            return;
+        }
+        auto *fragment = sendable(*transaction);
+        if (!fragment || fragment->orderWaited ||
+            !overlapsOlder(*transaction, *fragment)) {
+            continue;
+        }
+        fragment->orderWaited = true;
+        fragment->orderWaitSince = curTick();
+        ++orderWaits;
+    }
 }
 
 bool
@@ -397,6 +475,7 @@ VectorMemoryBackend::evaluate()
     if (sender && sender != translated) {
         sendFragment(*sender, *sender->fragments[sender->nextFragment]);
     }
+    recordOrderWaits();
     wakeup();
 }
 
@@ -504,6 +583,11 @@ VectorMemoryBackend::sendFragment(TransactionState &transaction,
     // su fase permite saber si el callback ya completó la operación.
     PacketPtr packet = fragment.retryPacket;
     fragment.retryPacket = nullptr;
+    if (fragment.orderWaitSince) {
+        // Ya tiene permiso de orden: termina su espera por solape.
+        orderWaitTicks += curTick() - *fragment.orderWaitSince;
+        fragment.orderWaitSince.reset();
+    }
     if (retryFragment == &fragment) {
         retryFragment = nullptr;
     }

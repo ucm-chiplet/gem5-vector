@@ -45,9 +45,30 @@ namespace gem5::vector_engine
  *   o recuperación. Sin transacciones jóvenes enviadas, se trata como un
  *   fault preciso. En SE con SimpleMemory no se producen.
  * - Los fragmentos de una transacción se envían de uno en uno; varias
- *   transacciones pueden tener su paquete en vuelo a la vez. Bloques de
- *   una misma instrucción son disjuntos; el orden entre instrucciones con
- *   stores pertenece a la fase 3.4-C.
+ *   transacciones pueden tener su paquete en vuelo a la vez.
+ *
+ * Orden de memoria entre bloques (fase 3.4-C). Un fragmento traducido sólo
+ * se envía si ningún fragmento de una transacción anterior, todavía sin
+ * respuesta, se solapa con él en direcciones físicas cuando al menos uno
+ * de los dos es un store. Cubre load→store, store→load y store→store; dos
+ * cargas no se comparan. Así se cumple que «vector memory instructions
+ * appear to execute in program order on the local hart» (RVV 1.0,
+ * edición 20240411, «Vector Memory Consistency Model»). Entre harts se
+ * sigue RVWMO; este modelo, sin reordenar accesos solapados, es más
+ * estricto. No hay especulación: se espera si no se puede probar
+ * independencia.
+ *
+ * - Se comparan direcciones físicas, porque dos virtuales distintas pueden
+ *   referirse a los mismos bytes. Al traducirse en orden, cuando un
+ *   fragmento joven está traducido todos los anteriores ya lo están.
+ * - Se compara el rango completo del fragmento, sin mirar el byte enable
+ *   de la predicación: es conservador y nunca adelanta un acceso.
+ * - La espera es de envío, no de traducción ni de datos: un store ya tiene
+ *   sus bytes del VRF al llegar aquí (datos disponibles) y sólo le falta
+ *   este permiso para producir su efecto externo.
+ * - Un fragmento retenido no bloquea a las transacciones posteriores que
+ *   no se solapan con nada anterior pendiente; éstas lo comparan también
+ *   a él, así que tampoco lo adelantan si comparten bytes.
  *
  * El propietario conecta getPort(), resuelve ContextID a ThreadContext y
  * proporciona la función que construye los faults de acceso del objetivo.
@@ -155,6 +176,10 @@ class VectorMemoryBackend
         // Propiedad local mientras el puerto no lo acepte; nullptr en vuelo.
         PacketPtr retryPacket = nullptr;
         Fault fault = NoFault;
+        // Ya esperó alguna vez por solape con un acceso anterior (3.4-C);
+        // orderWaitSince marca el inicio de la espera aún sin enviar.
+        bool orderWaited = false;
+        std::optional<Tick> orderWaitSince;
 
         FragmentState(VectorMemoryBackend &backend, std::size_t index,
                       uint32_t offset, RequestPtr request);
@@ -215,6 +240,8 @@ class VectorMemoryBackend
     statistics::Scalar cancelledRequests;
     statistics::Scalar peakPacketsInFlight;
     statistics::Scalar peakTransactions;
+    statistics::Scalar orderWaits;
+    statistics::Scalar orderWaitTicks;
     ClockedObject &owner;
     const MemoryBackendParameters &parameters;
     Addr addressMask;
@@ -242,6 +269,15 @@ class VectorMemoryBackend
     TransactionState *nextToTranslate() const;
     // Transacción cuyo siguiente fragmento puede enviarse, en orden.
     TransactionState *nextToSend() const;
+    // Siguiente fragmento de la transacción, traducido y sin paquete en
+    // vuelo, si lo tiene; no mira capacidad, reintentos ni orden.
+    static FragmentState *sendable(const TransactionState &transaction);
+    // Algún fragmento anterior sin respuesta comparte bytes físicos con
+    // éste y uno de los dos es un store (fase 3.4-C).
+    bool overlapsOlder(const TransactionState &transaction,
+                       const FragmentState &fragment) const;
+    // Cuenta los fragmentos que esperan por orden en este evento.
+    void recordOrderWaits();
     static bool finished(const TransactionState &transaction);
     bool hasReadyWork() const;
     void evaluate();
