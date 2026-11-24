@@ -758,9 +758,10 @@ y definir cómo lo ve Minor si la instrucción ya se retiró.
 - **Minor:** no se modifica. Sus tareas están en
   [Pendientes de Minor - Fase 3.5](<hito3/Pendientes de Minor - Fase 3.5.md>).
 
-La [3.5-A](<hito3/Fase 3.5-A - Memoria y cálculo a la vez.md>) está
-implementada y compilada; su convivencia de memoria y cálculo espera a
-las tareas de Minor.
+La [3.5-A](<hito3/Fase 3.5-A - Memoria y cálculo a la vez.md>) y la
+[3.5-B](<hito3/Fase 3.5-B - Chaining y WAR-WAW con memoria.md>) están
+implementadas y compiladas; la convivencia y el chaining de memoria y
+cálculo esperan a las tareas de Minor.
 
 La política de arbitraje del VRF de 3.3 se amplía a los peticionarios de la
 VLSU. Con memoria y cálculo solapados, las escrituras de cargas y las
