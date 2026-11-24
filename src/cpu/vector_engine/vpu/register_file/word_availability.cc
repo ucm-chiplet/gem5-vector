@@ -49,6 +49,19 @@ WordAvailability::maskOf(const MappedVrfFragment &word) const
     return mask;
 }
 
+WordAvailability::WordMask
+WordAvailability::rangeMaskOf(const MappedVrfFragment &word)
+{
+    const auto size = word.originalRange.size;
+    panic_if(size == 0 || word.byteOffsetInWord + size >
+                              std::numeric_limits<WordMask>::digits,
+             "Word availability received a malformed word range");
+    WordMask mask = size == std::numeric_limits<WordMask>::digits
+                        ? ~WordMask{0}
+                        : (WordMask{1} << size) - 1;
+    return mask << word.byteOffsetInWord;
+}
+
 std::vector<WordAvailability::CommandState>::iterator
 WordAvailability::find(CommandKey command)
 {
@@ -79,7 +92,7 @@ WordAvailability::open(CommandKey command)
 {
     panic_if(!command.valid() || find(command) != commands.end(),
              "Invalid or duplicate word availability registration");
-    commands.push_back(CommandState{command, {}, {}, {}});
+    commands.push_back(CommandState{command, {}, {}, {}, {}});
 }
 
 void
@@ -130,11 +143,55 @@ WordAvailability::expectMaskRead(CommandKey command,
 }
 
 void
-WordAvailability::close(CommandKey command)
+WordAvailability::expectMemoryRead(CommandKey command,
+                                   const MappedVrfFragment &word)
+{
+    auto state = find(command);
+    panic_if(state == commands.end(),
+             "Expected memory read of an unregistered command");
+    auto &read = state->memoryReads[wordIndex(word)];
+    const auto mask = maskOf(word);
+    read.expected |= mask;
+    read.pending |= mask;
+}
+
+void
+WordAvailability::releaseMemory(CommandKey command,
+                                const MappedVrfFragment &word)
+{
+    auto state = find(command);
+    if (state == commands.end()) {
+        return;
+    }
+    // Los bytes liberados deben estar declarados y pendientes en la tabla
+    // del grupo de datos: escrituras de una carga o lecturas de un store.
+    const auto index = wordIndex(word);
+    const auto mask = rangeMaskOf(word);
+    bool released = false;
+    for (auto *table : {&state->writes, &state->memoryReads}) {
+        const auto found = table->find(index);
+        if (found == table->end()) {
+            continue;
+        }
+        panic_if((found->second.pending & mask) != mask,
+                 "Released memory bytes that are not pending");
+        found->second.pending &= ~mask;
+        released = true;
+    }
+    panic_if(!released, "Released memory bytes that were not declared");
+}
+
+void
+WordAvailability::close(CommandKey command, bool discard)
 {
     auto state = find(command);
     if (state == commands.end()) {
         // Comando sin palabras en esta slice ni registro (rango vacío).
+        return;
+    }
+    if (discard) {
+        // Memoria con fault o cancelada: lo pendiente ya no se publicará.
+        commands.erase(state);
         return;
     }
     const auto any_pending = [](const ReadTable &table) {
@@ -144,9 +201,13 @@ WordAvailability::close(CommandKey command)
     };
     const bool reads_pending =
         any_pending(state->reads) || any_pending(state->maskReads);
-    const bool writes_pending = std::any_of(
-        state->writes.begin(), state->writes.end(),
-        [](const auto &entry) { return entry.second.pending != 0; });
+    const auto any_bytes = [](const WriteTable &table) {
+        return std::any_of(table.begin(), table.end(), [](const auto &entry) {
+            return entry.second.pending != 0;
+        });
+    };
+    const bool writes_pending =
+        any_bytes(state->writes) || any_bytes(state->memoryReads);
     panic_if(reads_pending || writes_pending,
              "Closing a command with unpublished VRF accesses");
     commands.erase(state);
@@ -188,6 +249,12 @@ WordAvailability::writable(CommandKey command,
                 (read->second.bytes & mask) != 0) {
                 return false;
             }
+        }
+        // WAR frente a un store anterior que aún no ha leído esos bytes.
+        const auto memory = older->memoryReads.find(index);
+        if (memory != older->memoryReads.end() &&
+            (memory->second.pending & mask) != 0) {
+            return false;
         }
         // WAW: una escritura joven sólo puede ofrecerse al LRF tras el
         // WriteAck de todos los escritores anteriores de esos bytes.
@@ -232,6 +299,19 @@ WordAvailability::publishRead(const VrfAccessKey &key,
         // Comando no registrado: su riesgo lo resuelve el secuenciador.
         return;
     }
+    if (key.requester.kind == VrfRequesterKind::Vlsu) {
+        // Lectura de un store (fase 3.5-B): cierra los bytes de su rango
+        // en la palabra; otro bloque puede leer el resto.
+        const auto found = state->memoryReads.find(wordIndex(word));
+        const auto mask = rangeMaskOf(word);
+        panic_if(found == state->memoryReads.end() ||
+                     (found->second.pending & mask) != mask,
+                 "Published a memory read that the command did not declare");
+        panic_if(!readable(key.task.command, word),
+                 "Published a read before an older VRF write completed");
+        found->second.pending &= ~mask;
+        return;
+    }
     // MaskUnit lee v0 para la predicación; su lectura está en otra tabla.
     auto &table = key.requester.kind == VrfRequesterKind::Mask
                       ? state->maskReads
@@ -261,6 +341,18 @@ WordAvailability::publishWrite(const VrfAccessKey &key,
     panic_if(found == state->writes.end() ||
                  (mask & ~found->second.expected) != 0,
              "Published a write of bytes that the command did not declare");
+    if (key.requester.kind == VrfRequesterKind::Vlsu) {
+        // Escritura de una carga (fase 3.5-B): cierra los bytes de su
+        // rango, también los inactivos que no habilita. Otro bloque puede
+        // escribir el resto de la palabra; cada byte se cierra una vez.
+        const auto range = rangeMaskOf(word);
+        panic_if((found->second.pending & range) != range,
+                 "Published duplicate VRF write bytes");
+        panic_if(!writable(key.task.command, word),
+                 "Published a write before older VRF accesses completed");
+        found->second.pending &= ~range;
+        return;
+    }
     // Cada comando escribe cada palabra una sola vez (el perfil exige
     // max_bundle_bytes == lane_word_bytes), así que una segunda
     // publicación es un error del modelo.
@@ -310,17 +402,55 @@ maskRange(const VectorConfig &config)
                      static_cast<uint32_t>(end - first)};
 }
 
+namespace
+{
+
+/** Fase 3.5-B: bytes [vstart, vl) del grupo de datos y v0 si enmascara. */
+void
+openMemoryRanges(const VectorCommand &command, const MemoryCommand &memory,
+                 const AddressMapper &mapper,
+                 const std::vector<std::unique_ptr<WordAvailability>> &slices)
+{
+    const auto &config = command.config;
+    const auto range = operandRange(config, memory.elementWidthBits);
+    const bool load = memory.direction == MemoryDirection::Load;
+    for (const auto &word :
+         mapper.map(memory.dataReg, range, ByteEnable(range.size, 1))) {
+        auto &slice = *slices.at(word.laneId);
+        if (load) {
+            slice.expectWrite(command.command, word);
+        } else {
+            slice.expectMemoryRead(command.command, word);
+        }
+    }
+    if (config.masked) {
+        const auto mask = maskRange(config);
+        for (const auto &word :
+             mapper.map(VectorRegRef{0, 1}, mask, ByteEnable(mask.size, 1))) {
+            slices.at(word.laneId)->expectMaskRead(command.command, word);
+        }
+    }
+}
+
+} // anonymous namespace
+
 void
 openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
                   const std::vector<std::unique_ptr<WordAvailability>> &slices)
 {
-    panic_if(!std::holds_alternative<ArithmeticCommand>(command.payload),
-             "Only arithmetic commands register word availability");
+    const auto *memory = std::get_if<MemoryCommand>(&command.payload);
+    panic_if(!memory &&
+                 !std::holds_alternative<ArithmeticCommand>(command.payload),
+             "Only arithmetic and memory commands register availability");
     for (const auto &slice : slices) {
         slice->open(command.command);
     }
     const auto &config = command.config;
     if (config.vstart >= config.vl) {
+        return;
+    }
+    if (memory) {
+        openMemoryRanges(command, *memory, mapper, slices);
         return;
     }
     const auto operands = describeOperands(command);
@@ -384,10 +514,10 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
 void
 closeCommandRanges(
     CommandKey command,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices)
+    const std::vector<std::unique_ptr<WordAvailability>> &slices, bool discard)
 {
     for (const auto &slice : slices) {
-        slice->close(command);
+        slice->close(command, discard);
     }
 }
 

@@ -295,6 +295,9 @@ class VpuConfiguration:
     range_waw (fase 3.3-B2) permite iniciar escritores aritméticos del
     mismo destino; sus escrituras esperan, por palabra, las escrituras y
     lecturas anteriores. RAW y WAR mantienen sus opciones independientes.
+    Desde la fase 3.5-B, con cualquiera de las tres opciones activa, las
+    cargas y los stores también se registran: la VLSU espera cada palabra
+    y los riesgos habilitados se relajan también con la memoria.
     memory_compute_overlap (fase 3.5-A) deja que la memoria conviva con
     aritmética y slides: lo que no es memoria sólo espera a que toda
     memoria anterior tenga sus direcciones traducidas sin fault.

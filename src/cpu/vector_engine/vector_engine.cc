@@ -357,8 +357,9 @@ VectorEngine::VectorEngine(const Params &params)
 
     // Riesgos por rangos (RAW, WAR y WAW): una slice de
     // disponibilidad por LRF. El secuenciador registra y da de baja los
-    // comandos aritméticos; los LRFs publican y las lanes consultan. Sin
-    // ningún riesgo habilitado, los ganchos quedan vacíos.
+    // comandos aritméticos y de memoria (3.5-B); los LRFs publican y las
+    // lanes, la VLSU y MaskUnit consultan. Sin ningún riesgo habilitado,
+    // los ganchos quedan vacíos.
     AraSequencer::RangeChaining range_chaining;
     range_chaining.raw = vpuParameters.rangeChaining;
     range_chaining.war = vpuParameters.rangeWar;
@@ -373,8 +374,8 @@ VectorEngine::VectorEngine(const Params &params)
         range_chaining.open = [this](const VectorCommand &command) {
             openCommandRanges(command, mapper, availability);
         };
-        range_chaining.close = [this](CommandKey command) {
-            closeCommandRanges(command, availability);
+        range_chaining.close = [this](CommandKey command, bool discard) {
+            closeCommandRanges(command, availability, discard);
         };
     }
 
@@ -484,7 +485,9 @@ VectorEngine::VectorEngine(const Params &params)
         // Y antes, de que sus direcciones ya no pueden fallar (3.5-A).
         [this](CommandKey command) {
             sequencer->recvAddressesChecked(command);
-        });
+        },
+        // Disponibilidad por palabras de cargas y stores (3.5-B).
+        availability);
 
     memoryBackend = std::make_unique<VectorMemoryBackend>(
         *this, vpuParameters.memory,

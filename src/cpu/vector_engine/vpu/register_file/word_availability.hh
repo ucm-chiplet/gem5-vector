@@ -66,9 +66,31 @@ namespace gem5::vector_engine
  * cuando se han publicado las dos. El perfil exige max_bundle_bytes ==
  * lane_word_bytes, así que cada operando lee cada palabra una sola vez.
  *
- * Sólo se registran comandos aritméticos. Comandos no registrados
- * (memoria, slides) se ignoran al publicar: el secuenciador sigue
- * resolviendo sus riesgos de forma conservadora.
+ * Se registran los comandos aritméticos y, desde la fase 3.5-B, los de
+ * memoria. Los no registrados (slides) se ignoran al publicar: el
+ * secuenciador sigue resolviendo sus riesgos de forma conservadora.
+ *
+ * Memoria (fase 3.5-B). La VLSU accede por bloques y no cumple las dos
+ * suposiciones anteriores: una palabra puede repartirse entre dos bloques
+ * (un bloque empieza en un elemento, quizá a mitad de palabra) y los
+ * elementos inactivos de una operación enmascarada pueden no tocarse
+ * nunca. Por eso sus accesos se siguen por bytes:
+ *
+ * - Al iniciar se declaran todos los bytes de [vstart, vl) del grupo de
+ *   datos: escrituras de una carga (expectWrite) o lecturas de un store
+ *   (expectMemoryRead, en una tabla aparte). No se conocen aún los
+ *   elementos activos, y declararlos más tarde dejaría pasar a un comando
+ *   posterior que consultara antes.
+ * - Cada acceso de la VLSU publica los bytes de su rango en la palabra
+ *   (originalRange), también los inactivos que su byte enable no escribe.
+ * - Los elementos que ningún bloque tocará (bloques sin activos o
+ *   inactivos iniciales recortados) los libera la VLSU con releaseMemory.
+ * - Un comando con fault o cancelado se da de baja descartando lo
+ *   pendiente: los únicos que podrían esperarlo son posteriores, y ésos
+ *   se cancelan (fase 3.4-B) sin leer ni escribir el VRF.
+ *
+ * Un lector de memoria (store) queda libre para un escritor posterior al
+ * leer cada byte, como la máscara; la política result no lo considera.
  *
  * Predicación (fase 3.2):
  *
@@ -111,8 +133,23 @@ class WordAvailability
      * publicarse la lectura.
      */
     void expectMaskRead(CommandKey command, const MappedVrfFragment &word);
-    /** Da de baja un comando sin lecturas ni escrituras pendientes. */
-    void close(CommandKey command);
+    /**
+     * Declara la lectura de bytes de una palabra que hará la VLSU para un
+     * store (fase 3.5-B). Se sigue por bytes, no por accesos.
+     */
+    void expectMemoryRead(CommandKey command, const MappedVrfFragment &word);
+    /**
+     * La VLSU no accederá nunca a esos bytes del grupo de datos de
+     * command (elementos inactivos que ningún bloque cubre). Quedan libres
+     * como si se hubieran leído o escrito.
+     */
+    void releaseMemory(CommandKey command, const MappedVrfFragment &word);
+    /**
+     * Da de baja un comando. Sin discard, no puede tener lecturas ni
+     * escrituras pendientes. Con discard (memoria con fault o cancelada,
+     * fase 3.5-B) se descartan.
+     */
+    void close(CommandKey command, bool discard = false);
 
     /**
      * Indica si command puede leer ya esos bytes de la palabra: ningún
@@ -160,6 +197,9 @@ class WordAvailability
     // Un bit por byte de la palabra; laneWordBytes <= 64.
     using WordMask = uint64_t;
 
+    /** Bytes del rango del fragmento en su palabra, habilitados o no. */
+    static WordMask rangeMaskOf(const MappedVrfFragment &word);
+
     // Escrituras: una por palabra y comando, quizá parcial.
     struct WriteState
     {
@@ -192,6 +232,8 @@ class WordAvailability
         WriteTable writes;
         // Lecturas de v0 de MaskUnit; resultWord no se usa.
         ReadTable maskReads;
+        // Lecturas de la VLSU para un store, por bytes (fase 3.5-B).
+        WriteTable memoryReads;
     };
 
     const AddressMapper &mapper;
@@ -214,6 +256,11 @@ class WordAvailability
  * destino con los mismos elementos; en las operaciones admitidas todos
  * los operandos tienen el mismo EEW, así que es la palabra con el mismo
  * desplazamiento en su grupo. Un rango vacío no registra nada.
+ *
+ * Un comando de memoria (fase 3.5-B) declara los bytes [vstart, vl) de su
+ * grupo de datos con el EEW de la instrucción: escrituras en una carga y
+ * lecturas de memoria en un store. Si está enmascarado, también las
+ * lecturas de v0 de MaskUnit.
  */
 void openCommandRanges(
     const VectorCommand &command, const AddressMapper &mapper,
@@ -225,10 +272,11 @@ void openCommandRanges(
  */
 ByteRange maskRange(const VectorConfig &config);
 
-/** Da de baja el comando en todas las slices. */
+/** Da de baja el comando en todas las slices; discard como en close. */
 void closeCommandRanges(
     CommandKey command,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices);
+    const std::vector<std::unique_ptr<WordAvailability>> &slices,
+    bool discard = false);
 
 } // namespace gem5::vector_engine
 

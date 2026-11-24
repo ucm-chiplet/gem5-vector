@@ -174,7 +174,10 @@ AraSequencer::isMemory(const VectorCommand &command)
 bool
 AraSequencer::isChainable(const VectorCommand &command)
 {
-    return std::holds_alternative<ArithmeticCommand>(command.payload);
+    // La VLSU espera por palabra como las lanes (fase 3.5-B); las slides
+    // siguen resolviéndose por comando completo hasta la fase 3.6.
+    return std::holds_alternative<ArithmeticCommand>(command.payload) ||
+           isMemory(command);
 }
 
 bool
@@ -548,6 +551,9 @@ AraSequencer::start(const VectorCommand &command)
     }
 
     state.task = makeTask(command);
+    if (auto *memory = std::get_if<MemoryTask>(&*state.task)) {
+        memory->checkAvailability = registersRanges(command);
+    }
     if (command.config.masked) {
         state.maskTask = makeMaskTask(*state.task);
         // Sólo un comando registrado espera v0 por palabra en MaskUnit.
@@ -896,7 +902,11 @@ AraSequencer::finish(std::size_t index)
         scoreboard.release(completion.command);
     }
     if (state.rangesOpen) {
-        rangeChaining.close(completion.command);
+        // Una memoria con fault o cancelada no publicará el resto de sus
+        // palabras; sólo podrían esperarlas comandos posteriores, que se
+        // cancelan sin tocar el VRF (fase 3.5-B).
+        rangeChaining.close(completion.command,
+                            completion.status != CompletionStatus::Success);
     }
 
     // Notificar antes de liberar el crédito: durante la llamada la CPU debe

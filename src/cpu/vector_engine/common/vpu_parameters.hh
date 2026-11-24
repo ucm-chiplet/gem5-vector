@@ -404,6 +404,8 @@ struct VpuParameters
     // WAW por rangos (3.3-B2): escritores aritméticos del mismo destino
     // inician solapados; cada writeback espera las escrituras y lecturas
     // anteriores de sus bytes. RAW y WAR conservan sus propias opciones.
+    // Con cualquiera de las tres, cargas y stores también se registran y
+    // la VLSU espera cada palabra (fase 3.5-B).
     bool rangeWaw = false;
     // Memoria junto a aritmética y slides (fase 3.5-A): sustituye la
     // barrera de memoria por la de seguridad de fault. Lo que no es memoria

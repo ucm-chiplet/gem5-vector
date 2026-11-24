@@ -125,10 +125,11 @@ namespace gem5::vector_engine
  * - dependencias: VectorScoreboard no detecta RAW, WAR ni WAW con los
  *   comandos activos (todos anteriores, porque el inicio es en orden).
  *   Con riesgos por rangos, un RAW (fase 3.3-A, range_chaining), WAR
- *   (3.3-B, range_war) o WAW (3.3-B2, range_waw) aritmético no impide
- *   iniciar: los comandos se registran en la disponibilidad por palabras
- *   y cada lane espera la palabra que lee o que va a escribir. Los riesgos
- *   desactivados y cualquiera con memoria o slides siguen aquí.
+ *   (3.3-B, range_war) o WAW (3.3-B2, range_waw) entre comandos
+ *   aritméticos o de memoria (fase 3.5-B) no impide iniciar: los comandos
+ *   se registran en la disponibilidad por palabras y cada lane, o la
+ *   VLSU, espera la palabra que lee o que va a escribir. Los riesgos
+ *   desactivados y cualquiera con slides siguen aquí.
  *
  * Al iniciar, el comando reserva sus registros y pasa a iniciado en la
  * cola, que conserva su crédito. Las tareas se envían en orden de inicio;
@@ -188,15 +189,17 @@ class AraSequencer
 
     /**
      * Ganchos de los riesgos por rangos. open registra, en orden de inicio,
-     * las palabras que leerá y escribirá un comando aritmético; close lo da
-     * de baja al cerrarlo. raw (3.3-A), war (3.3-B) y waw (3.3-B2) indican
-     * qué riesgos dejan de bloquear el inicio. Sin ganchos, o sin ningún
+     * las palabras que leerá y escribirá un comando aritmético o de
+     * memoria (fase 3.5-B); close lo da de baja al cerrarlo, descartando lo
+     * pendiente si el segundo argumento es true (memoria con fault o
+     * cancelada). raw (3.3-A), war (3.3-B) y waw (3.3-B2) indican qué
+     * riesgos dejan de bloquear el inicio. Sin ganchos, o sin ningún
      * riesgo habilitado, el comportamiento es el del hito 2.
      */
     struct RangeChaining
     {
         std::function<void(const VectorCommand &)> open;
-        std::function<void(CommandKey)> close;
+        std::function<void(CommandKey, bool)> close;
         bool raw = false;
         bool war = false;
         bool waw = false;
@@ -326,8 +329,8 @@ class AraSequencer
     MaskTask makeMaskTask(const BackendTask &task) const;
     static const UnitTask &taskOf(const detail::ActiveCommandState &state);
     static bool isMemory(const VectorCommand &command);
-    // Un comando cuyas lecturas y escrituras pasan por las lanes y pueden
-    // esperarse por palabra: hoy, los aritméticos (ALU y FPU).
+    // Un comando cuyas lecturas y escrituras pueden esperarse por palabra:
+    // los aritméticos (ALU y FPU) y, desde la fase 3.5-B, los de memoria.
     static bool isChainable(const VectorCommand &command);
     // El comando se registra en la disponibilidad por palabras.
     bool registersRanges(const VectorCommand &command) const;

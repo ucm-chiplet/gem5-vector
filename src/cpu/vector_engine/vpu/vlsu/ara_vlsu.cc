@@ -13,11 +13,13 @@
 namespace gem5::vector_engine
 {
 
-AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
-                 const VlsuParameters &parameters, unsigned address_bits,
-                 MemorySender send_memory, BoundaryQuery query_boundaries,
-                 VrfWakeup wake_vrf, CompletionSender send_completion,
-                 AddressCheckSender send_address_check)
+AraVLSU::AraVLSU(
+    ClockedObject &owner, const AddressMapper &mapper,
+    const VlsuParameters &parameters, unsigned address_bits,
+    MemorySender send_memory, BoundaryQuery query_boundaries,
+    VrfWakeup wake_vrf, CompletionSender send_completion,
+    AddressCheckSender send_address_check,
+    const std::vector<std::unique_ptr<WordAvailability>> &availability)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
                 "Accepted vector load tasks"),
@@ -83,6 +85,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                      "fault"),
       peakTasks(&stats, "peakTasks", statistics::units::Count::get(),
                 "Most memory tasks accepted at once"),
+      rangeWaitCycles(&stats, "rangeWaitCycles",
+                      statistics::units::Cycle::get(),
+                      "Evaluations with a VRF word access held by word "
+                      "availability (phase 3.5-B)"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -91,6 +97,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
       sendAddressCheck(std::move(send_address_check)),
+      slices(availability),
       predicateInput(*this),
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
@@ -140,6 +147,8 @@ AraVLSU::validateTask(const MemoryTask &task) const
              "Invalid memory task configuration or active elements");
     panic_if(!VectorSupport::supportsMemory(memory, config.sewBits),
              "Unsupported operation in an admitted memory task");
+    panic_if(task.checkAvailability && slices.empty(),
+             "Memory task needs word availability that does not exist");
     panic_if(VectorSupport::elementBytes(memory.elementWidthBits) >
                  parameters.maxBlockBytes,
              "Memory element exceeds the configured block byte limit");
@@ -418,6 +427,7 @@ AraVLSU::prepareBlock(TaskState &state)
             // Ningún elemento activo: ni paquete, ni traducción, ni VRF.
             ++maskedOffBlocks;
             inactiveElements += plan.elements.elementCount;
+            releaseElements(state, state.nextElement, plan.elements.end());
             state.nextElement = plan.elements.end();
             releasePredicates(state);
             return PrepareResult::Skipped;
@@ -426,6 +436,7 @@ AraVLSU::prepareBlock(TaskState &state)
         // saltan; los posteriores se planifican en el bloque siguiente. Un
         // recorte de un bloque válido sigue sin cruzar línea ni página.
         inactiveElements += *first_active - plan.elements.firstElement;
+        releaseElements(state, state.nextElement, *first_active);
         const ElementRange trimmed{*first_active,
                                    last_active - *first_active + 1};
         plan.virtualAddress =
@@ -488,6 +499,7 @@ AraVLSU::prepareBlock(TaskState &state)
                  "VRF mapping of a VLSU block has gaps or overlaps");
         BlockVrfAccess access;
         access.laneId = fragment.laneId;
+        access.word = fragment;
         access.bufferOffset = next_offset - request.dataRange.offset;
         // Una carga sólo escribe en el VRF los bytes activos; un store lee
         // la palabra entera y es la petición la que no escribe inactivos.
@@ -534,14 +546,58 @@ AraVLSU::prepareBlock(TaskState &state)
 }
 
 void
-AraVLSU::publishAccesses(BlockState &block, bool write)
+AraVLSU::releaseElements(const TaskState &state, uint32_t first, uint32_t end)
+{
+    if (!state.task.checkAvailability || first >= end) {
+        return;
+    }
+    const auto eb = state.elementBytes;
+    const ByteRange range{first * eb, (end - first) * eb};
+    const auto command = state.task.task.key.command;
+    for (const auto &word : mapper.map(state.task.memory.dataReg, range,
+                                       ByteEnable(range.size, 1))) {
+        slices.at(word.laneId)->releaseMemory(command, word);
+    }
+}
+
+bool
+AraVLSU::accessAllowed(const TaskState &state,
+                       const BlockVrfAccess &access) const
+{
+    if (!state.task.checkAvailability) {
+        return true;
+    }
+    // Chaining hacia stores: la lectura espera las escrituras anteriores
+    // de sus bytes. WAR/WAW de una carga: la escritura espera también las
+    // lecturas anteriores (fase 3.5-B).
+    const auto &slice = *slices.at(access.laneId);
+    const auto command = state.task.task.key.command;
+    if (std::holds_alternative<VrfWriteRequest>(*access.request)) {
+        return slice.writable(command, access.word);
+    }
+    return slice.readable(command, access.word);
+}
+
+bool
+AraVLSU::hasHeldAccesses(const BlockState &block)
+{
+    if (block.phase != Phase::GatherReads &&
+        block.phase != Phase::ScatterWrites) {
+        return false;
+    }
+    return std::any_of(block.accesses.begin(), block.accesses.end(),
+                       [](const BlockVrfAccess &access) {
+                           return access.phase == AccessPhase::Idle;
+                       });
+}
+
+void
+AraVLSU::publishAccesses(const TaskState &state, BlockState &block, bool write)
 {
     panic_if(block.pendingAccesses || (write && !block.load),
              "VLSU publishes VRF accesses with pending work or no load data");
-    // Todas las ofertas del bloque son elegibles desde el siguiente flanco.
-    // Cada LRF sólo ve las de su lane, a través de vrfInputsPerLane entradas.
-    const Tick eligible_at = vpuClockEdge(owner, Cycles(1));
-    std::vector<bool> lanes(mapper.geometry().numLanes, false);
+    // Cada acceso prepara su petición, estable hasta la concesión; se
+    // ofrece al LRF cuando la disponibilidad lo permite.
     for (auto &access : block.accesses) {
         panic_if(access.phase != AccessPhase::Idle || access.request,
                  "VLSU word access published more than once");
@@ -555,10 +611,6 @@ AraVLSU::publishAccesses(BlockState &block, bool write)
         } else {
             access.request = VrfReadRequest{access.access};
         }
-        access.eligibleAt = eligible_at;
-        access.publishedAt = curTick();
-        access.phase = AccessPhase::Offered;
-        lanes[access.laneId] = true;
     }
     block.pendingAccesses = block.accesses.size();
     block.phaseStart = curTick();
@@ -566,6 +618,26 @@ AraVLSU::publishAccesses(BlockState &block, bool write)
         block.phase = Phase::ScatterWrites;
     } else {
         block.phase = Phase::GatherReads;
+    }
+    offerAccesses(state, block);
+}
+
+void
+AraVLSU::offerAccesses(const TaskState &state, BlockState &block)
+{
+    // Las ofertas son elegibles desde el siguiente flanco. Cada LRF sólo ve
+    // las de su lane, a través de vrfInputsPerLane entradas.
+    const Tick eligible_at = vpuClockEdge(owner, Cycles(1));
+    std::vector<bool> lanes(mapper.geometry().numLanes, false);
+    for (auto &access : block.accesses) {
+        if (access.phase != AccessPhase::Idle ||
+            !accessAllowed(state, access)) {
+            continue;
+        }
+        access.eligibleAt = eligible_at;
+        access.publishedAt = curTick();
+        access.phase = AccessPhase::Offered;
+        lanes[access.laneId] = true;
     }
     // Wakeup sólo programa arbitraje: ningún LRF responde dentro de él.
     for (LaneId lane_id = 0; lane_id < lanes.size(); ++lane_id) {
@@ -738,6 +810,11 @@ AraVLSU::hasReadyWork() const
                 default:
                     break;
             }
+            // Un acceso retenido por la disponibilidad se reevalúa cada
+            // ciclo hasta que su palabra queda libre (fase 3.5-B).
+            if (hasHeldAccesses(block)) {
+                return true;
+            }
         }
     }
     return canPlan();
@@ -775,12 +852,12 @@ AraVLSU::handleMemoryTransfer(BlockState &block, TransferResult result)
 }
 
 bool
-AraVLSU::stepBlock(BlockState &block)
+AraVLSU::stepBlock(const TaskState &state, BlockState &block)
 {
     // Una transición por bloque y evento, como el recorrido del hito 2.
     switch (block.phase) {
         case Phase::PublishReads:
-            publishAccesses(block, false);
+            publishAccesses(state, block, false);
             return true;
         case Phase::SendMemory:
             block.phase = Phase::WaitMemory;
@@ -789,7 +866,14 @@ AraVLSU::stepBlock(BlockState &block)
             // debe recibirlos en orden de elementos.
             return block.phase != Phase::SendMemory;
         case Phase::PublishWrites:
-            publishAccesses(block, true);
+            publishAccesses(state, block, true);
+            return true;
+        case Phase::GatherReads:
+        case Phase::ScatterWrites:
+            // Ofrecer los accesos que estaban retenidos y ya pueden.
+            if (hasHeldAccesses(block)) {
+                offerAccesses(state, block);
+            }
             return true;
         default:
             return true;
@@ -822,10 +906,19 @@ AraVLSU::evaluate()
                 continue;
             }
             if (block.phase != Phase::SendMemory || send_allowed) {
-                send_allowed = stepBlock(block) && send_allowed;
+                send_allowed = stepBlock(state, block) && send_allowed;
             }
             ++it;
         }
+    }
+    // Estadística (O6): evaluaciones con algún acceso aún retenido.
+    const bool held =
+        std::any_of(tasks.begin(), tasks.end(), [](const TaskState &state) {
+            return std::any_of(state.blocks.begin(), state.blocks.end(),
+                               hasHeldAccesses);
+        });
+    if (held) {
+        ++rangeWaitCycles;
     }
 
     // Informar de las tareas cuyas direcciones ya no pueden fallar (fase
@@ -1056,6 +1149,21 @@ AraVLSU::cancelBlock(BlockState &block)
     if (block.phase == Phase::PublishReads ||
         block.phase == Phase::SendMemory) {
         block.phase = Phase::Discard;
+        return;
+    }
+    if (block.phase == Phase::GatherReads) {
+        // Las lecturas retenidas por la disponibilidad (fase 3.5-B) ya no
+        // se ofrecen; el bloque espera sólo las concedidas u ofrecidas.
+        for (auto &access : block.accesses) {
+            if (access.phase == AccessPhase::Idle) {
+                access.request.reset();
+                access.phase = AccessPhase::Done;
+                --block.pendingAccesses;
+            }
+        }
+        if (!block.pendingAccesses) {
+            block.phase = Phase::Discard;
+        }
     }
 }
 

@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "cpu/vector_engine/vpu/vlsu/memory_block_planner.hh"
 #include "sim/clocked_object.hh"
 #include "sim/eventq.hh"
@@ -65,6 +67,19 @@ namespace gem5::vector_engine
  * o cancelada no lo informa. Un bloque sin elementos activos no traduce y
  * no lo retrasa. Un store traduce después de reunir sus datos del VRF, así
  * que su comprobación llega más tarde que la de una carga del mismo tamaño.
+ *
+ * Disponibilidad por palabras (fase 3.5-B). Si la tarea llega con
+ * checkAvailability, su comando está registrado en WordAvailability y la
+ * VLSU ofrece cada acceso al VRF sólo cuando su palabra lo permite: un
+ * store lee una palabra cuando ningún comando anterior tiene pendiente su
+ * escritura (chaining hacia stores) y una carga la escribe cuando ningún
+ * anterior tiene pendiente su lectura ni su escritura (WAR y WAW). Los
+ * consumidores posteriores ven cada palabra en cuanto el LRF confirma su
+ * escritura (chaining desde cargas). Un acceso retenido no detiene a los
+ * demás del bloque; se reevalúa cada ciclo, como el writeback retenido de
+ * las lanes. Los elementos que ningún bloque tocará (bloques sin activos e
+ * inactivos iniciales recortados) se liberan con releaseMemory al
+ * planificar, para que nadie los espere.
  *
  * Faults. Si un bloque informa Fault, no se planifica ninguno más; los
  * anteriores terminan, los posteriores ya entregados vuelven Cancelled
@@ -118,11 +133,15 @@ class AraVLSU
     using CompletionSender = std::function<void(const UnitCompletion &)>;
     using AddressCheckSender = std::function<void(CommandKey)>;
 
-    AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
-            const VlsuParameters &parameters, unsigned address_bits,
-            MemorySender send_memory, BoundaryQuery query_boundaries,
-            VrfWakeup wake_vrf, CompletionSender send_completion,
-            AddressCheckSender send_address_check);
+    // availability puede estar vacía (sin riesgos por rangos); debe
+    // sobrevivir a la VLSU.
+    AraVLSU(
+        ClockedObject &owner, const AddressMapper &mapper,
+        const VlsuParameters &parameters, unsigned address_bits,
+        MemorySender send_memory, BoundaryQuery query_boundaries,
+        VrfWakeup wake_vrf, CompletionSender send_completion,
+        AddressCheckSender send_address_check,
+        const std::vector<std::unique_ptr<WordAvailability>> &availability);
     ~AraVLSU();
 
     AraVLSU(const AraVLSU &) = delete;
@@ -225,6 +244,8 @@ class AraVLSU
     {
         LaneId laneId = 0;
         VrfAccess access;
+        // Palabra local que consulta la disponibilidad (fase 3.5-B).
+        MappedVrfFragment word;
         uint32_t bufferOffset = 0;
         AccessPhase phase = AccessPhase::Idle;
         // Estable desde la publicación hasta la concesión; se conserva hasta
@@ -307,6 +328,7 @@ class AraVLSU
     statistics::Scalar discardedPredicates;
     statistics::Scalar cancelledTasks;
     statistics::Scalar peakTasks;
+    statistics::Scalar rangeWaitCycles;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const VlsuParameters &parameters;
@@ -316,6 +338,7 @@ class AraVLSU
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     AddressCheckSender sendAddressCheck;
+    const std::vector<std::unique_ptr<WordAvailability>> &slices;
     // Tareas aceptadas, en orden de programa.
     std::deque<TaskState> tasks;
     PredicateInput predicateInput;
@@ -340,10 +363,22 @@ class AraVLSU
     void releasePredicates(TaskState &state);
     bool reservePredicate(const TransferKey &key, TransferKind kind);
     void receivePredicate(const InterconnectPacket &packet);
-    void publishAccesses(BlockState &block, bool write);
+    // Empieza la fase GATHER o SCATTER del bloque y ofrece los accesos que
+    // la disponibilidad ya permite.
+    void publishAccesses(const TaskState &state, BlockState &block,
+                         bool write);
+    // Ofrece los accesos aún retenidos que ya pueden leer o escribir su
+    // palabra.
+    void offerAccesses(const TaskState &state, BlockState &block);
+    bool accessAllowed(const TaskState &state,
+                       const BlockVrfAccess &access) const;
+    static bool hasHeldAccesses(const BlockState &block);
+    // Libera en la disponibilidad los elementos [first, end) de la tarea,
+    // que ningún bloque tocará (fase 3.5-B).
+    void releaseElements(const TaskState &state, uint32_t first, uint32_t end);
     // Un paso de un bloque en una fase que no espera respuesta. Devuelve
     // false si el backend pidió reintentar y los posteriores deben esperar.
-    bool stepBlock(BlockState &block);
+    bool stepBlock(const TaskState &state, BlockState &block);
     bool hasReadyWork() const;
     bool canPlan() const;
     bool canFinish(const TaskState &state) const;

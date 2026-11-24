@@ -74,6 +74,10 @@ struct MemoryTask
     // accede a memoria ni al VRF; sólo recibe y descarta sus predicados
     // y termina con Cancelled.
     bool cancelled = false;
+    // Fase 3.5-B: el comando está registrado en la disponibilidad por
+    // palabras. La VLSU espera cada palabra antes de leerla (store) o de
+    // escribirla (carga), y libera la de los elementos que no tocará.
+    bool checkAvailability = false;
 };
 
 /**
