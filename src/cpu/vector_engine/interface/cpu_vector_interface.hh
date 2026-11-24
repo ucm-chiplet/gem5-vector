@@ -144,6 +144,20 @@ class CpuCompletionEndpoint
 
     // Admisión confirma la inserción en la FIFO; aún no ha terminado.
     virtual void accepted(CommandKey command) = 0;
+    /**
+     * Fase 3.5-A: todas las direcciones activas de un comando de memoria se
+     * han traducido sin fault, así que ya no puede terminar con un fault de
+     * traducción. Llega como mucho una vez, después de accepted y antes de
+     * un completed con Success, y nunca para un comando que termina con
+     * fault o cancelado. Es el punto en que CVA6 con Ara puede retirar la
+     * memoria (decisión del 13 de noviembre de 2026). No es la finalización:
+     * los accesos pueden seguir en vuelo. Un error de acceso posterior
+     * (isError) es un límite del modelo, no un fault arquitectónico.
+     * Por defecto no hace nada: MinorCPU no lo usa todavía.
+     */
+    virtual void
+    addressesChecked(CommandKey command)
+    {}
     // AraSequencer informa del cierre; Minor procesa el resultado o el fallo.
     virtual void completed(const VectorCompletion &completion) = 0;
 };
@@ -163,6 +177,7 @@ class CpuVectorInterface : public VpuCommandEndpoint,
     void dispatch(const GrantToken &token,
                   const VectorCommand &command) override;
     void accepted(CommandKey command) override;
+    void addressesChecked(CommandKey command) override;
     void completed(const VectorCompletion &completion) override;
 
     CommandKey allocateCommandKey(ContextID contextId);
@@ -186,12 +201,15 @@ class CpuVectorInterface : public VpuCommandEndpoint,
         VectorCommand descriptor;
         GrantToken token;
         Phase phase = Phase::Reserved;
+        // Fase 3.5-A: la VPU ya informó addressesChecked.
+        bool addressesChecked = false;
     };
 
     ModuleStats stats;
     statistics::Scalar keysAllocated;
     statistics::Scalar grants;
     statistics::Scalar acceptedNotifications;
+    statistics::Scalar addressCheckNotifications;
     CpuCompletionEndpoint &completionEndpoint;
     VpuCommandEndpoint &vpuEndpoint;
     /** Although we don't currently support SMT, we track

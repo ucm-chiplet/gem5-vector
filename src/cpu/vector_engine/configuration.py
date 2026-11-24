@@ -295,6 +295,10 @@ class VpuConfiguration:
     range_waw (fase 3.3-B2) permite iniciar escritores aritméticos del
     mismo destino; sus escrituras esperan, por palabra, las escrituras y
     lecturas anteriores. RAW y WAR mantienen sus opciones independientes.
+    memory_compute_overlap (fase 3.5-A) deja que la memoria conviva con
+    aritmética y slides: lo que no es memoria sólo espera a que toda
+    memoria anterior tenga sus direcciones traducidas sin fault.
+    Desactivado conserva la barrera de memoria del hito 2.
     """
 
     vrf: VrfConfiguration
@@ -317,6 +321,7 @@ class VpuConfiguration:
     range_chaining: bool = False
     range_war: bool = False
     range_waw: bool = False
+    memory_compute_overlap: bool = False
     range_war_release: str = "read"
     target_byte_order: str = "little"
 
@@ -345,6 +350,7 @@ class VpuConfiguration:
             "range_chaining": self.range_chaining,
             "range_war": self.range_war,
             "range_waw": self.range_waw,
+            "memory_compute_overlap": self.memory_compute_overlap,
             "range_war_release": self.range_war_release,
             "target_byte_order": self.target_byte_order,
             "lane_task_entries": self.lane.task_entries,

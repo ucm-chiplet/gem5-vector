@@ -83,6 +83,13 @@ struct ActiveCommandState
     bool cancelled = false;
     bool reserved = true;
 
+    // Fase 3.5-A, sólo memoria: la VLSU informó de que ninguna dirección
+    // activa puede fallar por traducción (o el rango estaba vacío), y si
+    // ya se notificó a la CPU. startedAt mide esa espera.
+    bool addressesChecked = false;
+    bool checkNotified = false;
+    Tick startedAt = 0;
+
     // Todas las finalizaciones esperadas han llegado.
     bool
     completed() const
@@ -104,9 +111,16 @@ namespace gem5::vector_engine
  * se comprueban, en este orden de diagnóstico no excluyente:
  *
  * - capacidad: hay menos de max_active_commands activos;
- * - barrera de memoria: la memoria no convive con aritmética ni slides.
- *   Varias instrucciones de memoria, cargas (fase 3.4-B) o stores
- *   (3.4-C), pueden estar activas a la vez; la VLSU limita cuántas acepta;
+ * - barrera de memoria, con memory_compute_overlap desactivado: la memoria
+ *   no convive con aritmética ni slides. Varias instrucciones de memoria,
+ *   cargas (fase 3.4-B) o stores (3.4-C), pueden estar activas a la vez;
+ *   la VLSU limita cuántas acepta;
+ * - barrera de seguridad de fault, con memory_compute_overlap (fase
+ *   3.5-A): un comando aritmético o una slide no inicia mientras un
+ *   comando de memoria anterior no tenga sus direcciones comprobadas. La
+ *   memoria posterior sí inicia: la traducción va en orden y no traduce
+ *   nada posterior a un fault. La memoria tampoco espera a la aritmética
+ *   anterior, que no produce traps (RVV 1.0 sólo acumula flags);
  * - aislamiento: un comando con vstart != 0 se ejecuta solo;
  * - dependencias: VectorScoreboard no detecta RAW, WAR ni WAW con los
  *   comandos activos (todos anteriores, porque el inicio es en orden).
@@ -128,6 +142,15 @@ namespace gem5::vector_engine
  *
  * Se inicia como máximo un comando por ciclo, y el cierre de un comando
  * permite iniciar otro a partir del ciclo siguiente.
+ *
+ * Direcciones comprobadas (fase 3.5-A). La VLSU informa con
+ * recvAddressesChecked cuando ninguna dirección activa de un comando de
+ * memoria puede fallar por traducción; un rango vacío lo está al iniciar.
+ * El sequencer lo notifica a la CPU (addressesChecked) en orden de inicio
+ * y antes de su completed. Con la barrera de seguridad, cuando un comando
+ * aritmético o una slide escribe el VRF ninguna memoria anterior puede
+ * tener ya un fault de traducción: sus efectos son seguros sin retener
+ * versiones jóvenes (decisión de la fase 3.5, como CVA6 con Ara).
  *
  * Fault de memoria (fase 3.4-B). Al cerrar un comando con MemoryFault, los
  * posteriores no deben tener efectos: Minor los descartará al tomar el
@@ -190,7 +213,7 @@ class AraSequencer
                  uint32_t vlen_bytes, uint32_t max_active_commands,
                  ArithmeticSender send_arithmetic, MemorySender send_memory,
                  SlideSender send_slide, MaskSender send_mask,
-                 RangeChaining range_chaining);
+                 RangeChaining range_chaining, bool memory_compute_overlap);
 
     ~AraSequencer();
 
@@ -202,6 +225,10 @@ class AraSequencer
 
     // La unidad puede responder durante la llamada de envío.
     void recvCompletion(const UnitCompletion &completion);
+
+    // La VLSU informa de que las direcciones de un comando de memoria activo
+    // ya no pueden fallar por traducción (fase 3.5-A). Sólo registra.
+    void recvAddressesChecked(CommandKey command);
 
     // Sólo describe este módulo, no el drain global de la VPU.
     bool
@@ -218,13 +245,16 @@ class AraSequencer
     {
         bool capacity = false;
         bool memoryBarrier = false;
+        // Fase 3.5-A: memoria anterior sin direcciones comprobadas.
+        bool faultGate = false;
         bool isolation = false;
         HazardSet hazards;
 
         bool
         any() const
         {
-            return capacity || memoryBarrier || isolation || hazards.any();
+            return capacity || memoryBarrier || faultGate || isolation ||
+                   hazards.any();
         }
     };
 
@@ -255,6 +285,10 @@ class AraSequencer
     statistics::Scalar multiActiveTicks;
     statistics::Scalar capacityWaitTicks;
     statistics::Scalar memoryBarrierWaitTicks;
+    statistics::Scalar faultGateWaitTicks;
+    statistics::Scalar addressChecks;
+    statistics::Scalar addressCheckTicks;
+    statistics::Scalar mixedActiveTicks;
     statistics::Scalar isolationWaitTicks;
     statistics::Scalar hazardWaitTicks;
     statistics::Scalar rawWaitTicks;
@@ -267,6 +301,8 @@ class AraSequencer
     // Mismo VLEN inmutable que recibe CommandQueue.
     const uint32_t vlenBytes;
     const uint32_t maxActiveCommands;
+    // Fase 3.5-A: barrera de seguridad de fault en lugar de la de memoria.
+    const bool memoryComputeOverlap;
 
     ArithmeticSender sendArithmetic;
     MemorySender sendMemory;
@@ -313,6 +349,8 @@ class AraSequencer
     void startCancelled(const VectorCommand &command);
     // Cancela los posteriores a active[index], que acaba de fallar.
     void cancelYounger(std::size_t index);
+    // Notifica a la CPU, en orden de inicio, las comprobaciones recibidas.
+    void notifyAddressChecks();
     bool sendPendingTasks();
     bool finishCompleted();
     void finish(std::size_t index);

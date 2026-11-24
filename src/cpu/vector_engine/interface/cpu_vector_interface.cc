@@ -28,6 +28,8 @@
 
 #include "cpu/vector_engine/interface/cpu_vector_interface.hh"
 
+#include <variant>
+
 #include "base/logging.hh"
 #include "cpu/vector_engine/common/vector_support.hh"
 
@@ -45,6 +47,10 @@ CpuVectorInterface::CpuVectorInterface(CpuCompletionEndpoint &cpu_endpoint,
       acceptedNotifications(&stats, "acceptedNotifications",
                             statistics::units::Count::get(),
                             "FIFO acceptance callbacks received from VPU"),
+      addressCheckNotifications(&stats, "addressCheckNotifications",
+                                statistics::units::Count::get(),
+                                "Memory commands reported free of "
+                                "translation faults before completion"),
       completionEndpoint(cpu_endpoint),
       vpuEndpoint(vpu_endpoint)
 {}
@@ -122,6 +128,22 @@ CpuVectorInterface::accepted(CommandKey command)
 }
 
 void
+CpuVectorInterface::addressesChecked(CommandKey command)
+{
+    // Sólo un comando de memoria aceptado y aún sin terminar, una vez.
+    const auto found = commands.find(command);
+    panic_if(found == commands.end() ||
+                 found->second.phase != Phase::Accepted ||
+                 found->second.addressesChecked ||
+                 !std::holds_alternative<MemoryCommand>(
+                     found->second.descriptor.payload),
+             "Unknown, premature or duplicate address check");
+    found->second.addressesChecked = true;
+    ++addressCheckNotifications;
+    completionEndpoint.addressesChecked(command);
+}
+
+void
 CpuVectorInterface::completed(const VectorCompletion &completion)
 {
     const auto found = commands.find(completion.command);
@@ -136,6 +158,11 @@ CpuVectorInterface::completed(const VectorCompletion &completion)
     if (completion.status == CompletionStatus::Success) {
         panic_if(completion.fault || completion.finalVstart != 0,
                  "Invalid successful completion");
+        // Fase 3.5-A: un comando de memoria con éxito pasó antes por
+        // addressesChecked, también si su rango estaba vacío.
+        panic_if(std::holds_alternative<MemoryCommand>(command.payload) &&
+                     !found->second.addressesChecked,
+                 "Memory command completed before its address check");
     } else if (completion.status == CompletionStatus::Cancelled) {
         // Fase 3.4-B: posterior a un fault de memoria anterior. No tiene
         // efectos que aplicar: ni fault, ni flags, ni vstart propio.

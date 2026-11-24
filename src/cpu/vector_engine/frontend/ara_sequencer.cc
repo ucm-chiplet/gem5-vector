@@ -18,7 +18,8 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                            uint32_t vlen_bytes, uint32_t max_active_commands,
                            ArithmeticSender send_arithmetic,
                            MemorySender send_memory, SlideSender send_slide,
-                           MaskSender send_mask, RangeChaining range_chaining)
+                           MaskSender send_mask, RangeChaining range_chaining,
+                           bool memory_compute_overlap)
     : stats(&owner, "sequencer", "commands"),
       arithmeticCommands(&stats, "arithmeticCommands",
                          statistics::units::Count::get(),
@@ -62,6 +63,21 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                              statistics::units::Tick::get(),
                              "Ticks the queue head waited at a memory "
                              "barrier"),
+      faultGateWaitTicks(&stats, "faultGateWaitTicks",
+                         statistics::units::Tick::get(),
+                         "Ticks the queue head waited for an older memory "
+                         "command to check its addresses (phase 3.5-A)"),
+      addressChecks(&stats, "addressChecks", statistics::units::Count::get(),
+                    "Memory commands whose addresses were checked free of "
+                    "translation faults"),
+      addressCheckTicks(&stats, "addressCheckTicks",
+                        statistics::units::Tick::get(),
+                        "Ticks from memory command start to its address "
+                        "check, summed over addressChecks"),
+      mixedActiveTicks(&stats, "mixedActiveTicks",
+                       statistics::units::Tick::get(),
+                       "Ticks with memory and non-memory commands active at "
+                       "once; open intervals are split at each dump"),
       isolationWaitTicks(&stats, "isolationWaitTicks",
                          statistics::units::Tick::get(),
                          "Ticks the queue head waited for nonzero-vstart "
@@ -84,6 +100,7 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       completionEndpoint(completion_endpoint),
       vlenBytes(vlen_bytes),
       maxActiveCommands(max_active_commands),
+      memoryComputeOverlap(memory_compute_overlap),
       sendArithmetic(std::move(send_arithmetic)),
       sendMemory(std::move(send_memory)),
       sendSlide(std::move(send_slide)),
@@ -127,7 +144,8 @@ AraSequencer::wakeup()
     bool needs_progress = !queue.empty();
     for (const auto &state : active) {
         if (state.completed() || (state.task && !state.taskAccepted) ||
-            (state.maskTask && !state.maskAccepted)) {
+            (state.maskTask && !state.maskAccepted) ||
+            (state.addressesChecked && !state.checkNotified)) {
             needs_progress = true;
         }
     }
@@ -311,20 +329,30 @@ AraSequencer::blockersFor(const VectorCommand &command) const
 
     blockers.capacity = active.size() >= maxActiveCommands;
 
-    // La memoria actúa como barrera frente a lo que no es memoria (diseño,
-    // sección 7.1): una carga o un store no se solapa con aritmética ni con
-    // slides; eso pertenece a la fase 3.5. Varias instrucciones de memoria,
+    // Sin memory_compute_overlap, la memoria actúa como barrera frente a lo
+    // que no es memoria (diseño, sección 7.1): una carga o un store no se
+    // solapa con aritmética ni con slides. Varias instrucciones de memoria,
     // cargas (3.4-B) o stores (3.4-C), pueden estar activas a la vez: la
     // VLSU limita cuántas acepta y el backend ordena sus accesos que se
-    // solapan en memoria. Las dependencias de registros entre ellas siguen
-    // en el scoreboard.
+    // solapan en memoria.
+    // Con memory_compute_overlap (fase 3.5-A) sólo queda la barrera de
+    // seguridad de fault: lo que no es memoria espera a que toda memoria
+    // anterior tenga sus direcciones comprobadas. Así no escribe el VRF
+    // mientras una instrucción anterior aún puede fallar por traducción.
+    // Las dependencias de registros entre memoria y lo demás siguen en el
+    // scoreboard, por comando completo.
     // Un comando con vstart != 0 reanuda una instrucción interrumpida y se
     // ejecuta aislado (sección 7). Las reglas se aplican en los dos
     // sentidos: al comando que quiere iniciar y a los ya activos.
     const bool memory = isMemory(command);
     for (const auto &state : active) {
-        if (memory != isMemory(state.command)) {
-            blockers.memoryBarrier = true;
+        const bool older_memory = isMemory(state.command);
+        if (!memoryComputeOverlap) {
+            if (memory != older_memory) {
+                blockers.memoryBarrier = true;
+            }
+        } else if (!memory && older_memory && !state.addressesChecked) {
+            blockers.faultGate = true;
         }
         if (state.command.config.vstart != 0) {
             blockers.isolation = true;
@@ -374,6 +402,9 @@ AraSequencer::closeHeadWaitPart()
     if (current.memoryBarrier) {
         memoryBarrierWaitTicks += elapsed;
     }
+    if (current.faultGate) {
+        faultGateWaitTicks += elapsed;
+    }
     if (current.isolation) {
         isolationWaitTicks += elapsed;
     }
@@ -400,8 +431,21 @@ AraSequencer::noteOccupancyChange()
     // Se llama antes de cambiar active.size() y antes de cada volcado de
     // estadísticas: suma el tramo con dos o más comandos activos hasta
     // curTick() y empieza el siguiente ahí.
+    const Tick elapsed = curTick() - lastOccupancyChange;
     if (active.size() >= 2) {
-        multiActiveTicks += curTick() - lastOccupancyChange;
+        multiActiveTicks += elapsed;
+    }
+    bool any_memory = false;
+    bool any_other = false;
+    for (const auto &state : active) {
+        if (isMemory(state.command)) {
+            any_memory = true;
+        } else {
+            any_other = true;
+        }
+    }
+    if (any_memory && any_other) {
+        mixedActiveTicks += elapsed;
     }
     lastOccupancyChange = curTick();
 }
@@ -481,6 +525,7 @@ AraSequencer::start(const VectorCommand &command)
     active.emplace_back();
     auto &state = active.back();
     state.command = command;
+    state.startedAt = curTick();
 
     // Registrar las palabras antes de enviar la tarea: un comando posterior
     // sólo puede iniciar después y verá este como anterior.
@@ -494,6 +539,11 @@ AraSequencer::start(const VectorCommand &command)
         // evaluación con una finalización sintética, sin tarea de unidad.
         ++emptyCommands;
         state.completion.emplace();
+        // Una memoria sin elementos no accede a ninguna dirección: no puede
+        // fallar y se notifica a la CPU antes de su completed.
+        if (isMemory(command)) {
+            state.addressesChecked = true;
+        }
         return;
     }
 
@@ -526,9 +576,10 @@ AraSequencer::startCancelled(const VectorCommand &command)
 void
 AraSequencer::cancelYounger(std::size_t index)
 {
-    // Los activos posteriores son cargas (la barrera no deja convivir la
-    // memoria con otra cosa). Ninguno puede tener efectos: la VLSU traduce
-    // en orden y no traduce nada posterior a un fault.
+    // Los activos posteriores son memoria: la barrera de memoria, o la de
+    // seguridad de fault (3.5-A), no deja iniciar otra cosa detrás de una
+    // memoria sin direcciones comprobadas. Ninguno puede tener efectos: la
+    // VLSU traduce en orden y no traduce nada posterior a un fault.
     for (std::size_t i = index + 1; i < active.size(); ++i) {
         auto &state = active[i];
         panic_if(!isMemory(state.command),
@@ -557,6 +608,18 @@ AraSequencer::cancelYounger(std::size_t index)
     // Los que aún esperan en la cola se cerrarán sin empezar.
     for (const auto &key : queue.pendingKeys()) {
         cancelQueued.insert(key);
+    }
+}
+
+void
+AraSequencer::notifyAddressChecks()
+{
+    // En orden de inicio. El callback no modifica active.
+    for (auto &state : active) {
+        if (state.addressesChecked && !state.checkNotified) {
+            state.checkNotified = true;
+            completionEndpoint.addressesChecked(state.command.command);
+        }
     }
 }
 
@@ -640,6 +703,10 @@ AraSequencer::finishCompleted()
 void
 AraSequencer::evaluate()
 {
+    // 0. Notificar a la CPU las direcciones comprobadas, siempre antes de
+    //    la finalización del mismo comando.
+    notifyAddressChecks();
+
     // 1. Entregar las finalizaciones recibidas, en cualquier orden.
     const bool finished = finishCompleted();
 
@@ -762,6 +829,28 @@ AraSequencer::recvCompletion(const UnitCompletion &completion)
 }
 
 void
+AraSequencer::recvAddressesChecked(CommandKey command)
+{
+    detail::ActiveCommandState *found = nullptr;
+    for (auto &state : active) {
+        if (state.command.command == command) {
+            found = &state;
+            break;
+        }
+    }
+    // La VLSU informa una vez, antes de su finalización, y nunca de una
+    // tarea con fault o cancelada.
+    panic_if(!found || !isMemory(found->command) || !found->taskAccepted ||
+                 found->addressesChecked || found->completion ||
+                 found->cancelled,
+             "Unexpected memory address check");
+    found->addressesChecked = true;
+    ++addressChecks;
+    addressCheckTicks += curTick() - found->startedAt;
+    wakeup();
+}
+
+void
 AraSequencer::finish(std::size_t index)
 {
     panic_if(index >= active.size() || !active[index].completed(),
@@ -781,6 +870,12 @@ AraSequencer::finish(std::size_t index)
     completion.status = CompletionStatus::Success;
     completion.finalVstart = 0;
     completion.fpFlags = state.completion->fpFlags;
+
+    // Fase 3.5-A: una memoria con éxito ya notificó sus direcciones.
+    panic_if(isMemory(state.command) &&
+                 state.completion->status == UnitCompletionStatus::Success &&
+                 !state.checkNotified,
+             "Memory command completed before its address check");
 
     bool fault = false;
     if (state.completion->status == UnitCompletionStatus::MemoryFault) {

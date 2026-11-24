@@ -70,6 +70,14 @@ namespace gem5::vector_engine
  *   no se solapan con nada anterior pendiente; éstas lo comparan también
  *   a él, así que tampoco lo adelantan si comparten bytes.
  *
+ * Direcciones comprobadas (fase 3.5-A). Cuando el último fragmento de una
+ * transacción se traduce sin fault, el backend lo avisa con notifyTranslated
+ * (TaskKey y requestId del bloque), antes de su respuesta terminal. Desde
+ * ese momento el bloque ya no puede terminar con un fault de traducción;
+ * la VLSU agrega los avisos por tarea. Una transacción con fault o
+ * cancelada no avisa. El aviso se emite dentro de la respuesta de la MMU:
+ * el receptor sólo registra el estado y programa su progreso.
+ *
  * El propietario conecta getPort(), resuelve ContextID a ThreadContext y
  * proporciona la función que construye los faults de acceso del objetivo.
  * Los faults de traducción proceden directamente de la MMU del contexto.
@@ -93,12 +101,15 @@ class VectorMemoryBackend
     using ContextResolver = std::function<ThreadContext *(ContextID)>;
     using AccessFaultFactory = std::function<Fault(Addr, MemoryDirection)>;
     using ResponseSender = std::function<void(const VectorMemoryResponse &)>;
+    using TranslationNotifier =
+        std::function<void(const TaskKey &, RequestId)>;
 
     VectorMemoryBackend(ClockedObject &owner,
                         const MemoryBackendParameters &parameters,
                         ContextResolver resolve_context,
                         AccessFaultFactory access_fault,
-                        ResponseSender send_response);
+                        ResponseSender send_response,
+                        TranslationNotifier notify_translated);
     ~VectorMemoryBackend();
 
     VectorMemoryBackend(const VectorMemoryBackend &) = delete;
@@ -248,6 +259,7 @@ class VectorMemoryBackend
     ContextResolver resolveContext;
     AccessFaultFactory accessFault;
     ResponseSender sendResponse;
+    TranslationNotifier notifyTranslated;
     MemoryPort port;
     // En orden de aceptación, que es el orden de programa de los bloques.
     std::deque<std::unique_ptr<TransactionState>> transactions;

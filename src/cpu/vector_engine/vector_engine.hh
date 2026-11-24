@@ -150,6 +150,7 @@ class VectorEngine : public ClockedObject,
     void requireCpuBinding() const;
     ThreadContext *resolveContext(ContextID context_id) const;
     void accepted(CommandKey command) override;
+    void addressesChecked(CommandKey command) override;
     void completed(const VectorCompletion &completion) override;
     void scheduleDrainCheck();
     void checkDrain();

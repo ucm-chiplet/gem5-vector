@@ -61,6 +61,11 @@ class VectorEngine(ClockedObject):
     range_waw = Param.Bool(
         False, "Arithmetic WAW waits per VRF word instead of per command"
     )
+    memory_compute_overlap = Param.Bool(
+        False,
+        "Vector memory overlaps arithmetic and slides; younger non-memory "
+        "commands wait only for older memory address checks",
+    )
     range_war_release = Param.String(
         "read", "WAR word release: read (RVV limit) or result (Ara timing)"
     )

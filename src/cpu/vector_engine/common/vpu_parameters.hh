@@ -405,6 +405,11 @@ struct VpuParameters
     // inician solapados; cada writeback espera las escrituras y lecturas
     // anteriores de sus bytes. RAW y WAR conservan sus propias opciones.
     bool rangeWaw = false;
+    // Memoria junto a aritmética y slides (fase 3.5-A): sustituye la
+    // barrera de memoria por la de seguridad de fault. Lo que no es memoria
+    // espera a que la memoria anterior tenga sus direcciones comprobadas.
+    // Desactivado conserva la barrera y los tiempos del hito 2.
+    bool memoryComputeOverlap = false;
     uint16_t elenBits = 64;
     LaneParameters lane;
     BankParameters bank;

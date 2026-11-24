@@ -57,6 +57,15 @@ namespace gem5::vector_engine
  * store→load y store→store; véase VectorMemoryBackend). Esta VLSU no
  * compara direcciones: las virtuales no bastan para probar independencia.
  *
+ * Direcciones comprobadas (fase 3.5-A). El backend avisa cuando un bloque
+ * entregado queda traducido sin fault. Cuando una tarea ya ha planificado
+ * todos sus elementos y todos sus bloques pendientes están traducidos (los
+ * cerrados ya lo estaban), la VLSU informa al sequencer con
+ * sendAddressCheck, una vez y antes de su finalización. Una tarea con fault
+ * o cancelada no lo informa. Un bloque sin elementos activos no traduce y
+ * no lo retrasa. Un store traduce después de reunir sus datos del VRF, así
+ * que su comprobación llega más tarde que la de una carga del mismo tamaño.
+ *
  * Faults. Si un bloque informa Fault, no se planifica ninguno más; los
  * anteriores terminan, los posteriores ya entregados vuelven Cancelled
  * del backend y los aún no entregados se descartan aquí sin efectos. La
@@ -107,11 +116,13 @@ class AraVLSU
     using BoundaryQuery = std::function<MemoryBoundaries(ContextID)>;
     using VrfWakeup = std::function<void(LaneId)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
+    using AddressCheckSender = std::function<void(CommandKey)>;
 
     AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
             const VlsuParameters &parameters, unsigned address_bits,
             MemorySender send_memory, BoundaryQuery query_boundaries,
-            VrfWakeup wake_vrf, CompletionSender send_completion);
+            VrfWakeup wake_vrf, CompletionSender send_completion,
+            AddressCheckSender send_address_check);
     ~AraVLSU();
 
     AraVLSU(const AraVLSU &) = delete;
@@ -130,6 +141,9 @@ class AraVLSU
     // Las respuestas actualizan el estado y programan progreso posterior.
     // No ejecutan recursivamente el siguiente bloque dentro del callback.
     void recvMemoryResponse(const VectorMemoryResponse &response);
+    // Aviso del backend: el bloque requestId ya no puede fallar por
+    // traducción (fase 3.5-A). Sólo registra el estado y programa progreso.
+    void recvTranslated(const TaskKey &task, RequestId request_id);
     void recvVrfReadResponse(const ReadResponse &response);
     void recvVrfWriteAck(const WriteAck &ack);
     void wakeup();
@@ -239,6 +253,8 @@ class AraVLSU
         // Posterior a un fault: no produce efectos y se elimina en cuanto
         // no tiene accesos al VRF ni petición de memoria pendientes.
         bool cancelled = false;
+        // El backend tradujo todos sus fragmentos sin fault (fase 3.5-A).
+        bool translated = false;
     };
 
     struct TaskState
@@ -262,6 +278,8 @@ class AraVLSU
         uint32_t predicatesReceived = 0;
         uint32_t predicatesReserved = 0;
         std::deque<StoredPredicate> predicates;
+        // Ya se informó al sequencer de que sus direcciones no fallan.
+        bool addressesReported = false;
     };
 
     ModuleStats stats;
@@ -297,6 +315,7 @@ class AraVLSU
     BoundaryQuery queryBoundaries;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
+    AddressCheckSender sendAddressCheck;
     // Tareas aceptadas, en orden de programa.
     std::deque<TaskState> tasks;
     PredicateInput predicateInput;
@@ -328,6 +347,9 @@ class AraVLSU
     bool hasReadyWork() const;
     bool canPlan() const;
     bool canFinish(const TaskState &state) const;
+    // Todas las direcciones de la tarea están traducidas sin fault y aún no
+    // se ha informado al sequencer.
+    static bool addressesReady(const TaskState &state);
     void evaluate();
     void handleMemoryTransfer(BlockState &block, TransferResult result);
     void cancelAfterFault(TaskState &faulted);

@@ -16,7 +16,8 @@ namespace gem5::vector_engine
 AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  const VlsuParameters &parameters, unsigned address_bits,
                  MemorySender send_memory, BoundaryQuery query_boundaries,
-                 VrfWakeup wake_vrf, CompletionSender send_completion)
+                 VrfWakeup wake_vrf, CompletionSender send_completion,
+                 AddressCheckSender send_address_check)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
                 "Accepted vector load tasks"),
@@ -89,6 +90,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       queryBoundaries(std::move(query_boundaries)),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
+      sendAddressCheck(std::move(send_address_check)),
       predicateInput(*this),
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
@@ -101,8 +103,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
              "VLSU requires a 32-bit or 64-bit target address width");
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
-    fatal_if(!sendMemory || !queryBoundaries || !wakeVrf || !sendCompletion,
-             "VLSU requires memory, boundary, VRF and completion endpoints");
+    fatal_if(!sendMemory || !queryBoundaries || !wakeVrf || !sendCompletion ||
+                 !sendAddressCheck,
+             "VLSU requires memory, boundary, VRF, completion and address "
+             "check endpoints");
 
     // Un bloque empieza en un offset múltiplo del elemento, que puede quedar
     // en mitad de una palabra; por eso puede tocar una palabra más.
@@ -702,12 +706,25 @@ AraVLSU::canFinish(const TaskState &state) const
 }
 
 bool
+AraVLSU::addressesReady(const TaskState &state)
+{
+    if (state.addressesReported || state.fault || state.cancelled ||
+        state.nextElement != state.task.task.elements.end()) {
+        return false;
+    }
+    // Los bloques ya cerrados se tradujeron antes de enviarse a memoria.
+    return std::all_of(
+        state.blocks.begin(), state.blocks.end(),
+        [](const BlockState &block) { return block.translated; });
+}
+
+bool
 AraVLSU::hasReadyWork() const
 {
     // En GATHER, SCATTER y WAIT_MEMORY hay operaciones aceptadas: sólo sus
     // respuestas pueden avanzar el bloque. Sondear duplicaría sus efectos.
     for (const auto &state : tasks) {
-        if (canFinish(state)) {
+        if (canFinish(state) || addressesReady(state)) {
             return true;
         }
         for (const auto &block : state.blocks) {
@@ -811,6 +828,17 @@ AraVLSU::evaluate()
         }
     }
 
+    // Informar de las tareas cuyas direcciones ya no pueden fallar (fase
+    // 3.5-A), antes que de cualquier finalización: una tarea que termina
+    // en este evento informa primero de su comprobación.
+    std::vector<CommandKey> checked;
+    for (auto &state : tasks) {
+        if (addressesReady(state)) {
+            state.addressesReported = true;
+            checked.push_back(state.task.task.key.command);
+        }
+    }
+
     // Cerrar las tareas terminadas, en cualquier orden: una carga puede
     // terminar antes que otra anterior cuyos bloques ya no pueden fallar.
     // Se sacan primero y se notifican después, porque un callback puede
@@ -831,9 +859,30 @@ AraVLSU::evaluate()
             prepareBlock(tasks[*index]);
         }
     }
+    for (const auto &command : checked) {
+        sendAddressCheck(command);
+    }
     for (const auto &completion : completions) {
         sendCompletion(completion);
     }
+    wakeup();
+}
+
+void
+AraVLSU::recvTranslated(const TaskKey &task, RequestId request_id)
+{
+    auto *state = findTask(task.command);
+    panic_if(!state || state->task.task.key != task,
+             "Translation notice for an unknown VLSU task");
+    auto found = std::find_if(state->blocks.begin(), state->blocks.end(),
+                              [&](const auto &block) {
+                                  return block.request.requestId == request_id;
+                              });
+    // El backend sólo avisa de un bloque aceptado, antes de su respuesta.
+    panic_if(found == state->blocks.end() ||
+                 found->phase != Phase::WaitMemory || found->translated,
+             "Translation notice with wrong identity or phase");
+    found->translated = true;
     wakeup();
 }
 

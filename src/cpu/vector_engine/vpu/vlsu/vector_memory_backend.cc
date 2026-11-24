@@ -65,7 +65,7 @@ VectorMemoryBackend::FragmentState::finish(const Fault &fault,
 VectorMemoryBackend::VectorMemoryBackend(
     ClockedObject &owner, const MemoryBackendParameters &parameters,
     ContextResolver resolve_context, AccessFaultFactory access_fault,
-    ResponseSender send_response)
+    ResponseSender send_response, TranslationNotifier notify_translated)
     : stats(&owner, "memory", "logical memory requests"),
       loads(&stats, "loads", statistics::units::Count::get(),
             "Accepted logical load requests"),
@@ -119,6 +119,7 @@ VectorMemoryBackend::VectorMemoryBackend(
       resolveContext(std::move(resolve_context)),
       accessFault(std::move(access_fault)),
       sendResponse(std::move(send_response)),
+      notifyTranslated(std::move(notify_translated)),
       port(*this, owner.name() + ".vector_memory"),
       progressEvent([this] { evaluate(); }, owner.name() + ".vector_memory")
 {
@@ -131,8 +132,10 @@ VectorMemoryBackend::VectorMemoryBackend(
              "Vector memory requires a 32-bit or 64-bit address width");
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
-    fatal_if(!resolveContext || !accessFault || !sendResponse,
-             "Vector memory requires context, fault and response callbacks");
+    fatal_if(!resolveContext || !accessFault || !sendResponse ||
+                 !notifyTranslated,
+             "Vector memory requires context, fault, response and "
+             "translation callbacks");
 }
 
 VectorMemoryBackend::~VectorMemoryBackend()
@@ -547,6 +550,13 @@ VectorMemoryBackend::finishTranslation(FragmentState &fragment,
                      line_bytes - request->getPaddr() % line_bytes,
                  "Translated vector fragment crosses a physical cache line");
         fragment.phase = Phase::Ready;
+        // Último fragmento traducido sin fault (los anteriores también lo
+        // están, porque un fault detiene la traducción): el bloque ya no
+        // puede fallar por traducción (fase 3.5-A).
+        if (transaction.nextTranslation == transaction.fragments.size()) {
+            notifyTranslated(transaction.request.taskKey,
+                             transaction.request.requestId);
+        }
     }
     wakeup();
 }

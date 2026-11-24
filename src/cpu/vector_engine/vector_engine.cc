@@ -69,6 +69,7 @@ VectorEngine::makeConfiguration(const Params &params)
     config.rangeChaining = params.range_chaining;
     config.rangeWar = params.range_war;
     config.rangeWaw = params.range_waw;
+    config.memoryComputeOverlap = params.memory_compute_overlap;
     // Momento de liberación de WAR; sólo actúa con range_war.
     if (params.range_war_release == "read") {
         config.warRelease = WarRelease::Read;
@@ -390,7 +391,7 @@ VectorEngine::VectorEngine(const Params &params)
         [this](const SlideTask &task) { return slideUnit->acceptTask(task); },
         // Entrega a MaskUnit el reparto de v0 de un comando enmascarado.
         [this](const MaskTask &task) { return maskUnit->acceptTask(task); },
-        std::move(range_chaining));
+        std::move(range_chaining), vpuParameters.memoryComputeOverlap);
 
     // Cada comando aritmético activo tiene como máximo una tarea en el
     // distribuidor, de modo que su capacidad deriva de max_active_commands.
@@ -479,6 +480,10 @@ VectorEngine::VectorEngine(const Params &params)
         // Informa al sequencer de la carga o store terminados.
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
+        },
+        // Y antes, de que sus direcciones ya no pueden fallar (3.5-A).
+        [this](CommandKey command) {
+            sequencer->recvAddressesChecked(command);
         });
 
     memoryBackend = std::make_unique<VectorMemoryBackend>(
@@ -496,6 +501,10 @@ VectorEngine::VectorEngine(const Params &params)
         // Devuelve a la VLSU la respuesta lógica de memoria.
         [this](const VectorMemoryResponse &response) {
             vlsu->recvMemoryResponse(response);
+        },
+        // Avisa a la VLSU del bloque traducido sin fault (fase 3.5-A).
+        [this](const TaskKey &task, RequestId request_id) {
+            vlsu->recvTranslated(task, request_id);
         });
 
     // Bind every persistent input before any module can receive work.
@@ -743,6 +752,18 @@ VectorEngine::accepted(CommandKey command)
 {
     requireCpuBinding();
     cpuEndpoint->accepted(command);
+}
+
+/**
+ * Reenvía a MinorCPU que un comando de memoria ya no puede fallar por
+ * traducción (fase 3.5-A). AraSequencer lo llama antes de su completed.
+ */
+void
+VectorEngine::addressesChecked(CommandKey command)
+{
+    requireCpuBinding();
+    DPRINTF(VectorTimeline, "addresses-checked cmd=%llu\n", command.commandId);
+    cpuEndpoint->addressesChecked(command);
 }
 
 /**
