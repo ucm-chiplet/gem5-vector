@@ -106,6 +106,9 @@ enum class InterconnectModelKind : uint8_t
  *   esos bits. Los tamaños de fuente y destino no coinciden: un byte de
  *   máscara controla ocho elementos.
  *
+ * - Contribution: valor parcial de un trabajo colectivo hacia el nodo que
+ *   lo combina (fase 3.6-C). Fuente y destino tienen el tamaño del valor.
+ *
  * El receptor de cada lane separa las clases por este campo. La red las
  * trata igual, con las mismas capacidades y el mismo arbitraje, y cuenta
  * sus estadísticas también por clase (fase 3.6-B). Una clase nueva se
@@ -115,9 +118,10 @@ enum class TransferKind : uint8_t
 {
     RegisterMove,
     Predicate,
+    Contribution,
 };
 
-inline constexpr std::size_t NumTransferKinds = 2;
+inline constexpr std::size_t NumTransferKinds = 3;
 
 /** Nombre de la clase en las estadísticas por clase de la red. */
 inline const char *
@@ -128,6 +132,8 @@ transferKindName(TransferKind kind)
             return "registerMove";
         case TransferKind::Predicate:
             return "predicate";
+        case TransferKind::Contribution:
+            return "contribution";
     }
     return "unknown";
 }

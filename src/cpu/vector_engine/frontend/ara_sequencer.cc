@@ -18,7 +18,9 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
                            uint32_t vlen_bytes, uint32_t max_active_commands,
                            ArithmeticSender send_arithmetic,
                            MemorySender send_memory, SlideSender send_slide,
-                           MaskSender send_mask, RangeChaining range_chaining,
+                           MaskSender send_mask,
+                           CollectiveSender send_collective,
+                           RangeChaining range_chaining,
                            bool memory_compute_overlap)
     : stats(&owner, "sequencer", "commands"),
       arithmeticCommands(&stats, "arithmeticCommands",
@@ -44,12 +46,10 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       chainedStarts(&stats, "chainedStarts", statistics::units::Count::get(),
                     "Commands started with a RAW hazard left to word "
                     "availability (range chaining)"),
-      rangeWarStarts(&stats, "rangeWarStarts",
-                     statistics::units::Count::get(),
+      rangeWarStarts(&stats, "rangeWarStarts", statistics::units::Count::get(),
                      "Commands started with a WAR hazard left to word "
                      "availability (range WAR)"),
-      rangeWawStarts(&stats, "rangeWawStarts",
-                     statistics::units::Count::get(),
+      rangeWawStarts(&stats, "rangeWawStarts", statistics::units::Count::get(),
                      "Commands started with a WAW hazard left to word "
                      "availability (range WAW)"),
       multiActiveTicks(&stats, "multiActiveTicks",
@@ -105,13 +105,15 @@ AraSequencer::AraSequencer(ClockedObject &owner, CommandQueue &queue,
       sendMemory(std::move(send_memory)),
       sendSlide(std::move(send_slide)),
       sendMask(std::move(send_mask)),
+      sendCollective(std::move(send_collective)),
       rangeChaining(std::move(range_chaining)),
       progressEvent([this] { evaluate(); }, owner.name() + ".ara_sequencer")
 {
     fatal_if(vlenBytes == 0, "AraSequencer requires nonzero VLEN");
     fatal_if(maxActiveCommands == 0,
              "AraSequencer requires at least one active command");
-    fatal_if(!sendArithmetic || !sendMemory || !sendSlide || !sendMask,
+    fatal_if(!sendArithmetic || !sendMemory || !sendSlide || !sendMask ||
+                 !sendCollective,
              "AraSequencer requires all task senders");
     fatal_if(static_cast<bool>(rangeChaining.open) !=
                  static_cast<bool>(rangeChaining.close),
@@ -701,6 +703,9 @@ AraSequencer::sendPendingTasks()
         } else if (const auto *slide =
                        std::get_if<SlideTask>(&*active[i].task)) {
             result = sendSlide(*slide);
+        } else if (const auto *collective =
+                       std::get_if<CollectiveTask>(&*active[i].task)) {
+            result = sendCollective(*collective);
         } else {
             result = sendMemory(std::get<MemoryTask>(*active[i].task));
         }
@@ -825,6 +830,13 @@ AraSequencer::recvCompletion(const UnitCompletion &completion)
 
     panic_if(found->completion.has_value(), "Duplicate task completion");
 
+    // Sólo un trabajo colectivo con destino escalar devuelve un valor
+    // (fase 3.6-C), y sólo con Success.
+    panic_if(completion.scalarValue &&
+                 (task.unit != VectorUnitClass::Collective ||
+                  completion.status != UnitCompletionStatus::Success),
+             "Unexpected scalar value in a unit completion");
+
     switch (completion.status) {
         case UnitCompletionStatus::Success:
             panic_if(completion.fault.has_value(),
@@ -930,6 +942,22 @@ AraSequencer::finish(std::size_t index)
         panic_if(!state.cancelled, "Cancelled task of a live command");
         completion.status = CompletionStatus::Cancelled;
         ++cancelledCommands;
+    } else if (state.completion->scalarValue) {
+        // Ruta del retorno escalar (3.2-D): el comando declara su registro
+        // destino como ScalarDestination; la unidad entrega el valor ya
+        // adaptado. CpuVectorInterface lo rechaza hasta que Minor publique
+        // el registro al retirar (tarea N4).
+        std::optional<ScalarDestination> destination;
+        for (const auto &operand : describeOperands(state.command)) {
+            if (const auto *scalar =
+                    std::get_if<ScalarDestination>(&operand.value)) {
+                destination = *scalar;
+            }
+        }
+        panic_if(!destination, "Scalar result for a command without rd");
+        completion.scalarResult =
+            ScalarResult{destination->index, destination->registerClass,
+                         *state.completion->scalarValue};
     }
 
     // La unidad ya confirmó todos sus writebacks: los registros quedan

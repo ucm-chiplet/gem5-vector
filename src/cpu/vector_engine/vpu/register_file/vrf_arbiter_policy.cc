@@ -46,7 +46,8 @@ VrfArbiterPolicy::priorityLevel(VrfRequesterGroup group)
     // Reparto de Ara (operand_requester.sv): las colas de operandos de ALU
     // y MFPU y sus resultados van en el árbitro de alta prioridad; máscara,
     // store (StA), slide y carga, en el de baja. Aquí la VLSU reúne las
-    // lecturas de store y las escrituras de carga.
+    // lecturas de store y las escrituras de carga. CollectiveUnit (3.6-C)
+    // va en el nivel bajo: en Ara la fase entre lanes usa la SLDU.
     switch (group) {
         case VrfRequesterGroup::AluOperand:
         case VrfRequesterGroup::FpuOperand:
@@ -55,6 +56,7 @@ VrfArbiterPolicy::priorityLevel(VrfRequesterGroup group)
         case VrfRequesterGroup::Vlsu:
         case VrfRequesterGroup::Slide:
         case VrfRequesterGroup::Mask:
+        case VrfRequesterGroup::Collective:
             return LowLevel;
     }
     panic("Unknown VRF requester group");

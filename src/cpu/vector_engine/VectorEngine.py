@@ -239,6 +239,17 @@ class VectorEngine(ClockedObject):
     mask_v0_buffer_words = Param.UInt32(
         2, "v0 words read or in flight until all their predicates leave"
     )
+    # CollectiveUnit (fase 3.6-C): trabajos que reúnen varias lanes. Ningún
+    # comando los activa todavía.
+    collective_vrf_inputs_per_lane = Param.UInt32(
+        1, "Persistent collective word-access inputs per lane register file"
+    )
+    collective_source_buffers_per_lane = Param.UInt32(
+        2, "Source words per lane read or in flight until combined"
+    )
+    collective_combine_latency = Param.UInt32(
+        1, "VPU cycles a lane combiner takes per source word or contribution"
+    )
     address_bits = Param.Unsigned("Target address width: 32 or 64")
     target_byte_order = Param.ByteOrder("Target CPU byte order")
 

@@ -29,9 +29,12 @@
 #ifndef __CPU_VECTOR_ENGINE_COMMON_BACKEND_TASK_HH__
 #define __CPU_VECTOR_ENGINE_COMMON_BACKEND_TASK_HH__
 
+#include <cstdint>
 #include <optional>
+#include <variant>
 
 #include "cpu/vector_engine/common/fp_types.hh"
+#include "cpu/vector_engine/common/operand_types.hh"
 #include "cpu/vector_engine/common/unit_task.hh"
 #include "cpu/vector_engine/common/vector_reg_ref.hh"
 #include "cpu/vector_engine/interface/vector_command.hh"
@@ -128,6 +131,70 @@ struct MaskTask
     ByteRange destinationRange;
     uint16_t destinationEewBits = 0;
     VectorUnitClass consumer = VectorUnitClass::Invalid;
+    bool checkAvailability = false;
+};
+
+/**
+ * Operación con la que un trabajo colectivo combina dos valores (fase
+ * 3.6-C). Es una descripción semántica, no un opcode: cada familia RVV que
+ * active un trabajo colectivo elige la suya. Las enteras (vredsum,
+ * vredmin[u], vredmax[u], RVV 1.0, edición 20240411, Vector Single-Width
+ * Integer Reduction Instructions) ya tienen su combinación. Las FP y las
+ * de máscara (vcpop.m, vfirst.m) están representadas, pero la unidad las
+ * rechaza hasta que su fase las active (hitos 4 y 5).
+ */
+enum class CollectiveOperation : uint8_t
+{
+    Invalid,
+    IntegerSum,
+    IntegerMin,
+    IntegerMinUnsigned,
+    IntegerMax,
+    IntegerMaxUnsigned,
+    FloatSum,
+    FloatMin,
+    FloatMax,
+    MaskPopCount,
+    MaskFirstIndex,
+};
+
+/**
+ * Orden que la operación exige al combinar. Unordered admite cualquier
+ * agrupación (árbol, anillo, dos niveles). Sequential exige el orden de
+ * los elementos, como vfredosum.vs; en Ara se recorre elemento a elemento
+ * (OSUM_REDUCTION) y no puede usar parciales por lane. Se representa para
+ * no cerrar el contrato; la unidad aún no lo ejecuta.
+ */
+enum class CollectiveOrder : uint8_t
+{
+    Unordered,
+    Sequential,
+};
+
+/**
+ * Trabajo colectivo (fase 3.6-C): reúne los elementos activos [vstart, vl)
+ * del grupo source en un valor, combinado con la semilla seed[0] si la
+ * hay, y lo escribe en el elemento 0 de un grupo vectorial (reducciones,
+ * vd[0]) o lo devuelve como resultado escalar (vcpop.m, vfirst.m, por la
+ * ruta de la 3.2-D). Todos los elementos usan SEW (config.sewBits);
+ * widening y EEW por operando llegarán con sus familias.
+ *
+ * AraSequencer la creará cuando un comando lo requiera; en la 3.6-C
+ * ningún comando lo hace todavía. task.unit debe ser Collective.
+ * checkAvailability tiene el mismo sentido que en las demás tareas: el
+ * comando está registrado en la disponibilidad por palabras.
+ */
+struct CollectiveTask
+{
+    UnitTask task;
+    VectorConfig config;
+    CollectiveOperation operation = CollectiveOperation::Invalid;
+    CollectiveOrder order = CollectiveOrder::Unordered;
+    VectorRegRef source;
+    // Grupo cuyo elemento 0 es la semilla (vs1 en las reducciones).
+    std::optional<VectorRegRef> seed;
+    // Elemento 0 de un grupo vectorial o registro escalar de la CPU.
+    std::variant<VectorRegRef, ScalarDestination> destination;
     bool checkAvailability = false;
 };
 

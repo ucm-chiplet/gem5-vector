@@ -21,7 +21,8 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
                                    LaneId lane_id, ResponsePort lane_responses,
                                    ResponsePort vlsu_responses,
                                    ResponsePort slide_responses,
-                                   ResponsePort mask_responses)
+                                   ResponsePort mask_responses,
+                                   ResponsePort collective_responses)
     : stats(&owner, "lrf" + std::to_string(lane_id), "VRF accesses"),
       reads(&stats, "reads", statistics::units::Count::get(),
             "Granted operand and VLSU reads"),
@@ -72,6 +73,7 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
       vlsuResponses(std::move(vlsu_responses)),
       slideResponses(std::move(slide_responses)),
       maskResponses(std::move(mask_responses)),
+      collectiveResponses(std::move(collective_responses)),
       policy(arbitration),
       arbitrationEvent([this] { arbitrate(); },
                        owner.name() + ".lrf" + std::to_string(lane_id) +
@@ -84,7 +86,9 @@ LaneRegisterFile::LaneRegisterFile(ClockedObject &owner,
     fatal_if(!laneResponses.sendRead || !laneResponses.sendWriteAck ||
                  !vlsuResponses.sendRead || !vlsuResponses.sendWriteAck ||
                  !slideResponses.sendRead || !slideResponses.sendWriteAck ||
-                 !maskResponses.sendRead || !maskResponses.sendWriteAck,
+                 !maskResponses.sendRead || !maskResponses.sendWriteAck ||
+                 !collectiveResponses.sendRead ||
+                 !collectiveResponses.sendWriteAck,
              "LRF requires read and write acknowledgement endpoints");
     fatal_if(geometry.banksPerLane > std::numeric_limits<int>::max(),
              "LRF bank statistics exceed representable size");
@@ -453,6 +457,10 @@ LaneRegisterFile::traceCandidates(
             kind = "lane";
         } else if (c.key.requester.kind == VrfRequesterKind::Vlsu) {
             kind = "vlsu";
+        } else if (c.key.requester.kind == VrfRequesterKind::Mask) {
+            kind = "mask";
+        } else if (c.key.requester.kind == VrfRequesterKind::Collective) {
+            kind = "collective";
         }
         const std::string &port_name =
             inputs[i].name.empty() ? std::string("-") : inputs[i].name;
@@ -557,6 +565,8 @@ LaneRegisterFile::responsePort(const VrfRequester &requester) const
             return slideResponses;
         case VrfRequesterKind::Mask:
             return maskResponses;
+        case VrfRequesterKind::Collective:
+            return collectiveResponses;
         default:
             panic("Invalid requester kind in an LRF response");
     }

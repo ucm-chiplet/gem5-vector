@@ -38,10 +38,11 @@ namespace gem5::vector_engine
 /**
  * Receptor único de una lane en la red, que reparte cada paquete según su
  * clase de tráfico (TransferKind): los movimientos de registro van al
- * agente de SlideUnit y los predicados a la cola de máscaras de la lane
- * (fase 3.2). La red sigue viendo un receptor por destino y no conoce las
- * clases; cada receptor final reserva su propio recurso, así que una clase
- * llena no retiene a la otra más allá de la capacidad común de la red.
+ * agente de SlideUnit, los predicados a la cola de máscaras de la lane
+ * (fase 3.2) y las contribuciones al agente de CollectiveUnit (3.6-C). La red
+ * sigue viendo un receptor por destino y no conoce las clases; cada receptor
+ * final reserva su propio recurso, así que una clase llena no retiene a la
+ * otra más allá de la capacidad común de la red.
  *
  * No guarda estado: una reserva y su entrega posterior van al mismo
  * receptor porque ambas se eligen por el kind del mismo paquete. Los
@@ -51,8 +52,11 @@ class EndpointDemux : public InterconnectReceiver
 {
   public:
     EndpointDemux(InterconnectReceiver &register_moves,
-                  InterconnectReceiver &predicates)
-        : registerMoves(register_moves), predicates(predicates)
+                  InterconnectReceiver &predicates,
+                  InterconnectReceiver &contributions)
+        : registerMoves(register_moves),
+          predicates(predicates),
+          contributions(contributions)
     {}
 
     bool
@@ -71,6 +75,7 @@ class EndpointDemux : public InterconnectReceiver
   private:
     InterconnectReceiver &registerMoves;
     InterconnectReceiver &predicates;
+    InterconnectReceiver &contributions;
 
     InterconnectReceiver &
     target(TransferKind kind)
@@ -80,6 +85,8 @@ class EndpointDemux : public InterconnectReceiver
                 return registerMoves;
             case TransferKind::Predicate:
                 return predicates;
+            case TransferKind::Contribution:
+                return contributions;
         }
         panic("Interconnect packet of an unknown transfer kind");
     }

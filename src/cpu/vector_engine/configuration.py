@@ -262,6 +262,23 @@ class MaskConfiguration:
 
 
 @dataclass(frozen=True)
+class CollectiveConfiguration:
+    """Recursos de CollectiveUnit (fase 3.6-C del hito 3).
+
+    Es la estructura de los trabajos colectivos (reducciones y retornos
+    escalares de los hitos 4 y 5); ningún comando la activa todavía.
+    vrf_inputs_per_lane son las entradas que ofrece a cada LRF.
+    source_buffers_per_lane son palabras fuente leídas o en lectura hasta
+    combinarlas. combine_latency son los ciclos que ocupa el combinador de
+    una lane por palabra o contribución recibida.
+    """
+
+    vrf_inputs_per_lane: int = 1
+    source_buffers_per_lane: int = 2
+    combine_latency: int = 1
+
+
+@dataclass(frozen=True)
 class VpuConfiguration:
     """Reúne las elecciones para construir una VPU en una sola descripción.
 
@@ -319,6 +336,9 @@ class VpuConfiguration:
     )
     slide: SlideConfiguration = field(default_factory=SlideConfiguration)
     mask: MaskConfiguration = field(default_factory=MaskConfiguration)
+    collective: CollectiveConfiguration = field(
+        default_factory=CollectiveConfiguration
+    )
     supported_sews: Tuple[int, ...] = (16, 32)
     supported_lmuls: Tuple[int, ...] = (0,)
     elen_bits: int = 64
@@ -392,12 +412,16 @@ class VpuConfiguration:
             ),
             "interconnect_transit_latency": self.interconnect.transit_latency,
         }
-        # Los campos de SlideUnit toman el prefijo slide_ y los de
-        # MaskUnit, mask_.
+        # Los campos de SlideUnit toman el prefijo slide_, los de MaskUnit,
+        # mask_, y los de CollectiveUnit, collective_.
         for member in fields(self.slide):
             result[f"slide_{member.name}"] = getattr(self.slide, member.name)
         for member in fields(self.mask):
             result[f"mask_{member.name}"] = getattr(self.mask, member.name)
+        for member in fields(self.collective):
+            result[f"collective_{member.name}"] = getattr(
+                self.collective, member.name
+            )
         # Cada campo de la ALU o la FPU se convierte en el parámetro con el
         # prefijo de su unidad; las tuplas se copian como listas.
         for name in ("alu", "fpu"):

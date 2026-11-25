@@ -57,7 +57,10 @@ struct ActiveCommandState
 
     // AraSequencer crea una tarea para [vstart, vl), salvo si está vacío.
     // Conserva el mismo descriptor y TaskKey cuando la unidad devuelve Retry.
-    std::optional<std::variant<ArithmeticTask, MemoryTask, SlideTask>> task;
+    // CollectiveTask (fase 3.6-C) aún no la crea ningún comando.
+    std::optional<
+        std::variant<ArithmeticTask, MemoryTask, SlideTask, CollectiveTask>>
+        task;
 
     // La unidad la ha aceptado, pero no terminado; AraSequencer no la reenvía.
     bool taskAccepted = false;
@@ -199,6 +202,10 @@ class AraSequencer
     using MemorySender = std::function<TransferResult(const MemoryTask &)>;
     using SlideSender = std::function<TransferResult(const SlideTask &)>;
     using MaskSender = std::function<TransferResult(const MaskTask &)>;
+    // Trabajos colectivos (fase 3.6-C), conectados a CollectiveUnit. Ningún
+    // comando los crea todavía: makeTask no produce CollectiveTask.
+    using CollectiveSender =
+        std::function<TransferResult(const CollectiveTask &)>;
 
     /**
      * Ganchos de los riesgos por rangos. open registra, en orden de inicio,
@@ -232,6 +239,7 @@ class AraSequencer
                  uint32_t vlen_bytes, uint32_t max_active_commands,
                  ArithmeticSender send_arithmetic, MemorySender send_memory,
                  SlideSender send_slide, MaskSender send_mask,
+                 CollectiveSender send_collective,
                  RangeChaining range_chaining, bool memory_compute_overlap);
 
     ~AraSequencer();
@@ -257,7 +265,8 @@ class AraSequencer
     }
 
   private:
-    using BackendTask = std::variant<ArithmeticTask, MemoryTask, SlideTask>;
+    using BackendTask =
+        std::variant<ArithmeticTask, MemoryTask, SlideTask, CollectiveTask>;
 
     /** Causas, no excluyentes, por las que la cabeza no puede iniciar. */
     struct StartBlockers
@@ -327,6 +336,7 @@ class AraSequencer
     MemorySender sendMemory;
     SlideSender sendSlide;
     MaskSender sendMask;
+    CollectiveSender sendCollective;
     RangeChaining rangeChaining;
 
     // Comandos iniciados, en orden de inicio (de más antiguo a más joven).

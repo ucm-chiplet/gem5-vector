@@ -40,6 +40,7 @@
 #include "cpu/vector_engine/frontend/ara_sequencer.hh"
 #include "cpu/vector_engine/frontend/command_queue.hh"
 #include "cpu/vector_engine/frontend/task_distributor.hh"
+#include "cpu/vector_engine/vpu/collective/collective_unit.hh"
 #include "cpu/vector_engine/vpu/interconnect/endpoint_demux.hh"
 #include "cpu/vector_engine/vpu/interconnect/interconnect_stats.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
@@ -210,6 +211,13 @@ VectorEngine::makeConfiguration(const Params &params)
     fatal_if(!config.mask.currentProfile(),
              "Mask unit requires positive VRF inputs, task entries and v0 "
              "buffers");
+    // Unidad de trabajos colectivos (fase 3.6-C).
+    config.collective = {params.collective_vrf_inputs_per_lane,
+                         params.collective_source_buffers_per_lane,
+                         params.collective_combine_latency};
+    fatal_if(!config.collective.currentProfile(),
+             "Collective unit requires positive VRF inputs, source buffers "
+             "and combine latency");
 
     // Comprobar primero dimensiones y límites generales de esta fase.
     const auto bytes = config.vrf.vlenBytes;
@@ -398,6 +406,10 @@ VectorEngine::VectorEngine(const Params &params)
         [this](const SlideTask &task) { return slideUnit->acceptTask(task); },
         // Entrega a MaskUnit el reparto de v0 de un comando enmascarado.
         [this](const MaskTask &task) { return maskUnit->acceptTask(task); },
+        // Entrega a CollectiveUnit un trabajo colectivo (fase 3.6-C).
+        [this](const CollectiveTask &task) {
+            return collectiveUnit->acceptTask(task);
+        },
         std::move(range_chaining), vpuParameters.memoryComputeOverlap);
 
     // Cada comando aritmético activo tiene como máximo una tarea en el
@@ -456,6 +468,15 @@ VectorEngine::VectorEngine(const Params &params)
                 // No escribe el VRF: un WriteAck sería un error.
                 [this](const WriteAck &ack) {
                     maskUnit->recvVrfWriteAck(ack);
+                }},
+            LaneRegisterFile::ResponsePort{
+                // CollectiveUnit recibe las palabras fuente y la semilla.
+                [this](const ReadResponse &response) {
+                    collectiveUnit->recvVrfReadResponse(response);
+                },
+                // Y la confirmación del elemento 0 del destino.
+                [this](const WriteAck &ack) {
+                    collectiveUnit->recvVrfWriteAck(ack);
                 }}));
 
         lanes.push_back(std::make_unique<AraLane>(
@@ -560,11 +581,25 @@ VectorEngine::VectorEngine(const Params &params)
             sequencer->recvCompletion(completion);
         });
 
+    // Reúne contribuciones de las lanes por la red y escribe el resultado
+    // (fase 3.6-C). Ningún comando le entrega trabajo todavía.
+    collectiveUnit = std::make_unique<CollectiveUnit>(
+        *this, mapper, vpuParameters.collective, *network, availability,
+        targetByteOrder,
+        [this](LaneId lane_id) {
+            panic_if(lane_id >= registerFiles.size(),
+                     "VectorEngine received an invalid VRF destination");
+            registerFiles[lane_id]->wakeup();
+        },
+        [this](const UnitCompletion &completion) {
+            sequencer->recvCompletion(completion);
+        });
+
     // Lane inputs (operand streams, then one writeback per context) precede
-    // the VLSU inputs, then the slide inputs and the mask inputs; the order
+    // the VLSU inputs, then the slide, mask and collective inputs; the order
     // is stable. Each lane receives its network packets through a demux
-    // that sends register moves to its slide agent and predicates to its
-    // predicate queue.
+    // that sends register moves to its slide agent, predicates to its
+    // predicate queue and contributions to its collective agent.
     for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
         for (auto &port : lanes[lane_id]->vrfPorts()) {
             registerFiles[lane_id]->bindRequestPort(std::move(port));
@@ -590,9 +625,16 @@ VectorEngine::VectorEngine(const Params &params)
             port.group = VrfRequesterGroup::Mask;
             registerFiles[lane_id]->bindRequestPort(std::move(port));
         }
+        for (uint32_t input = 0;
+             input < vpuParameters.collective.vrfInputsPerLane; ++input) {
+            auto port = collectiveUnit->vrfPort(lane_id, input);
+            port.name = "Collective" + std::to_string(input);
+            port.group = VrfRequesterGroup::Collective;
+            registerFiles[lane_id]->bindRequestPort(std::move(port));
+        }
         endpoints.push_back(std::make_unique<EndpointDemux>(
-            slideUnit->receiver(lane_id),
-            lanes[lane_id]->predicateReceiver()));
+            slideUnit->receiver(lane_id), lanes[lane_id]->predicateReceiver(),
+            collectiveUnit->receiver(lane_id)));
         network->bindReceiver(lane_id, *endpoints.back());
         if (!availability.empty()) {
             registerFiles[lane_id]->attachAvailability(*availability[lane_id]);
@@ -614,8 +656,8 @@ VectorEngine::~VectorEngine()
         deschedule(drainEvent);
     }
     // LRF idle checks consult bound producer ports. Destroy the arbiters
-    // while lanes, VLSU, slide and mask units still exist, before reverse
-    // member destruction.
+    // while lanes, VLSU, slide, mask and collective units still exist,
+    // before reverse member destruction.
     registerFiles.clear();
 }
 
@@ -799,8 +841,8 @@ VectorEngine::isIdle() const
 {
     if (!commandQueue->isIdle() || !sequencer->isIdle() ||
         !distributor->isIdle() || !vlsu->isIdle() || !slideUnit->isIdle() ||
-        !maskUnit->isIdle() || !network->isIdle() ||
-        !memoryBackend->isIdle()) {
+        !maskUnit->isIdle() || !collectiveUnit->isIdle() ||
+        !network->isIdle() || !memoryBackend->isIdle()) {
         return false;
     }
     for (const auto &lane : lanes) {

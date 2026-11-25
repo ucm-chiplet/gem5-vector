@@ -43,7 +43,8 @@ InterconnectPacket::valid(const InterconnectCapabilities &caps) const
     // un predicado lleva bytes de v0 que controlan una palabra destino de
     // otro tamaño (TransferKind). En ambos los datos son los de la fuente.
     bool shape = false;
-    if (kind == TransferKind::RegisterMove) {
+    if (kind == TransferKind::RegisterMove ||
+        kind == TransferKind::Contribution) {
         shape = sourceRange.size == destinationRange.size;
     } else if (kind == TransferKind::Predicate) {
         shape = true;

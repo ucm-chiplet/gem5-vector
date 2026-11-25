@@ -66,6 +66,10 @@ struct UnitCompletion
     std::optional<FaultInfo> fault;
     // OR de los flags de todas las lanes; memoria y enteros devuelven cero.
     FpExceptionFlags fpFlags = 0;
+    // Resultado escalar ya adaptado al registro destino (contrato de la
+    // 3.2-D), de un trabajo colectivo con ScalarDestination (fase 3.6-C).
+    // Sólo con Success; las demás unidades lo dejan vacío.
+    std::optional<RegVal> scalarValue;
 };
 
 } // namespace gem5::vector_engine

@@ -54,6 +54,7 @@ class InterconnectStats;
 class LaneRegisterFile;
 class MaskUnit;
 class SlideUnit;
+class CollectiveUnit;
 class TaskDistributor;
 class VectorInterconnect;
 
@@ -140,6 +141,8 @@ class VectorEngine : public ClockedObject,
     std::unique_ptr<AraVLSU> vlsu;
     std::unique_ptr<SlideUnit> slideUnit;
     std::unique_ptr<MaskUnit> maskUnit;
+    // Trabajos colectivos (fase 3.6-C); ningún comando los crea todavía.
+    std::unique_ptr<CollectiveUnit> collectiveUnit;
     std::unique_ptr<VectorMemoryBackend> memoryBackend;
     // Receptor de red de cada lane: reparte slides y predicados. Se
     // destruye antes que los receptores finales a los que apunta.

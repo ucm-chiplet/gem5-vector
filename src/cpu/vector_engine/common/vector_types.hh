@@ -199,7 +199,9 @@ enum class ScalarRegisterClass : uint8_t
  * AraSequencer usa este valor para indicar la unidad responsable de la tarea.
  * Lanes corresponde al reparto aritmético; Vlsu, a las operaciones de
  * memoria; Slide, a los movimientos entre elementos de SlideUnit; Mask, al
- * reparto de los bits de v0 de un comando enmascarado (MaskUnit, fase 3.2).
+ * reparto de los bits de v0 de un comando enmascarado (MaskUnit, fase 3.2);
+ * Collective, a los trabajos que reúnen contribuciones de varias lanes
+ * (CollectiveUnit, fase 3.6-C), aún sin ningún comando que los cree.
  */
 enum class VectorUnitClass : uint8_t
 {
@@ -208,6 +210,7 @@ enum class VectorUnitClass : uint8_t
     Vlsu,
     Slide,
     Mask,
+    Collective,
 };
 
 } // namespace gem5::vector_engine

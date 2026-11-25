@@ -379,6 +379,29 @@ struct MaskParameters
 };
 
 /**
+ * Recursos de CollectiveUnit (fase 3.6-C), la unidad global de trabajos
+ * colectivos, con un agente por lane.
+ *
+ * - vrfInputsPerLane: entradas persistentes que ofrece a cada LRF.
+ * - sourceBuffersPerLane: palabras fuente leídas o en lectura cuyo valor
+ *   aún no se ha combinado con el parcial de la lane.
+ * - combineLatency: ciclos VPU que ocupa el combinador de una lane al
+ *   combinar una palabra fuente o una contribución recibida.
+ */
+struct CollectiveParameters
+{
+    uint32_t vrfInputsPerLane = 1;
+    uint32_t sourceBuffersPerLane = 2;
+    uint32_t combineLatency = 1;
+
+    bool
+    currentProfile() const
+    {
+        return vrfInputsPerLane && sourceBuffersPerLane && combineLatency;
+    }
+};
+
+/**
  * Configuración que VectorEngine conserva durante toda la simulación.
  * Cada módulo recibe su parte por referencia y no la modifica.
  */
@@ -425,6 +448,7 @@ struct VpuParameters
     InterconnectParameters interconnect;
     SlideParameters slide;
     MaskParameters mask;
+    CollectiveParameters collective;
     MappingPolicyKind mapping = MappingPolicyKind::WordStriped;
 };
 
