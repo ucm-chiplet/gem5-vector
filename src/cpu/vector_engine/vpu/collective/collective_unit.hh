@@ -77,7 +77,13 @@ class CollectiveCombinePlan
  * Ara hace la fase local en la ALU o la MFPU de cada lane; aquí la hace el
  * combinador del agente, con su propia latencia, para no tocar el
  * pipeline de las lanes antes de tener una instrucción que lo ejercite.
- * La primera familia que la active decidirá si mantiene esta ubicación.
+ * Esta ubicación es provisional: al activar la primera reducción (fase
+ * 4.4), vs2 se leerá por las colas de operandos de la lane, la fase local
+ * pasará a la ALU o la MFPU y el paso entre lanes ocupará el recurso de
+ * slides, como la SLDU de Ara. Este agente quedará como orquestador de la
+ * fase entre lanes y del final; el peticionario Collective y
+ * combineLatency desaparecerán. Hasta entonces, los tiempos de reducción
+ * no son comparables con Ara (véase el documento de la fase 3.6-C).
  *
  * Fases de un trabajo:
  *
