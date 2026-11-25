@@ -74,8 +74,10 @@ class VectorInterconnect
 {
   public:
     // Registra el instante absoluto de simulación y el número de bytes útiles.
-    using Observer = std::function<void(TransportObservation, TransferKey,
-                                        Tick, LaneId, LaneId, uint32_t)>;
+    // La clase permite contar por tipo de tráfico (fase 3.6-B).
+    using Observer =
+        std::function<void(TransportObservation, TransferKey, TransferKind,
+                           Tick, LaneId, LaneId, uint32_t)>;
     virtual ~VectorInterconnect() = default;
     /** Devuelve los límites de la red, válidos mientras ésta exista. */
     virtual const InterconnectCapabilities &capabilities() const = 0;

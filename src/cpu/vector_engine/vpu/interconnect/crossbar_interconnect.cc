@@ -137,7 +137,7 @@ CrossbarInterconnect::observe(TransportObservation observation,
                               Tick when) const
 {
     if (observer) {
-        observer(observation, packet.key, when, packet.sourceLane,
+        observer(observation, packet.key, packet.kind, when, packet.sourceLane,
                  packet.destinationLane,
                  static_cast<uint32_t>(packet.data.size()));
     }

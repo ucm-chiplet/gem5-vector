@@ -106,14 +106,31 @@ enum class InterconnectModelKind : uint8_t
  *   esos bits. Los tamaños de fuente y destino no coinciden: un byte de
  *   máscara controla ocho elementos.
  *
- * El receptor de cada lane separa las clases por este campo; la red las
- * trata igual, con las mismas capacidades y estadísticas.
+ * El receptor de cada lane separa las clases por este campo. La red las
+ * trata igual, con las mismas capacidades y el mismo arbitraje, y cuenta
+ * sus estadísticas también por clase (fase 3.6-B). Una clase nueva se
+ * añade aquí, en NumTransferKinds y en transferKindName.
  */
 enum class TransferKind : uint8_t
 {
     RegisterMove,
     Predicate,
 };
+
+inline constexpr std::size_t NumTransferKinds = 2;
+
+/** Nombre de la clase en las estadísticas por clase de la red. */
+inline const char *
+transferKindName(TransferKind kind)
+{
+    switch (kind) {
+        case TransferKind::RegisterMove:
+            return "registerMove";
+        case TransferKind::Predicate:
+            return "predicate";
+    }
+    return "unknown";
+}
 
 /**
  * Límites que anuncia la red: cuántos destinos conecta, cuánto cabe en un

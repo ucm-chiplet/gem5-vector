@@ -57,36 +57,68 @@ InterconnectStats::InterconnectStats(statistics::Group *parent,
                   "Delivered packets per source x destination endpoint"),
       linkBytes(this, "linkBytes", statistics::units::Byte::get(),
                 "Delivered bytes per source x destination endpoint"),
+      kindAttempts(this, "kindAttempts", statistics::units::Count::get(),
+                   "Send attempts per transfer class, including retries"),
+      kindRetries(this, "kindRetries", statistics::units::Count::get(),
+                  "Repeated attempts of a not yet accepted key per "
+                  "transfer class"),
+      kindPackets(this, "kindPackets", statistics::units::Count::get(),
+                  "Delivered packets per transfer class"),
+      kindBytes(this, "kindBytes", statistics::units::Byte::get(),
+                "Delivered bytes per transfer class"),
+      kindAdmissionWaitTicks(this, "kindAdmissionWaitTicks",
+                             statistics::units::Tick::get(),
+                             "Ticks from first attempt to acceptance per "
+                             "transfer class"),
+      kindTransportTicks(this, "kindTransportTicks",
+                         statistics::units::Tick::get(),
+                         "Ticks from acceptance to delivery per transfer "
+                         "class"),
       endpoints(endpoints)
 {
     fatal_if(!endpoints, "Interconnect statistics require endpoints");
     linkPackets.init(endpoints, endpoints);
     linkBytes.init(endpoints, endpoints);
+    for (auto *kind_stat :
+         {&kindAttempts, &kindRetries, &kindPackets, &kindBytes,
+          &kindAdmissionWaitTicks, &kindTransportTicks}) {
+        kind_stat->init(NumTransferKinds);
+        for (std::size_t k = 0; k < NumTransferKinds; ++k) {
+            kind_stat->subname(k,
+                               transferKindName(static_cast<TransferKind>(k)));
+        }
+    }
 }
 
 VectorInterconnect::Observer
 InterconnectStats::observer()
 {
-    return [this](TransportObservation observation, TransferKey key, Tick when,
-                  LaneId source, LaneId destination, uint32_t bytes) {
-        record(observation, key, when, source, destination, bytes);
+    return [this](TransportObservation observation, TransferKey key,
+                  TransferKind kind, Tick when, LaneId source,
+                  LaneId destination, uint32_t bytes) {
+        record(observation, key, kind, when, source, destination, bytes);
     };
 }
 
 void
 InterconnectStats::record(TransportObservation observation, TransferKey key,
-                          Tick when, LaneId source, LaneId destination,
-                          uint32_t bytes)
+                          TransferKind kind, Tick when, LaneId source,
+                          LaneId destination, uint32_t bytes)
 {
+    const auto k = static_cast<std::size_t>(kind);
     panic_if(!key.valid() || source >= endpoints || destination >= endpoints,
              "Interconnect observation with invalid identity or endpoint");
+    panic_if(k >= NumTransferKinds,
+             "Interconnect observation with an unknown transfer class");
     switch (observation) {
         case TransportObservation::Attempt: {
             ++attempts;
+            kindAttempts[k] += 1;
             // Un intento repetido de una clave aún no aceptada es un retry.
             const auto inserted = firstAttempt.emplace(key, when);
             if (!inserted.second) {
                 ++retries;
+                kindRetries[k] += 1;
             }
             break;
         }
@@ -95,6 +127,7 @@ InterconnectStats::record(TransportObservation observation, TransferKey key,
             panic_if(first == firstAttempt.end(),
                      "Interconnect acceptance without an attempt");
             admissionWaitTicks += when - first->second;
+            kindAdmissionWaitTicks[k] += when - first->second;
             firstAttempt.erase(first);
             panic_if(!acceptedAt.emplace(key, when).second,
                      "Interconnect accepted a key twice");
@@ -106,9 +139,12 @@ InterconnectStats::record(TransportObservation observation, TransferKey key,
             panic_if(accepted_at == acceptedAt.end(),
                      "Interconnect delivery without acceptance");
             transportTicks += when - accepted_at->second;
+            kindTransportTicks[k] += when - accepted_at->second;
             acceptedAt.erase(accepted_at);
             complete();
             deliveredBytes += bytes;
+            kindPackets[k] += 1;
+            kindBytes[k] += bytes;
             linkPackets[source][destination] += 1;
             linkBytes[source][destination] += bytes;
             if (source == destination) {

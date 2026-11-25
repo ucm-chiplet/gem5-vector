@@ -53,6 +53,11 @@ namespace gem5::vector_engine
  * - linkPackets y linkBytes son matrices origen x destino de paquetes y
  *   bytes entregados. local* y remote* separan origen igual o distinto
  *   del destino.
+ * - kind* (fase 3.6-B) repiten intentos, reintentos, paquetes y bytes
+ *   entregados, espera de admisión y transporte con un subíndice por
+ *   TransferKind. La suma de las clases coincide con el total
+ *   correspondiente; permiten atribuir la ocupación de una red común a
+ *   las slides, los predicados o las clases futuras.
  *
  * Una topología puede añadir métricas propias (saltos, conflictos), pero
  * no cambia el significado de éstas. Sólo observa: no programa eventos ni
@@ -66,8 +71,9 @@ class InterconnectStats : public ModuleStats
     /** Devuelve un observador que registra en este grupo. */
     VectorInterconnect::Observer observer();
 
-    void record(TransportObservation observation, TransferKey key, Tick when,
-                LaneId source, LaneId destination, uint32_t bytes);
+    void record(TransportObservation observation, TransferKey key,
+                TransferKind kind, Tick when, LaneId source,
+                LaneId destination, uint32_t bytes);
 
   private:
     statistics::Scalar attempts;
@@ -80,6 +86,12 @@ class InterconnectStats : public ModuleStats
     statistics::Scalar remoteBytes;
     statistics::Vector2d linkPackets;
     statistics::Vector2d linkBytes;
+    statistics::Vector kindAttempts;
+    statistics::Vector kindRetries;
+    statistics::Vector kindPackets;
+    statistics::Vector kindBytes;
+    statistics::Vector kindAdmissionWaitTicks;
+    statistics::Vector kindTransportTicks;
     const uint32_t endpoints;
 
     // Primer intento de cada clave aún no aceptada y aceptación de cada
