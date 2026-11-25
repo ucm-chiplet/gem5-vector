@@ -875,7 +875,10 @@ La propuesta de esta fase concretará su integración y evidencia temporal.
   forma del árbol, transporte, recursos, drain y ruta escalar) sin activar
   ninguna instrucción: AXPY no usa reducciones, y los opcodes siguen en
   4–5. La evidencia de ejecución llegará con la primera familia que la
-  use.
+  use. La fase local en un agente propio es provisional: al activar la
+  primera reducción (4.4) se trasladará a las FU de la lane y el paso
+  entre lanes ocupará el recurso de slides, como en Ara. Hasta entonces
+  no se comparan con Ara tiempos de reducciones.
 - **Capacidades:** `range_slides` queda desactivado por defecto hasta el
   final de la fase 3.
 - **Minor:** no se modifica. Sus tareas están en
@@ -1228,7 +1231,10 @@ El adaptador debe respetar la fusión y el redondeo que indique cada una.
 Para MatMul, cerrar `vfmacc.vv` FP64 y la reducción `vfredosum.vs` FP64.
 Esta última usa los recursos colectivos de 3.6, con semilla y resultado en
 el elemento 0 de sus registros y orden de suma según RVV; no sustituir
-la reducción ordenada por un árbol arbitrario.
+la reducción ordenada por un árbol arbitrario. Al activarla, la fase local
+de la 3.6-C pasa a las FU de la lane y el paso entre lanes ocupa el recurso
+de slides, como en Ara (compromiso de la
+[3.6-C](<hito3/Fase 3.6-C - Trabajo colectivo.md>)).
 
 Integrar reducciones de suma ordenada/no ordenada y mínimo/máximo del
 perfil, y las widening que se necesiten para precisión mixta. Definir

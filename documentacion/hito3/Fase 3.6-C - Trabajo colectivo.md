@@ -93,11 +93,56 @@ por lane, como SlideUnit y MaskUnit:
    - Destino escalar: extiende el signo hasta XLEN (contrato de la 3.2-D)
      y devuelve el valor en `UnitCompletion::scalarValue`.
 
-**Desviación respecto a Ara.** La fase local la hace el combinador del
-agente, no la ALU o la MFPU de la lane. Así no se toca el pipeline de las
-lanes sin una instrucción que lo ejercite. La primera familia que active
-la unidad decidirá si la fase local se traslada a las FU de la lane, que es
-lo que necesita la plantilla T1, con FUs compartidas.
+### Ubicación provisional del cálculo y desviación respecto a Ara
+
+Ara no tiene una unidad colectiva: una reducción se reparte entre
+unidades que ya existen.
+
+| Fase | Ara | Esta versión |
+| --- | --- | --- |
+| Lectura de `vs2` | Colas de operandos de la lane (ALU o MFPU), con prioridad alta en el árbitro del VRF | Peticionario propio `collective`, con prioridad baja |
+| Combinación dentro de la lane | VALU o VMFPU (`INTRA_LANE_REDUCTION`) | Combinador del agente, con `combine_latency` |
+| Paso entre lanes | SLDU (`INTER_LANES_REDUCTION_TX/RX`), compartida con las slides | Red, clase `Contribution`, sin ocupar SlideUnit |
+| Final y escritura | FU de la lane 0 (`SIMD_REDUCTION`) y su writeback | Agente de la lane que posee `vd[0]` |
+
+**Por qué.** La 3.6-C se implementó sin ninguna instrucción que la active.
+Con esa restricción, la fase local se colocó en un agente propio en lugar
+de en las FU de la lane. Modificar el pipeline de la ALU y la MFPU sin una
+instrucción que lo ejercite habría cambiado la ruta crítica de todas las
+instrucciones del hito 2 sin poder validarlo.
+
+**Qué es definitivo.** Lo que la 3.6-C fija no depende de esa ubicación:
+
+- el descriptor del trabajo (`CollectiveTask`);
+- la forma de la combinación: el árbol de Ara, sustituible por clústeres;
+- su transporte como contribuciones con recepción reservada, que en este
+  modelo cumple el papel del camino entre lanes de la SLDU (las slides
+  también viajan por la red);
+- la contabilidad de recursos y drain;
+- la ruta del resultado escalar.
+
+**Qué es provisional, y compromiso.** La ubicación del cálculo se ajustará
+a Ara al activar la primera reducción, prevista en la 4.4 (`vfredosum.vs`
+FP64 para MatMul):
+
+- lectura de `vs2` por las colas de operandos de la lane;
+- combinación local en la ALU o la MFPU; en la suma ordenada, recorrido
+  por elementos como `OSUM_REDUCTION`;
+- paso entre lanes ocupando el recurso de slides, de modo que reducciones
+  y slides compitan como en la SLDU.
+
+El agente de CollectiveUnit quedará como orquestador de la fase entre
+lanes y del final, que en Ara reparten la máquina de estados de la VALU y
+la SLDU. El peticionario `collective` y `combine_latency` desaparecerán o
+quedarán sin uso.
+
+**Consecuencia para las mediciones.** Mientras dure esta ubicación, una
+reducción no ocupa la ALU ni la SLDU, puede solaparse con aritmética y
+pierde los conflictos de banco que en Ara ganaría. **No deben compararse
+con Ara los tiempos de reducciones** hasta hacer el traslado.
+
+Las FU compartidas de la plantilla T1 también necesitan que la fase local
+esté en las FU de la lane, así que el traslado sirve a los dos objetivos.
 
 ### Forma de la combinación
 
@@ -240,14 +285,17 @@ entradas nuevas del LRF no cambian el arbitraje: nunca ofrecen nada, y el
 round-robin y la prioridad las saltan. La ejecución `native` (sin VPU)
 sigue fallando en t6 y t15, como en las fases anteriores.
 
-**Evidencia que falta**, al activar la primera familia:
+**Evidencia que falta**, al activar la primera familia y una vez hecho el
+traslado de la fase local a las FU de la lane:
 
 - `vredsum.vs` en SEW 8–64 con `vl` que deje lanes sin elementos y con
   N no potencia de dos: resultado y tail de `vd` contrastados;
 - `vredmin`/`vredmax` con y sin signo en los extremos de cada ancho;
 - el número de contribuciones (N − 1) y la profundidad del árbol en las
   estadísticas;
-- chaining desde el productor de `vs2` y hacia el consumidor de `vd`.
+- chaining desde el productor de `vs2` y hacia el consumidor de `vd`;
+- ocupación de la ALU o la MFPU y del recurso de slides durante la
+  reducción, comparada con Ara.
 
 [plan-36]: <../Plan de evolución - Hitos 2 a 5.md#fase-36-ejecución-colectiva-e-interconexión>
 [manual-rvv]: https://riscv.github.io/riscv-unified-db/manual/html/isa/isa_20240411/chapters/v-st-ext.html
