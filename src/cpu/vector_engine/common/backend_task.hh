@@ -93,6 +93,12 @@ struct SlideTask
     VectorConfig config;
     SlideCommand slide;
     ByteRange destinationRange;
+    // Fase 3.6-A: el comando está registrado en la disponibilidad por
+    // palabras. SlideUnit lee cada palabra fuente cuando ningún comando
+    // anterior tiene pendiente su escritura (RAW) y escribe cada palabra
+    // destino cuando ninguno tiene pendiente su lectura ni su escritura
+    // (WAR y WAW).
+    bool checkAvailability = false;
 };
 
 /**

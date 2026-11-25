@@ -10,6 +10,7 @@
 
 #include "cpu/vector_engine/common/fp_types.hh"
 #include "cpu/vector_engine/common/operation_traits.hh"
+#include "cpu/vector_engine/common/unit_task.hh"
 #include "cpu/vector_engine/common/vector_types.hh"
 
 namespace gem5::vector_engine
@@ -52,6 +53,16 @@ class VectorSupport
     // Slides de un elemento .vx sin predicación en los anchos de su ficha.
     // El solapamiento de grupos se comprueba en checkStructure.
     static bool supportsSlide(const SlideCommand &slide, uint16_t sew_bits);
+    /**
+     * Elementos de vs2 que lee una slide de un elemento con destino activo
+     * [vstart, vl), vstart < vl (RVV 1.0, edición 20240411, Vector Slide
+     * Instructions): up lee vs2[i-1] para i en [max(vstart, 1), vl) y down
+     * lee vs2[i+1] para i en [vstart, vl-1). El escalar no lee vs2. Puede
+     * ser vacío (elementCount == 0), por ejemplo up con vl == 1. Lo usan
+     * SlideUnit y el registro de disponibilidad (fase 3.6-A).
+     */
+    static ElementRange slideSourceElements(SlideOperation operation,
+                                            uint32_t vstart, uint32_t vl);
 
     // Tamaño y máscara para anchos ejecutables por las unidades actuales.
     static uint32_t elementBytes(uint16_t element_bits);

@@ -298,6 +298,9 @@ class VpuConfiguration:
     Desde la fase 3.5-B, con cualquiera de las tres opciones activa, las
     cargas y los stores también se registran: la VLSU espera cada palabra
     y los riesgos habilitados se relajan también con la memoria.
+    range_slides (fase 3.6-A) registra también las slides: los riesgos
+    habilitados se resuelven por palabra con ellas, como productoras y
+    como consumidoras. Requiere alguna de las tres opciones anteriores.
     memory_compute_overlap (fase 3.5-A) deja que la memoria conviva con
     aritmética y slides: lo que no es memoria sólo espera a que toda
     memoria anterior tenga sus direcciones traducidas sin fault.
@@ -324,6 +327,7 @@ class VpuConfiguration:
     range_chaining: bool = False
     range_war: bool = False
     range_waw: bool = False
+    range_slides: bool = False
     memory_compute_overlap: bool = False
     range_war_release: str = "read"
     target_byte_order: str = "little"
@@ -353,6 +357,7 @@ class VpuConfiguration:
             "range_chaining": self.range_chaining,
             "range_war": self.range_war,
             "range_waw": self.range_waw,
+            "range_slides": self.range_slides,
             "memory_compute_overlap": self.memory_compute_overlap,
             "range_war_release": self.range_war_release,
             "target_byte_order": self.target_byte_order,

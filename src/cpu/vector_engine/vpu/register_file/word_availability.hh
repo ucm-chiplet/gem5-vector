@@ -66,9 +66,10 @@ namespace gem5::vector_engine
  * cuando se han publicado las dos. El perfil exige max_bundle_bytes ==
  * lane_word_bytes, así que cada operando lee cada palabra una sola vez.
  *
- * Se registran los comandos aritméticos y, desde la fase 3.5-B, los de
- * memoria. Los no registrados (slides) se ignoran al publicar: el
- * secuenciador sigue resolviendo sus riesgos de forma conservadora.
+ * Se registran los comandos aritméticos, desde la fase 3.5-B los de
+ * memoria y, desde la 3.6-A y con range_slides, las slides. Los no
+ * registrados se ignoran al publicar: el secuenciador resuelve sus
+ * riesgos de forma conservadora, por comando completo.
  *
  * Memoria (fase 3.5-B). La VLSU accede por bloques y no cumple las dos
  * suposiciones anteriores: una palabra puede repartirse entre dos bloques
@@ -91,6 +92,19 @@ namespace gem5::vector_engine
  *
  * Un lector de memoria (store) queda libre para un escritor posterior al
  * leer cada byte, como la máscara; la política result no lo considera.
+ *
+ * Slides (fase 3.6-A). SlideUnit lee cada palabra fuente de vs2 en la
+ * lane que la posee y escribe cada palabra destino en la suya, quizá
+ * otra: los bytes cruzan la red antes de la escritura. Las lecturas se
+ * declaran en la slice de la lane fuente (expectSlideRead) y las
+ * escrituras en la de la lane destino (expectWrite). No hace falta un
+ * mensaje de disponibilidad entre lanes: el LRF destino publica la
+ * escritura con su WriteAck, después de que los datos hayan viajado.
+ * Una lectura de slide no tiene palabra resultado en su slice (su
+ * destino puede estar en otra lane), así que queda libre para un
+ * escritor posterior al leerse, con ambas políticas de liberación, como
+ * la máscara y los stores. Es el límite de RVV y una desviación
+ * documentada respecto al momento de Ara con la política result.
  *
  * Predicación (fase 3.2):
  *
@@ -134,6 +148,11 @@ class WordAvailability
      */
     void expectMaskRead(CommandKey command, const MappedVrfFragment &word);
     /**
+     * Declara la lectura de bytes de una palabra fuente que hará SlideUnit
+     * (fase 3.6-A). Sin palabra resultado: queda libre al publicarse.
+     */
+    void expectSlideRead(CommandKey command, const MappedVrfFragment &word);
+    /**
      * Declara la lectura de bytes de una palabra que hará la VLSU para un
      * store (fase 3.5-B). Se sigue por bytes, no por accesos.
      */
@@ -176,7 +195,8 @@ class WordAvailability
 
     /**
      * El LRF devolvió la lectura de esos bytes de la palabra. Una lectura
-     * de MaskUnit (requester Mask) se busca entre las de máscara.
+     * de MaskUnit (requester Mask) se busca entre las de máscara y una de
+     * SlideUnit (requester Slide), entre las de slide.
      */
     void publishRead(const VrfAccessKey &key, const MappedVrfFragment &word);
     /**
@@ -232,6 +252,8 @@ class WordAvailability
         WriteTable writes;
         // Lecturas de v0 de MaskUnit; resultWord no se usa.
         ReadTable maskReads;
+        // Lecturas de vs2 de SlideUnit (fase 3.6-A); resultWord no se usa.
+        ReadTable slideReads;
         // Lecturas de la VLSU para un store, por bytes (fase 3.5-B).
         WriteTable memoryReads;
     };
@@ -261,6 +283,11 @@ class WordAvailability
  * grupo de datos con el EEW de la instrucción: escrituras en una carga y
  * lecturas de memoria en un store. Si está enmascarado, también las
  * lecturas de v0 de MaskUnit.
+ *
+ * Una slide (fase 3.6-A) declara la escritura de [vstart, vl) de vd y la
+ * lectura de los elementos de vs2 que indica
+ * VectorSupport::slideSourceElements, con SEW, cada una en la slice de
+ * la lane que posee la palabra; y v0 si está enmascarada.
  */
 void openCommandRanges(
     const VectorCommand &command, const AddressMapper &mapper,

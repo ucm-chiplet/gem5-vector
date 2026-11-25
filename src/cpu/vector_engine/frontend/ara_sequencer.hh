@@ -208,6 +208,8 @@ class AraSequencer
      * cancelada). raw (3.3-A), war (3.3-B) y waw (3.3-B2) indican qué
      * riesgos dejan de bloquear el inicio. Sin ganchos, o sin ningún
      * riesgo habilitado, el comportamiento es el del hito 2.
+     * slides (3.6-A) registra también las slides, con los mismos riesgos
+     * habilitados; sin él siguen resolviéndose por comando completo.
      */
     struct RangeChaining
     {
@@ -216,6 +218,7 @@ class AraSequencer
         bool raw = false;
         bool war = false;
         bool waw = false;
+        bool slides = false;
 
         bool
         enabled() const
@@ -343,8 +346,9 @@ class AraSequencer
     static const UnitTask &taskOf(const detail::ActiveCommandState &state);
     static bool isMemory(const VectorCommand &command);
     // Un comando cuyas lecturas y escrituras pueden esperarse por palabra:
-    // los aritméticos (ALU y FPU) y, desde la fase 3.5-B, los de memoria.
-    static bool isChainable(const VectorCommand &command);
+    // los aritméticos (ALU y FPU), desde la fase 3.5-B los de memoria y,
+    // con rangeChaining.slides (3.6-A), las slides.
+    bool isChainable(const VectorCommand &command) const;
     // El comando se registra en la disponibilidad por palabras.
     bool registersRanges(const VectorCommand &command) const;
     // Riesgos que pueden resolverse por palabras para este comando.

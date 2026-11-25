@@ -61,6 +61,11 @@ class VectorEngine(ClockedObject):
     range_waw = Param.Bool(
         False, "Arithmetic WAW waits per VRF word instead of per command"
     )
+    range_slides = Param.Bool(
+        False,
+        "Slides join word availability: the enabled range hazards (RAW, "
+        "WAR, WAW) are resolved per VRF word also with slides",
+    )
     memory_compute_overlap = Param.Bool(
         False,
         "Vector memory overlaps arithmetic and slides; younger non-memory "

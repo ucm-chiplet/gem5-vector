@@ -172,10 +172,14 @@ AraSequencer::isMemory(const VectorCommand &command)
 }
 
 bool
-AraSequencer::isChainable(const VectorCommand &command)
+AraSequencer::isChainable(const VectorCommand &command) const
 {
-    // La VLSU espera por palabra como las lanes (fase 3.5-B); las slides
-    // siguen resolviéndose por comando completo hasta la fase 3.6.
+    // La VLSU espera por palabra como las lanes (fase 3.5-B), y SlideUnit
+    // también si se habilita (fase 3.6-A); si no, las slides se resuelven
+    // por comando completo.
+    if (std::holds_alternative<SlideCommand>(command.payload)) {
+        return rangeChaining.slides;
+    }
     return std::holds_alternative<ArithmeticCommand>(command.payload) ||
            isMemory(command);
 }
@@ -553,6 +557,8 @@ AraSequencer::start(const VectorCommand &command)
     state.task = makeTask(command);
     if (auto *memory = std::get_if<MemoryTask>(&*state.task)) {
         memory->checkAvailability = registersRanges(command);
+    } else if (auto *slide = std::get_if<SlideTask>(&*state.task)) {
+        slide->checkAvailability = registersRanges(command);
     }
     if (command.config.masked) {
         state.maskTask = makeMaskTask(*state.task);

@@ -56,10 +56,12 @@ SlideUnit::LaneReceiver::receive(const InterconnectPacket &packet)
     unit.receivePacket(lane, packet);
 }
 
-SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
-                     const SlideParameters &parameters,
-                     VectorInterconnect &network, ByteOrder target_byte_order,
-                     VrfWakeup wake_vrf, CompletionSender send_completion)
+SlideUnit::SlideUnit(
+    ClockedObject &owner, const AddressMapper &mapper,
+    const SlideParameters &parameters, VectorInterconnect &network,
+    const std::vector<std::unique_ptr<WordAvailability>> &availability,
+    ByteOrder target_byte_order, VrfWakeup wake_vrf,
+    CompletionSender send_completion)
     : stats(&owner, "slide", "slide tasks"),
       slide1UpTasks(&stats, "slide1UpTasks", statistics::units::Count::get(),
                     "Accepted vslide1up tasks"),
@@ -104,10 +106,19 @@ SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
       inactiveElements(&stats, "inactiveElements",
                        statistics::units::Count::get(),
                        "Masked-off destination elements not written"),
+      rangeReadStalls(&stats, "rangeReadStalls",
+                      statistics::units::Count::get(),
+                      "Evaluations that held the next source read until "
+                      "older writes of its VRF word completed (RAW)"),
+      rangeWriteStalls(&stats, "rangeWriteStalls",
+                       statistics::units::Count::get(),
+                       "Complete destination words held until older reads "
+                       "and writes of their VRF word completed (WAR/WAW)"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
       network(network),
+      slices(availability),
       targetByteOrder(target_byte_order),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
@@ -122,6 +133,8 @@ SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
     const auto lanes = mapper.geometry().numLanes;
     fatal_if(network.capabilities().endpoints != lanes,
              "Slide unit requires one interconnect endpoint per lane");
+    fatal_if(!slices.empty() && slices.size() != lanes,
+             "Slide unit requires one availability slice per lane");
     receivers.reserve(lanes);
     for (LaneId lane = 0; lane < lanes; ++lane) {
         receivers.push_back(std::make_unique<LaneReceiver>(*this, lane));
@@ -246,6 +259,8 @@ SlideUnit::validateTask(const SlideTask &task) const
     const auto &slide = task.slide;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Slide,
              "Invalid slide task identity or unit");
+    panic_if(task.checkAvailability && slices.empty(),
+             "Slide task checks availability without slices");
     panic_if(!VectorSupport::supportsConfiguration(config) ||
                  !VectorSupport::supportsSlide(slide, config.sewBits),
              "Unsupported configuration or operation in a slide task");
@@ -352,6 +367,7 @@ SlideUnit::buildPlan(TaskState &state) const
         DestinationWord word;
         word.access.lane = fragment.laneId;
         word.access.range = fragment.originalRange;
+        word.access.word = std::move(fragment);
         state.destinations.push_back(std::move(word));
     }
 
@@ -381,21 +397,19 @@ SlideUnit::buildPlan(TaskState &state) const
 
     // Elementos fuente: up lee vs2[i-1] para i en [max(vstart, 1), vl) y
     // down lee vs2[i+1] para i en [vstart, vl-1). vl <= VLMAX, de modo que
-    // ninguna lectura sale del grupo.
-    uint32_t source_first = first + 1;
-    uint32_t source_end = end;
-    if (up) {
-        source_first = std::max<uint32_t>(first, 1) - 1;
-        source_end = end - 1;
-    }
-    if (source_end > source_first) {
-        const ByteRange source_range{source_first * eb,
-                                     (source_end - source_first) * eb};
+    // ninguna lectura sale del grupo. El registro de disponibilidad usa
+    // la misma función, así que declara exactamente estas palabras.
+    const auto sources =
+        VectorSupport::slideSourceElements(slide.operation, first, end);
+    if (sources.elementCount != 0) {
+        const ByteRange source_range{sources.firstElement * eb,
+                                     sources.elementCount * eb};
         for (auto &fragment : mapper.map(slide.vectorSource, source_range,
                                          ByteEnable(source_range.size, 1))) {
             SourceWord word;
             word.access.lane = fragment.laneId;
             word.access.range = fragment.originalRange;
+            word.access.word = std::move(fragment);
             state.sources.push_back(std::move(word));
         }
     }
@@ -633,7 +647,25 @@ SlideUnit::allocateDestinations()
 }
 
 bool
-SlideUnit::publishReads(std::vector<bool> &woken)
+SlideUnit::accessAllowed(bool write, std::size_t index) const
+{
+    const auto &state = *active;
+    if (!state.task.checkAvailability) {
+        return true;
+    }
+    const auto command = state.task.task.key.command;
+    if (write) {
+        // WAR y WAW: ningún comando anterior lee ni escribe ya esos bytes.
+        const auto &access = state.destinations[index].access;
+        return slices.at(access.lane)->writable(command, access.word);
+    }
+    // RAW: ningún comando anterior tiene pendiente su escritura.
+    const auto &access = state.sources[index].access;
+    return slices.at(access.lane)->readable(command, access.word);
+}
+
+bool
+SlideUnit::publishReads(std::vector<bool> &woken, bool &held)
 {
     // Leer en orden ascendente sólo cuando todos los destinos de la palabra
     // tienen ensamblado: así sus bytes siempre tienen dónde quedarse.
@@ -643,6 +675,13 @@ SlideUnit::publishReads(std::vector<bool> &woken)
         const auto index = state.nextRead;
         auto &word = state.sources[index];
         if (word.lastDestination >= state.nextAllocation) {
+            break;
+        }
+        // Chaining como consumidora (fase 3.6-A): la palabra espera a sus
+        // productores anteriores antes de tomar un buffer de fuente.
+        if (!accessAllowed(false, index)) {
+            ++rangeReadStalls;
+            held = true;
             break;
         }
         auto &in_use = state.sourcesInUse[word.access.lane];
@@ -724,7 +763,7 @@ SlideUnit::aliasReady(const DestinationWord &word) const
 }
 
 bool
-SlideUnit::publishWrites(std::vector<bool> &woken)
+SlideUnit::publishWrites(std::vector<bool> &woken, bool &held)
 {
     // Una palabra completa se escribe en cuanto tiene todas sus piezas y,
     // con vd == vs2, cuando sus bytes fuente ya se han leído. Las palabras
@@ -743,6 +782,14 @@ SlideUnit::publishWrites(std::vector<bool> &woken)
         // Slide enmascarada: los bytes que se escriben dependen de v0.
         if (state.task.config.masked && !word.predicateReady) {
             ++predicateWriteStalls;
+            continue;
+        }
+        // WAR y WAW (fase 3.6-A): la palabra completa espera a que los
+        // comandos anteriores hayan leído y escrito sus bytes. Conserva su
+        // buffer de ensamblado; las demás palabras pueden adelantarla.
+        if (!accessAllowed(true, j)) {
+            ++rangeWriteStalls;
+            held = true;
             continue;
         }
         publish(true, j, word.data, woken);
@@ -912,18 +959,21 @@ SlideUnit::evaluate()
     // remotas y publicar escrituras completas. Las respuestas del VRF y las
     // entregas de la red despiertan la siguiente evaluación.
     std::vector<bool> woken(mapper.geometry().numLanes, false);
+    bool held = false;
     bool progress = allocateDestinations();
-    progress = publishReads(woken) || progress;
+    progress = publishReads(woken, held) || progress;
     progress = sendRemotePieces() || progress;
-    progress = publishWrites(woken) || progress;
+    progress = publishWrites(woken, held) || progress;
     for (LaneId lane = 0; lane < woken.size(); ++lane) {
         if (woken[lane]) {
             wakeVrf(lane);
         }
     }
-    // Volver a evaluar tras progreso (pueden haberse liberado recursos) o
-    // si quedan piezas rechazadas por la red, que se reintentan.
-    if (progress || !state.readyRemote.empty()) {
+    // Volver a evaluar tras progreso (pueden haberse liberado recursos),
+    // si quedan piezas rechazadas por la red, que se reintentan, o si la
+    // disponibilidad retiene algún acceso: ningún evento de otro comando
+    // despierta a esta unidad, así que se consulta cada ciclo.
+    if (progress || held || !state.readyRemote.empty()) {
         wakeup();
     }
 }

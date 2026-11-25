@@ -95,6 +95,13 @@ parser.add_argument(
     action="store_true",
     help="Let arithmetic WAW writers start and wait per VRF word",
 )
+# Slides en la disponibilidad por palabras (fase 3.6-A); requiere alguna de
+# las tres opciones anteriores.
+parser.add_argument(
+    "--vpu-range-slides",
+    action="store_true",
+    help="Resolve the enabled range hazards with slides per VRF word",
+)
 parser.add_argument(
     "--vpu-range-war-release",
     choices=("read", "result"),
@@ -425,6 +432,7 @@ if not args.no_offload:
         range_chaining=args.vpu_range_chaining,
         range_war=args.vpu_range_war,
         range_waw=args.vpu_range_waw,
+        range_slides=args.vpu_range_slides,
         range_war_release=args.vpu_range_war_release,
     )
     vpu_config = apply_overrides(vpu_config, args.vpu_set)

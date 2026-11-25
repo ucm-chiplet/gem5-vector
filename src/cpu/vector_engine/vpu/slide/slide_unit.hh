@@ -43,6 +43,7 @@
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
+#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "enums/ByteOrder.hh"
 #include "sim/clocked_object.hh"
 #include "sim/eventq.hh"
@@ -106,6 +107,31 @@ namespace gem5::vector_engine
  * La tarea termina con el último WriteAck; recibir un paquete no completa
  * su escritura. Una sola tarea activa a la vez; otra recibe Retry.
  *
+ * Disponibilidad por palabras (fase 3.6-A). Si la tarea llega con
+ * checkAvailability, su comando está registrado en WordAvailability:
+ *
+ * - Una lectura de fuente sólo se publica cuando su palabra es readable
+ *   en la slice de su lane, es decir, cuando ningún comando anterior
+ *   tiene pendiente su escritura (chaining con la slide como
+ *   consumidora). Las lecturas siguen en orden ascendente: la primera
+ *   retenida detiene a las siguientes, y su buffer de fuente no se
+ *   reserva hasta entonces.
+ * - Una escritura de destino sólo se publica cuando su palabra es
+ *   writable en la slice de su lane: ningún comando anterior tiene
+ *   pendiente su lectura ni su escritura (WAR y WAW). Una palabra retenida
+ *   no detiene a las demás, que ya pueden escribirse en otro orden.
+ * - El LRF publica cada lectura y cada WriteAck: un consumidor posterior
+ *   ve la palabra destino en cuanto se escribe (chaining con la slide
+ *   como productora). La disponibilidad no viaja aparte por la red: los
+ *   bytes ya la han cruzado antes de la escritura que se publica.
+ *
+ * Las dos condiciones son monótonas (sólo esperan a comandos anteriores,
+ * que no dependen de esta tarea), así que comprobarlas al publicar basta.
+ * Un acceso retenido se reevalúa en cada ciclo de la VPU, como en la VLSU.
+ * Progreso: la palabra retenida espera a comandos anteriores que no usan
+ * recursos de esta unidad, y el buffer de ensamblado sigue reservándose
+ * en orden.
+ *
  * Identidades: VrfAccessKey usa requester Slide y accessId 2k para leer la
  * fuente k y 2j+1 para escribir el destino j, únicos en la tarea. Las
  * respuestas y entregas se localizan por clave, nunca por orden.
@@ -120,10 +146,14 @@ class SlideUnit
     using VrfWakeup = std::function<void(LaneId)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
-    SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
-              const SlideParameters &parameters, VectorInterconnect &network,
-              ByteOrder target_byte_order, VrfWakeup wake_vrf,
-              CompletionSender send_completion);
+    // availability puede estar vacía (sin riesgos por rangos); debe
+    // sobrevivir a la unidad. Una tarea con checkAvailability la requiere.
+    SlideUnit(
+        ClockedObject &owner, const AddressMapper &mapper,
+        const SlideParameters &parameters, VectorInterconnect &network,
+        const std::vector<std::unique_ptr<WordAvailability>> &availability,
+        ByteOrder target_byte_order, VrfWakeup wake_vrf,
+        CompletionSender send_completion);
     ~SlideUnit();
     SlideUnit(const SlideUnit &) = delete;
     SlideUnit &operator=(const SlideUnit &) = delete;
@@ -202,6 +232,8 @@ class SlideUnit
         LaneId lane = 0;
         // Bytes relativos al grupo; están en una sola palabra del VRF.
         ByteRange range;
+        // Palabra mapeada, para consultar la disponibilidad (fase 3.6-A).
+        MappedVrfFragment word;
         AccessPhase phase = AccessPhase::Idle;
         std::optional<VrfRequest> request;
         Tick eligibleAt = 0;
@@ -289,10 +321,13 @@ class SlideUnit
     statistics::Scalar predicatesReceived;
     statistics::Scalar predicateWriteStalls;
     statistics::Scalar inactiveElements;
+    statistics::Scalar rangeReadStalls;
+    statistics::Scalar rangeWriteStalls;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const SlideParameters &parameters;
     VectorInterconnect &network;
+    const std::vector<std::unique_ptr<WordAvailability>> &slices;
     const ByteOrder targetByteOrder;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
@@ -313,9 +348,12 @@ class SlideUnit
     void publish(bool write, std::size_t index, ByteBuffer data,
                  std::vector<bool> &woken);
     bool allocateDestinations();
-    bool publishReads(std::vector<bool> &woken);
+    // held indica que la disponibilidad retiene algún acceso (fase 3.6-A).
+    bool publishReads(std::vector<bool> &woken, bool &held);
     bool sendRemotePieces();
-    bool publishWrites(std::vector<bool> &woken);
+    bool publishWrites(std::vector<bool> &woken, bool &held);
+    // La disponibilidad por palabras permite ya ese acceso (fase 3.6-A).
+    bool accessAllowed(bool write, std::size_t index) const;
     bool aliasReady(const DestinationWord &word) const;
     void deliverPiece(std::size_t piece, const ByteBuffer &bytes);
     void releaseSourceIfDone(std::size_t source);

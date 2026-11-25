@@ -407,6 +407,10 @@ struct VpuParameters
     // Con cualquiera de las tres, cargas y stores también se registran y
     // la VLSU espera cada palabra (fase 3.5-B).
     bool rangeWaw = false;
+    // Slides en la disponibilidad por palabras (fase 3.6-A): los riesgos
+    // habilitados por las tres opciones anteriores se resuelven por palabra
+    // también con slides. Requiere alguna de ellas.
+    bool rangeSlides = false;
     // Memoria junto a aritmética y slides (fase 3.5-A): sustituye la
     // barrera de memoria por la de seguridad de fault. Lo que no es memoria
     // espera a que la memoria anterior tenga sus direcciones comprobadas.

@@ -69,6 +69,10 @@ VectorEngine::makeConfiguration(const Params &params)
     config.rangeChaining = params.range_chaining;
     config.rangeWar = params.range_war;
     config.rangeWaw = params.range_waw;
+    config.rangeSlides = params.range_slides;
+    fatal_if(config.rangeSlides && !config.rangeChaining && !config.rangeWar &&
+                 !config.rangeWaw,
+             "range_slides requires range_chaining, range_war or range_waw");
     config.memoryComputeOverlap = params.memory_compute_overlap;
     // Momento de liberación de WAR; sólo actúa con range_war.
     if (params.range_war_release == "read") {
@@ -357,13 +361,15 @@ VectorEngine::VectorEngine(const Params &params)
 
     // Riesgos por rangos (RAW, WAR y WAW): una slice de
     // disponibilidad por LRF. El secuenciador registra y da de baja los
-    // comandos aritméticos y de memoria (3.5-B); los LRFs publican y las
-    // lanes, la VLSU y MaskUnit consultan. Sin ningún riesgo habilitado,
-    // los ganchos quedan vacíos.
+    // comandos aritméticos y de memoria (3.5-B) y, con range_slides, las
+    // slides (3.6-A); los LRFs publican y las lanes, la VLSU, MaskUnit y
+    // SlideUnit consultan. Sin ningún riesgo habilitado, los ganchos
+    // quedan vacíos.
     AraSequencer::RangeChaining range_chaining;
     range_chaining.raw = vpuParameters.rangeChaining;
     range_chaining.war = vpuParameters.rangeWar;
     range_chaining.waw = vpuParameters.rangeWaw;
+    range_chaining.slides = vpuParameters.rangeSlides;
     if (vpuParameters.rangeChaining || vpuParameters.rangeWar ||
         vpuParameters.rangeWaw) {
         for (LaneId lane_id = 0; lane_id < vpuParameters.vrf.numLanes;
@@ -512,7 +518,8 @@ VectorEngine::VectorEngine(const Params &params)
 
     // Bind every persistent input before any module can receive work.
     slideUnit = std::make_unique<SlideUnit>(
-        *this, mapper, vpuParameters.slide, *network, targetByteOrder,
+        *this, mapper, vpuParameters.slide, *network, availability,
+        targetByteOrder,
         // Lecturas de fuente y escrituras de destino arbitran en su LRF.
         [this](LaneId lane_id) {
             panic_if(lane_id >= registerFiles.size(),

@@ -104,6 +104,28 @@ VectorSupport::supportsSlide(const SlideCommand &slide, uint16_t sew_bits)
            traits->vectorScalar && traits->supportsWidth(sew_bits);
 }
 
+ElementRange
+VectorSupport::slideSourceElements(SlideOperation operation, uint32_t vstart,
+                                   uint32_t vl)
+{
+    panic_if(vstart >= vl, "Slide source range of an empty element range");
+    // Down: vs2[vstart+1 .. vl-1]. vl <= VLMAX, así que no sale del grupo.
+    uint32_t first = vstart + 1;
+    uint32_t end = vl;
+    if (operation == SlideOperation::Slide1Up) {
+        // Up: vs2[max(vstart, 1)-1 .. vl-2]; el destino 0 es el escalar.
+        first = std::max<uint32_t>(vstart, 1) - 1;
+        end = vl - 1;
+    } else {
+        panic_if(operation != SlideOperation::Slide1Down,
+                 "Source range of an unknown slide operation");
+    }
+    if (end <= first) {
+        return ElementRange{first, 0};
+    }
+    return ElementRange{first, end - first};
+}
+
 uint32_t
 VectorSupport::elementBytes(uint16_t element_bits)
 {

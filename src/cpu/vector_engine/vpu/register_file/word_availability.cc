@@ -92,7 +92,7 @@ WordAvailability::open(CommandKey command)
 {
     panic_if(!command.valid() || find(command) != commands.end(),
              "Invalid or duplicate word availability registration");
-    commands.push_back(CommandState{command, {}, {}, {}, {}});
+    commands.push_back(CommandState{command, {}, {}, {}, {}, {}});
 }
 
 void
@@ -137,6 +137,22 @@ WordAvailability::expectMaskRead(CommandKey command,
     panic_if(state == commands.end(),
              "Expected mask read of an unregistered command");
     auto &read = state->maskReads[wordIndex(word)];
+    read.bytes |= maskOf(word);
+    ++read.declared;
+    ++read.pending;
+}
+
+void
+WordAvailability::expectSlideRead(CommandKey command,
+                                  const MappedVrfFragment &word)
+{
+    auto state = find(command);
+    panic_if(state == commands.end(),
+             "Expected slide read of an unregistered command");
+    // SlideUnit lee cada palabra fuente una sola vez, aunque sus bytes
+    // alimenten dos palabras destino.
+    auto &read = state->slideReads[wordIndex(word)];
+    panic_if(read.declared != 0, "Duplicate slide read of a VRF word");
     read.bytes |= maskOf(word);
     ++read.declared;
     ++read.pending;
@@ -199,8 +215,9 @@ WordAvailability::close(CommandKey command, bool discard)
             return entry.second.pending != 0;
         });
     };
-    const bool reads_pending =
-        any_pending(state->reads) || any_pending(state->maskReads);
+    const bool reads_pending = any_pending(state->reads) ||
+                               any_pending(state->maskReads) ||
+                               any_pending(state->slideReads);
     const auto any_bytes = [](const WriteTable &table) {
         return std::any_of(table.begin(), table.end(), [](const auto &entry) {
             return entry.second.pending != 0;
@@ -242,8 +259,10 @@ WordAvailability::writable(CommandKey command,
     const auto mask = maskOf(word);
     for (auto older = commands.begin(); older != own; ++older) {
         // WAR: una lectura anterior de esos bytes aún no publicada, de un
-        // operando de la lane o de la máscara que lee MaskUnit.
-        for (const auto *table : {&older->reads, &older->maskReads}) {
+        // operando de la lane, de la máscara que lee MaskUnit o de la
+        // fuente de una slide (fase 3.6-A).
+        for (const auto *table :
+             {&older->reads, &older->maskReads, &older->slideReads}) {
             const auto read = table->find(index);
             if (read != table->end() && read->second.pending != 0 &&
                 (read->second.bytes & mask) != 0) {
@@ -312,13 +331,17 @@ WordAvailability::publishRead(const VrfAccessKey &key,
         found->second.pending &= ~mask;
         return;
     }
-    // MaskUnit lee v0 para la predicación; su lectura está en otra tabla.
-    auto &table = key.requester.kind == VrfRequesterKind::Mask
-                      ? state->maskReads
-                      : state->reads;
-    const auto found = table.find(wordIndex(word));
+    // MaskUnit lee v0 para la predicación y SlideUnit la fuente de una
+    // slide; sus lecturas están en tablas propias, sin palabra resultado.
+    ReadTable *table = &state->reads;
+    if (key.requester.kind == VrfRequesterKind::Mask) {
+        table = &state->maskReads;
+    } else if (key.requester.kind == VrfRequesterKind::Slide) {
+        table = &state->slideReads;
+    }
+    const auto found = table->find(wordIndex(word));
     const auto mask = maskOf(word);
-    panic_if(found == table.end() || (mask & ~found->second.bytes) != 0 ||
+    panic_if(found == table->end() || (mask & ~found->second.bytes) != 0 ||
                  found->second.pending == 0,
              "Published a read that the command did not declare");
     // La lane consulta antes de ofrecer el acceso. Revalidarlo aquí
@@ -432,6 +455,45 @@ openMemoryRanges(const VectorCommand &command, const MemoryCommand &memory,
     }
 }
 
+/**
+ * Fase 3.6-A: escrituras de [vstart, vl) de vd en la lane de cada palabra
+ * destino, lecturas de los elementos fuente de vs2 en la lane de cada
+ * palabra fuente y, si enmascara, las lecturas de v0 de MaskUnit. El
+ * mapper da los mismos fragmentos que usa SlideUnit para sus accesos.
+ */
+void
+openSlideRanges(const VectorCommand &command, const SlideCommand &slide,
+                const AddressMapper &mapper,
+                const std::vector<std::unique_ptr<WordAvailability>> &slices)
+{
+    const auto &config = command.config;
+    const auto destination = operandRange(config, config.sewBits);
+    for (const auto &word : mapper.map(slide.destination, destination,
+                                       ByteEnable(destination.size, 1))) {
+        slices.at(word.laneId)->expectWrite(command.command, word);
+    }
+    // vstart y vl caben en 32 bits: operandRange ya lo ha comprobado.
+    const auto sources = VectorSupport::slideSourceElements(
+        slide.operation, static_cast<uint32_t>(config.vstart),
+        static_cast<uint32_t>(config.vl));
+    if (sources.elementCount != 0) {
+        const auto eb = VectorSupport::elementBytes(config.sewBits);
+        const ByteRange range{sources.firstElement * eb,
+                              sources.elementCount * eb};
+        for (const auto &word : mapper.map(slide.vectorSource, range,
+                                           ByteEnable(range.size, 1))) {
+            slices.at(word.laneId)->expectSlideRead(command.command, word);
+        }
+    }
+    if (config.masked) {
+        const auto mask = maskRange(config);
+        for (const auto &word :
+             mapper.map(VectorRegRef{0, 1}, mask, ByteEnable(mask.size, 1))) {
+            slices.at(word.laneId)->expectMaskRead(command.command, word);
+        }
+    }
+}
+
 } // anonymous namespace
 
 void
@@ -439,9 +501,11 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
                   const std::vector<std::unique_ptr<WordAvailability>> &slices)
 {
     const auto *memory = std::get_if<MemoryCommand>(&command.payload);
-    panic_if(!memory &&
+    const auto *slide = std::get_if<SlideCommand>(&command.payload);
+    panic_if(!memory && !slide &&
                  !std::holds_alternative<ArithmeticCommand>(command.payload),
-             "Only arithmetic and memory commands register availability");
+             "Only arithmetic, memory and slide commands register "
+             "availability");
     for (const auto &slice : slices) {
         slice->open(command.command);
     }
@@ -451,6 +515,10 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
     }
     if (memory) {
         openMemoryRanges(command, *memory, mapper, slices);
+        return;
+    }
+    if (slide) {
+        openSlideRanges(command, *slide, mapper, slices);
         return;
     }
     const auto operands = describeOperands(command);
