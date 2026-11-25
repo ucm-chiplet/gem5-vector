@@ -871,19 +871,22 @@ La propuesta de esta fase concretará su integración y evidencia temporal.
   MASKU de Ara no difunde: envía a cada lane un trozo distinto, con
   aceptación independiente. El reparto de `v0` no cambia y las colectivas
   previstas tampoco lo necesitan.
-- **Colectivos:** la 3.6-C sólo adelanta lo que necesita AXPY, que no
-  usa reducciones. No se activa ningún opcode de reducción: siguen en
-  4–5.
+- **Colectivos:** la 3.6-C implementa la estructura (descriptor, unidad,
+  forma del árbol, transporte, recursos, drain y ruta escalar) sin activar
+  ninguna instrucción: AXPY no usa reducciones, y los opcodes siguen en
+  4–5. La evidencia de ejecución llegará con la primera familia que la
+  use.
 - **Capacidades:** `range_slides` queda desactivado por defecto hasta el
   final de la fase 3.
 - **Minor:** no se modifica. Sus tareas están en
   [Pendientes de Minor - Fase 3.6](<hito3/Pendientes de Minor - Fase 3.6.md>).
 
-La [3.6-A](<hito3/Fase 3.6-A - Chaining y WAR-WAW con slides.md>) y la
-[3.6-B](<hito3/Fase 3.6-B - Red por clases y contrato de multicast.md>)
-están implementadas, compiladas y ejecutadas con tiempos idénticos. El
-chaining con slides espera a las tareas de Minor. La fase 3.6 no está
-cerrada.
+La [3.6-A](<hito3/Fase 3.6-A - Chaining y WAR-WAW con slides.md>), la
+[3.6-B](<hito3/Fase 3.6-B - Red por clases y contrato de multicast.md>) y
+la [3.6-C](<hito3/Fase 3.6-C - Trabajo colectivo.md>) están
+implementadas y compiladas, con tiempos idénticos en la regresión. El
+chaining con slides espera a las tareas de Minor y la unidad colectiva, a
+su primera familia. La fase 3.6 no está cerrada.
 
 ### Fase 3.7. Preparación para clusterización
 
