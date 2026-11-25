@@ -860,14 +860,17 @@ La propuesta de esta fase concretará su integración y evidencia temporal.
 
 - **Paquetes:**
   - 3.6-A: chaining, WAR y WAW con slides;
-  - 3.6-B: red por clases de tráfico, con estadísticas y arbitraje
-    comunes y envío a varios destinos (multicast);
+  - 3.6-B: red por clases de tráfico, con estadísticas por clase y
+    arbitraje común, y contrato de envío a varios destinos (multicast);
   - 3.6-C: trabajo colectivo y ruta del retorno escalar.
 - **WAR con slides:** la lectura de una slide queda libre al leerse, con
   las dos políticas de liberación. Su palabra resultado puede estar en
   otra lane.
-- **Multicast:** el reparto de `v0` de MaskUnit lo usará en la 3.6-B, como
-  la difusión de máscaras de Ara.
+- **Multicast:** queda como contrato documentado, sin código, hasta su
+  primer usuario (`vrgather.vx/.vi` o paneles T1–T3). Revisado el RTL, la
+  MASKU de Ara no difunde: envía a cada lane un trozo distinto, con
+  aceptación independiente. El reparto de `v0` no cambia y las colectivas
+  previstas tampoco lo necesitan.
 - **Colectivos:** la 3.6-C sólo adelanta lo que necesita AXPY, que no
   usa reducciones. No se activa ningún opcode de reducción: siguen en
   4–5.
@@ -876,9 +879,11 @@ La propuesta de esta fase concretará su integración y evidencia temporal.
 - **Minor:** no se modifica. Sus tareas están en
   [Pendientes de Minor - Fase 3.6](<hito3/Pendientes de Minor - Fase 3.6.md>).
 
-La [3.6-A](<hito3/Fase 3.6-A - Chaining y WAR-WAW con slides.md>) está
-implementada, compilada y ejecutada con tiempos idénticos. El chaining con
-slides espera a las tareas de Minor. La fase 3.6 no está cerrada.
+La [3.6-A](<hito3/Fase 3.6-A - Chaining y WAR-WAW con slides.md>) y la
+[3.6-B](<hito3/Fase 3.6-B - Red por clases y contrato de multicast.md>)
+están implementadas, compiladas y ejecutadas con tiempos idénticos. El
+chaining con slides espera a las tareas de Minor. La fase 3.6 no está
+cerrada.
 
 ### Fase 3.7. Preparación para clusterización
 
