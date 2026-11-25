@@ -856,6 +856,30 @@ lanes distintas. Mantener el orden de las escrituras y las versiones
 leídas sin sustituir la dependencia por una barrera de comando completo.
 La propuesta de esta fase concretará su integración y evidencia temporal.
 
+**Decisiones y estado (25 de noviembre de 2026).**
+
+- **Paquetes:**
+  - 3.6-A: chaining, WAR y WAW con slides;
+  - 3.6-B: red por clases de tráfico, con estadísticas y arbitraje
+    comunes y envío a varios destinos (multicast);
+  - 3.6-C: trabajo colectivo y ruta del retorno escalar.
+- **WAR con slides:** la lectura de una slide queda libre al leerse, con
+  las dos políticas de liberación. Su palabra resultado puede estar en
+  otra lane.
+- **Multicast:** el reparto de `v0` de MaskUnit lo usará en la 3.6-B, como
+  la difusión de máscaras de Ara.
+- **Colectivos:** la 3.6-C sólo adelanta lo que necesita AXPY, que no
+  usa reducciones. No se activa ningún opcode de reducción: siguen en
+  4–5.
+- **Capacidades:** `range_slides` queda desactivado por defecto hasta el
+  final de la fase 3.
+- **Minor:** no se modifica. Sus tareas están en
+  [Pendientes de Minor - Fase 3.6](<hito3/Pendientes de Minor - Fase 3.6.md>).
+
+La [3.6-A](<hito3/Fase 3.6-A - Chaining y WAR-WAW con slides.md>) está
+implementada, compilada y ejecutada con tiempos idénticos. El chaining con
+slides espera a las tareas de Minor. La fase 3.6 no está cerrada.
+
 ### Fase 3.7. Preparación para clusterización
 
 **Qué se quiere preparar.** Un clúster es un grupo de lanes que podría
