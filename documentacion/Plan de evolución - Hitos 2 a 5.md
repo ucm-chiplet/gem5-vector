@@ -965,6 +965,35 @@ clúster y evaluar su escalabilidad requieren propuestas concretas.
 La preparación es obligatoria en el 3; el nuevo hito 4 recoge un primer
 experimento acotado con clústeres, sin prometer cualquier organización.
 
+**Decisiones y estado (26 de noviembre de 2026).**
+
+- **Paquetes:**
+  - 3.7-A: ubicación de lanes en grupos (`LanePlacement`), parámetro
+    `num_clusters`, validación y métricas de red por grupo;
+  - 3.7-B: frontera del grupo (`LaneCluster`), directorio de
+    disponibilidad por propietario (`DataOwner`) y terminación por grupo
+    antes de la global;
+  - 3.7-C: colectivas en dos niveles, bytes de la VLSU por grupo y
+    revisión de cierre con ocho lanes en dos grupos.
+- **Elegir si se clusteriza:** `num_clusters = 1`, por defecto, es la VPU
+  sin clusterizar. Hay un único camino de código; un grupo es su caso
+  degenerado, con los mismos tiempos.
+- **Asignación:** bloques contiguos del mismo tamaño, como AraXL. Con
+  `word_striped` ya reparten las palabras en bloques de NrLanes por grupo,
+  sin otra política de mapeo.
+- **Varios grupos:** se admiten como descripción, con recursos comunes y
+  métricas separadas; no se presentan como clusterización.
+- **Disponibilidad entre grupos:** inmediata, como punto de sustitución.
+- **Colectivas:** un solo plan en dos niveles; con un grupo es el árbol de
+  Ara de la 3.6-C.
+- **Fuera:** red entre grupos, recursos y VLSU por grupo y latencia del
+  reparto de comandos, en la 4.7. Frontend y scoreboard siguen globales,
+  a diferencia de AraXL, que replica Ara entera por clúster.
+
+La [3.7-A](<hito3/Fase 3.7-A - Ubicación de lanes en grupos.md>) está
+implementada y ejecutada, con tiempos idénticos. La fase 3.7 no está
+cerrada.
+
 ### Fase 3.8. Consolidación de la arquitectura y entrega al hito 4
 
 Integrar las fases anteriores y revisar que una familia nueva pueda usar
