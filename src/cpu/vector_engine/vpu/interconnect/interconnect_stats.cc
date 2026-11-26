@@ -34,7 +34,7 @@ namespace gem5::vector_engine
 {
 
 InterconnectStats::InterconnectStats(statistics::Group *parent,
-                                     uint32_t endpoints)
+                                     const LanePlacement &placement)
     : ModuleStats(parent, "interconnect", "packets"),
       attempts(this, "attempts", statistics::units::Count::get(),
                "Send attempts, including rejected retries"),
@@ -57,6 +57,26 @@ InterconnectStats::InterconnectStats(statistics::Group *parent,
                   "Delivered packets per source x destination endpoint"),
       linkBytes(this, "linkBytes", statistics::units::Byte::get(),
                 "Delivered bytes per source x destination endpoint"),
+      intraClusterPackets(this, "intraClusterPackets",
+                          statistics::units::Count::get(),
+                          "Delivered packets whose source and destination "
+                          "lanes are in the same cluster"),
+      interClusterPackets(this, "interClusterPackets",
+                          statistics::units::Count::get(),
+                          "Delivered packets between lanes of different "
+                          "clusters"),
+      intraClusterBytes(this, "intraClusterBytes",
+                        statistics::units::Byte::get(),
+                        "Delivered bytes whose source and destination lanes "
+                        "are in the same cluster"),
+      interClusterBytes(this, "interClusterBytes",
+                        statistics::units::Byte::get(),
+                        "Delivered bytes between lanes of different "
+                        "clusters"),
+      clusterPackets(this, "clusterPackets", statistics::units::Count::get(),
+                     "Delivered packets per source x destination cluster"),
+      clusterBytes(this, "clusterBytes", statistics::units::Byte::get(),
+                   "Delivered bytes per source x destination cluster"),
       kindAttempts(this, "kindAttempts", statistics::units::Count::get(),
                    "Send attempts per transfer class, including retries"),
       kindRetries(this, "kindRetries", statistics::units::Count::get(),
@@ -74,11 +94,15 @@ InterconnectStats::InterconnectStats(statistics::Group *parent,
                          statistics::units::Tick::get(),
                          "Ticks from acceptance to delivery per transfer "
                          "class"),
-      endpoints(endpoints)
+      placement(placement),
+      endpoints(placement.numLanes())
 {
     fatal_if(!endpoints, "Interconnect statistics require endpoints");
     linkPackets.init(endpoints, endpoints);
     linkBytes.init(endpoints, endpoints);
+    const uint32_t clusters = placement.numClusters();
+    clusterPackets.init(clusters, clusters);
+    clusterBytes.init(clusters, clusters);
     for (auto *kind_stat :
          {&kindAttempts, &kindRetries, &kindPackets, &kindBytes,
           &kindAdmissionWaitTicks, &kindTransportTicks}) {
@@ -153,6 +177,19 @@ InterconnectStats::record(TransportObservation observation, TransferKey key,
             } else {
                 ++remotePackets;
                 remoteBytes += bytes;
+            }
+            // Atribución por grupos: sólo observa, no cambia el transporte.
+            const ClusterId source_cluster = placement.clusterOf(source);
+            const ClusterId destination_cluster =
+                placement.clusterOf(destination);
+            clusterPackets[source_cluster][destination_cluster] += 1;
+            clusterBytes[source_cluster][destination_cluster] += bytes;
+            if (source_cluster == destination_cluster) {
+                ++intraClusterPackets;
+                intraClusterBytes += bytes;
+            } else {
+                ++interClusterPackets;
+                interClusterBytes += bytes;
             }
             break;
         }

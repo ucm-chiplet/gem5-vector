@@ -41,6 +41,12 @@ class VectorEngine(ClockedObject):
     vlen_bytes = Param.UInt32("Vector register length in bytes")
     lane_word_bytes = Param.UInt32("Bytes per lane word; multiple of four")
     num_lanes = Param.UInt32("Number of physical lanes")
+    num_clusters = Param.UInt32(
+        1,
+        "Lane groups as contiguous equal blocks (as AraXL); must divide "
+        "num_lanes. 1 is the unclustered VPU; more only describe the "
+        "grouping and split network metrics, with shared resources",
+    )
     banks_per_lane = Param.UInt32("Number of VRF banks per lane")
     supported_lmuls = VectorParam.Int(
         "Supported LMUL exponents: -3 (mf8) through 3 (m8)"

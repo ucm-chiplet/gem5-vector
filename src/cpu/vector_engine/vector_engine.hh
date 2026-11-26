@@ -32,6 +32,7 @@
 #include <memory>
 #include <vector>
 
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/vpu_parameters.hh"
 #include "cpu/vector_engine/interface/cpu_vector_interface.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
@@ -121,6 +122,8 @@ class VectorEngine : public ClockedObject,
     const unsigned addressBits;
     const ByteOrder targetByteOrder;
     const AddressMapper mapper;
+    // Grupo de cada lane (fase 3.7-A); lo consultan las métricas de red.
+    const LanePlacement placement;
 
     CpuCompletionEndpoint *cpuEndpoint = nullptr;
     CpuBinding cpuBinding;

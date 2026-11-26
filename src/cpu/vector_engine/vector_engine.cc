@@ -65,6 +65,8 @@ VectorEngine::makeConfiguration(const Params &params)
     VpuParameters config;
     config.vrf = {params.vlen_bytes, params.lane_word_bytes, params.num_lanes,
                   params.banks_per_lane};
+    // LanePlacement valida la agrupación al construirse.
+    config.numClusters = params.num_clusters;
     config.commandQueueEntries = params.command_queue_entries;
     config.maxActiveCommands = params.max_active_commands;
     config.rangeChaining = params.range_chaining;
@@ -347,6 +349,7 @@ VectorEngine::VectorEngine(const Params &params)
       addressBits(params.address_bits),
       targetByteOrder(params.target_byte_order),
       mapper(vpuParameters.vrf, *this, vpuParameters.mapping),
+      placement(vpuParameters.vrf.numLanes, vpuParameters.numClusters),
       // Revisa si todos los módulos han terminado durante drain.
       drainEvent([this] { checkDrain(); }, name() + ".drain")
 {
@@ -356,8 +359,7 @@ VectorEngine::VectorEngine(const Params &params)
 
     // La red y sus métricas comunes existen antes que sus productores y
     // receptores. Las métricas sólo observan; el modelo no las conoce.
-    interconnectStats =
-        std::make_unique<InterconnectStats>(this, vpuParameters.vrf.numLanes);
+    interconnectStats = std::make_unique<InterconnectStats>(this, placement);
     network = makeInterconnect(*this, *interconnectStats,
                                vpuParameters.interconnect);
     network->setObserver(interconnectStats->observer());

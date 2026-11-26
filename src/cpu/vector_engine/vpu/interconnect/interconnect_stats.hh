@@ -33,6 +33,7 @@
 #include <unordered_map>
 
 #include "base/statistics.hh"
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 
@@ -58,6 +59,12 @@ namespace gem5::vector_engine
  *   TransferKind. La suma de las clases coincide con el total
  *   correspondiente; permiten atribuir la ocupación de una red común a
  *   las slides, los predicados o las clases futuras.
+ * - intraCluster* e interCluster* (fase 3.7-A) separan los paquetes y
+ *   bytes entregados cuyo origen y destino están en el mismo grupo de
+ *   LanePlacement de los que cruzan grupos; clusterPackets y clusterBytes
+ *   son las matrices grupo origen x grupo destino. Con un único grupo todo
+ *   el tráfico es intraCluster. Atribuyen tráfico a la agrupación; no
+ *   implican que exista un transporte distinto entre grupos.
  *
  * Una topología puede añadir métricas propias (saltos, conflictos), pero
  * no cambia el significado de éstas. Sólo observa: no programa eventos ni
@@ -66,7 +73,12 @@ namespace gem5::vector_engine
 class InterconnectStats : public ModuleStats
 {
   public:
-    InterconnectStats(statistics::Group *parent, uint32_t endpoints);
+    /**
+     * Hay un endpoint por lane de placement. placement debe sobrevivir a
+     * este objeto.
+     */
+    InterconnectStats(statistics::Group *parent,
+                      const LanePlacement &placement);
 
     /** Devuelve un observador que registra en este grupo. */
     VectorInterconnect::Observer observer();
@@ -86,12 +98,19 @@ class InterconnectStats : public ModuleStats
     statistics::Scalar remoteBytes;
     statistics::Vector2d linkPackets;
     statistics::Vector2d linkBytes;
+    statistics::Scalar intraClusterPackets;
+    statistics::Scalar interClusterPackets;
+    statistics::Scalar intraClusterBytes;
+    statistics::Scalar interClusterBytes;
+    statistics::Vector2d clusterPackets;
+    statistics::Vector2d clusterBytes;
     statistics::Vector kindAttempts;
     statistics::Vector kindRetries;
     statistics::Vector kindPackets;
     statistics::Vector kindBytes;
     statistics::Vector kindAdmissionWaitTicks;
     statistics::Vector kindTransportTicks;
+    const LanePlacement &placement;
     const uint32_t endpoints;
 
     // Primer intento de cada clave aún no aceptada y aceptación de cada

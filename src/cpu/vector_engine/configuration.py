@@ -48,11 +48,18 @@ class VrfConfiguration:
     que la VLSU y las slides, como Ara. Con "priority", una petición de
     nivel bajo que lleva arbitration_max_wait ciclos VPU esperando compite
     como alta; cero es prioridad estricta, como Ara.
+
+    num_clusters (fase 3.7-A del hito 3) agrupa las lanes en bloques
+    contiguos del mismo tamaño, como AraXL; debe dividir num_lanes. Uno es
+    la VPU sin clusterizar. Con más, la agrupación sólo es descriptiva: los
+    recursos siguen siendo comunes y la red separa en sus métricas el
+    tráfico dentro y fuera de cada grupo.
     """
 
     vlen_bytes: int
     lane_word_bytes: int = 8
     num_lanes: int = 2
+    num_clusters: int = 1
     banks_per_lane: int = 2
     mapping_policy: str = "word_striped"
     arbitration: str = "round_robin"
@@ -365,6 +372,7 @@ class VpuConfiguration:
             "vlen_bytes": self.vrf.vlen_bytes,
             "lane_word_bytes": self.vrf.lane_word_bytes,
             "num_lanes": self.vrf.num_lanes,
+            "num_clusters": self.vrf.num_clusters,
             "banks_per_lane": self.vrf.banks_per_lane,
             "mapping_policy": self.vrf.mapping_policy,
             "vrf_arbitration": self.vrf.arbitration,

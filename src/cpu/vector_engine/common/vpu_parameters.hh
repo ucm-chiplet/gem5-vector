@@ -450,6 +450,11 @@ struct VpuParameters
     MaskParameters mask;
     CollectiveParameters collective;
     MappingPolicyKind mapping = MappingPolicyKind::WordStriped;
+    // Grupos de lanes (fase 3.7-A): bloques contiguos del mismo tamaño,
+    // como AraXL. Uno es la organización sin clusterizar. Varios sólo
+    // describen la agrupación y separan las métricas de la red entre
+    // tráfico dentro y fuera del grupo; los recursos siguen siendo comunes.
+    uint32_t numClusters = 1;
 };
 
 } // namespace gem5::vector_engine
