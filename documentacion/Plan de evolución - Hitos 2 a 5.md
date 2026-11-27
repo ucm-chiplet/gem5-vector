@@ -990,8 +990,9 @@ experimento acotado con clústeres, sin prometer cualquier organización.
   reparto de comandos, en la 4.7. Frontend y scoreboard siguen globales,
   a diferencia de AraXL, que replica Ara entera por clúster.
 
-La [3.7-A](<hito3/Fase 3.7-A - Ubicación de lanes en grupos.md>) está
-implementada y ejecutada, con tiempos idénticos. La fase 3.7 no está
+La [3.7-A](<hito3/Fase 3.7-A - Ubicación de lanes en grupos.md>) y la
+[3.7-B](<hito3/Fase 3.7-B - Frontera del grupo de lanes.md>) están
+implementadas y ejecutadas, con tiempos idénticos. La fase 3.7 no está
 cerrada.
 
 ### Fase 3.8. Consolidación de la arquitectura y entrega al hito 4
