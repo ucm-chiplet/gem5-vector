@@ -497,7 +497,9 @@ VectorEngine::VectorEngine(const Params &params)
             sequencer->recvAddressesChecked(command);
         },
         // Disponibilidad por palabras de cargas y stores (3.5-B).
-        availability);
+        availability,
+        // Grupo de cada lane, para los bytes del VRF por grupo (3.7-C).
+        placement);
 
     memoryBackend = std::make_unique<VectorMemoryBackend>(
         *this, vpuParameters.memory,
@@ -557,8 +559,8 @@ VectorEngine::VectorEngine(const Params &params)
     // Reúne contribuciones de las lanes por la red y escribe el resultado
     // (fase 3.6-C). Ningún comando le entrega trabajo todavía.
     collectiveUnit = std::make_unique<CollectiveUnit>(
-        *this, mapper, vpuParameters.collective, *network, availability,
-        targetByteOrder,
+        *this, mapper, placement, vpuParameters.collective, *network,
+        availability, targetByteOrder,
         [this](LaneId lane_id) { clusterOf(lane_id).wakeupVrf(lane_id); },
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);

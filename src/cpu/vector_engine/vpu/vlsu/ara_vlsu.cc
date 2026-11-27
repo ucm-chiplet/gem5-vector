@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <string>
 #include <utility>
 #include <variant>
 
@@ -18,7 +19,8 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  MemorySender send_memory, BoundaryQuery query_boundaries,
                  VrfWakeup wake_vrf, CompletionSender send_completion,
                  AddressCheckSender send_address_check,
-                 AvailabilityDirectory &availability)
+                 AvailabilityDirectory &availability,
+                 const LanePlacement &placement)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
                 "Accepted vector load tasks"),
@@ -55,6 +57,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       vrfWritesGranted(&stats, "vrfWritesGranted",
                        statistics::units::Count::get(),
                        "Load word writebacks granted by local VRF"),
+      vrfReadBytes(&stats, "vrfReadBytes", statistics::units::Byte::get(),
+                   "Store bytes read from VRF words, by owning cluster"),
+      vrfWriteBytes(&stats, "vrfWriteBytes", statistics::units::Byte::get(),
+                    "Load bytes written to VRF words, by owning cluster"),
       vrfGatherTicks(&stats, "vrfGatherTicks", statistics::units::Tick::get(),
                      "Ticks from store read publication to last response"),
       vrfScatterTicks(&stats, "vrfScatterTicks",
@@ -97,6 +103,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       sendCompletion(std::move(send_completion)),
       sendAddressCheck(std::move(send_address_check)),
       availability(availability),
+      placement(placement),
       predicateInput(*this),
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
@@ -113,6 +120,17 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  !sendAddressCheck,
              "VLSU requires memory, boundary, VRF, completion and address "
              "check endpoints");
+
+    // Atribución por grupo (fase 3.7-C): la VLSU sigue siendo global y
+    // llega al LRF de cada lane por su grupo; aquí sólo se cuenta cuántos
+    // bytes del VRF lee o escribe en cada uno.
+    vrfReadBytes.init(placement.numClusters());
+    vrfWriteBytes.init(placement.numClusters());
+    for (ClusterId cluster = 0; cluster < placement.numClusters(); ++cluster) {
+        const auto name = "cluster" + std::to_string(cluster);
+        vrfReadBytes.subname(cluster, name);
+        vrfWriteBytes.subname(cluster, name);
+    }
 
     // Un bloque empieza en un offset múltiplo del elemento, que puede quedar
     // en mitad de una palabra; por eso puede tocar una palabra más.
@@ -991,6 +1009,7 @@ AraVLSU::recvVrfReadResponse(const ReadResponse &response)
     // capturan una vez: un retry posterior del backend no relee el VRF.
     std::copy(response.data.begin(), response.data.end(),
               block.request.storeData.begin() + access.bufferOffset);
+    vrfReadBytes[placement.clusterOf(access.laneId)] += response.data.size();
     access.request.reset();
     access.phase = AccessPhase::Done;
     --block.pendingAccesses;
@@ -1011,6 +1030,8 @@ AraVLSU::recvVrfWriteAck(const WriteAck &ack)
     panic_if(block.phase != Phase::ScatterWrites,
              "Unexpected VLSU VRF write acknowledgement");
     auto &access = findAccess(block, ack.key, AccessPhase::Granted);
+    vrfWriteBytes[placement.clusterOf(access.laneId)] +=
+        access.access.range.size;
     access.request.reset();
     access.phase = AccessPhase::Done;
     --block.pendingAccesses;

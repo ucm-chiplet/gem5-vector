@@ -96,11 +96,9 @@ LaneCluster::~LaneCluster()
 std::size_t
 LaneCluster::localIndex(LaneId lane) const
 {
-    const auto &members = placement.lanesOf(clusterId);
-    const auto found = std::lower_bound(members.begin(), members.end(), lane);
-    panic_if(found == members.end() || *found != lane,
+    panic_if(placement.clusterOf(lane) != clusterId,
              "Lane %u does not belong to cluster %u", lane, clusterId);
-    return static_cast<std::size_t>(found - members.begin());
+    return placement.indexInCluster(lane);
 }
 
 void

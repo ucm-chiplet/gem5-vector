@@ -33,54 +33,124 @@ signExtend(uint64_t value, uint16_t bits)
     return static_cast<int64_t>((masked ^ sign) - sign);
 }
 
+/*
+ * Árbol binario de Ara sobre posiciones relativas a su raíz, que es la 0.
+ * En el paso s envía la posición con rel múltiplo impar de 2^s; el bit
+ * menos significativo de rel es, por tanto, su paso de envío.
+ */
+
+/** Padre de la posición rel > 0: rel sin su bit menos significativo. */
+uint32_t
+treeParent(uint32_t rel)
+{
+    const uint32_t step = rel & (~rel + 1);
+    return rel - step;
+}
+
+/**
+ * Hijos de rel en un árbol de size posiciones: recibe de rel + 2^s en
+ * cada paso s anterior a aquel en que envía (la raíz, en todos), si esa
+ * posición existe.
+ */
+uint32_t
+treeChildren(uint32_t rel, uint32_t size)
+{
+    uint32_t count = 0;
+    for (uint64_t step = 1; step < size; step <<= 1) {
+        if (rel != 0 && step >= (rel & (~rel + 1))) {
+            break;
+        }
+        if (rel + step < size) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/** Pasos del árbol de size posiciones: ceil(log2(size)). */
+uint32_t
+treeDepth(uint32_t size)
+{
+    uint32_t steps = 0;
+    for (uint64_t span = 1; span < size; span <<= 1) {
+        ++steps;
+    }
+    return steps;
+}
+
 } // anonymous namespace
 
-CollectiveCombinePlan::CollectiveCombinePlan(uint32_t num_lanes, LaneId root)
-    : numLanes(num_lanes), rootLane(root)
+CollectiveCombinePlan::CollectiveCombinePlan(const LanePlacement &placement,
+                                             LaneId root)
+    // clusterOf e indexInCluster detienen la simulación si root no existe.
+    : placement(placement),
+      rootLane(root),
+      rootCluster(placement.clusterOf(root)),
+      rootIndex(placement.indexInCluster(root))
+{}
+
+LaneId
+CollectiveCombinePlan::clusterRoot(ClusterId cluster) const
 {
-    panic_if(!numLanes || rootLane >= numLanes,
-             "Collective combine plan with an invalid root");
+    // Con grupos del mismo tamaño, la posición existe en todos; el módulo
+    // sólo protege una asignación futura con tamaños distintos.
+    const auto &members = placement.lanesOf(cluster);
+    return members[rootIndex % members.size()];
 }
 
 uint32_t
-CollectiveCombinePlan::relative(LaneId lane) const
+CollectiveCombinePlan::localRelative(LaneId lane) const
 {
-    panic_if(lane >= numLanes, "Collective plan lane outside the VPU");
-    return (lane + numLanes - rootLane) % numLanes;
+    const auto size = static_cast<uint32_t>(
+        placement.lanesOf(placement.clusterOf(lane)).size());
+    const uint32_t root_index = rootIndex % size;
+    return (placement.indexInCluster(lane) + size - root_index) % size;
 }
 
-LaneId
-CollectiveCombinePlan::absolute(uint32_t relative) const
+uint32_t
+CollectiveCombinePlan::clusterRelative(ClusterId cluster) const
 {
-    return (relative + rootLane) % numLanes;
+    const uint32_t clusters = placement.numClusters();
+    return (cluster + clusters - rootCluster) % clusters;
 }
 
 std::optional<LaneId>
 CollectiveCombinePlan::parent(LaneId lane) const
 {
-    const auto rel = relative(lane);
-    if (rel == 0) {
+    const ClusterId cluster = placement.clusterOf(lane);
+    const auto &members = placement.lanesOf(cluster);
+    const auto size = static_cast<uint32_t>(members.size());
+
+    // Primer nivel: una lane que no es raíz de su grupo envía dentro de él.
+    const uint32_t rel = localRelative(lane);
+    if (rel != 0) {
+        const uint32_t root_index = rootIndex % size;
+        return members[(treeParent(rel) + root_index) % size];
+    }
+
+    // Segundo nivel: la raíz del grupo envía a la raíz del grupo padre,
+    // salvo en el grupo de la raíz global, donde termina la combinación.
+    const uint32_t cluster_rel = clusterRelative(cluster);
+    if (cluster_rel == 0) {
         return std::nullopt;
     }
-    // El bit menos significativo de rel es el paso en el que envía.
-    const uint32_t step = rel & (~rel + 1);
-    return absolute(rel - step);
+    const uint32_t clusters = placement.numClusters();
+    const ClusterId parent_cluster =
+        (treeParent(cluster_rel) + rootCluster) % clusters;
+    return clusterRoot(parent_cluster);
 }
 
 uint32_t
 CollectiveCombinePlan::children(LaneId lane) const
 {
-    // Recibe de rel + 2^s en cada paso s anterior a aquel en que envía (la
-    // raíz, en todos), si esa lane existe.
-    const auto rel = relative(lane);
-    uint32_t count = 0;
-    for (uint64_t step = 1; step < numLanes; step <<= 1) {
-        if (rel != 0 && step >= (rel & (~rel + 1))) {
-            break;
-        }
-        if (rel + step < numLanes) {
-            ++count;
-        }
+    const ClusterId cluster = placement.clusterOf(lane);
+    const auto size = static_cast<uint32_t>(placement.lanesOf(cluster).size());
+    const uint32_t rel = localRelative(lane);
+    uint32_t count = treeChildren(rel, size);
+    // La raíz de cada grupo recibe además las raíces de sus grupos hijos.
+    if (rel == 0) {
+        count +=
+            treeChildren(clusterRelative(cluster), placement.numClusters());
     }
     return count;
 }
@@ -88,11 +158,12 @@ CollectiveCombinePlan::children(LaneId lane) const
 uint32_t
 CollectiveCombinePlan::depth() const
 {
-    uint32_t steps = 0;
-    for (uint64_t span = 1; span < numLanes; span <<= 1) {
-        ++steps;
+    uint32_t largest = 0;
+    for (ClusterId cluster = 0; cluster < placement.numClusters(); ++cluster) {
+        largest = std::max(
+            largest, static_cast<uint32_t>(placement.lanesOf(cluster).size()));
     }
-    return steps;
+    return treeDepth(largest) + treeDepth(placement.numClusters());
 }
 
 bool
@@ -111,6 +182,7 @@ CollectiveUnit::LaneReceiver::receive(const InterconnectPacket &packet)
 
 CollectiveUnit::CollectiveUnit(ClockedObject &owner,
                                const AddressMapper &mapper,
+                               const LanePlacement &placement,
                                const CollectiveParameters &parameters,
                                VectorInterconnect &network,
                                AvailabilityDirectory &availability,
@@ -149,6 +221,7 @@ CollectiveUnit::CollectiveUnit(ClockedObject &owner,
                     "Tasks that returned a scalar result"),
       owner(owner),
       mapper(mapper),
+      placement(placement),
       parameters(parameters),
       network(network),
       availability(availability),
@@ -331,14 +404,13 @@ CollectiveUnit::acceptTask(const CollectiveTask &task)
     }
     validateTask(task);
     const auto root = rootLane(task);
-    active.emplace(
-        TaskState{task,
-                  VectorSupport::elementBytes(task.config.sewBits),
-                  CollectiveCombinePlan(mapper.geometry().numLanes, root),
-                  {},
-                  {},
-                  std::nullopt,
-                  false});
+    active.emplace(TaskState{task,
+                             VectorSupport::elementBytes(task.config.sewBits),
+                             CollectiveCombinePlan(placement, root),
+                             {},
+                             {},
+                             std::nullopt,
+                             false});
     buildPlan(*active);
     stats.accept(task.task.elements.elementCount,
                  uint64_t{task.task.elements.elementCount} *

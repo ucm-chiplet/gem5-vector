@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cpu/vector_engine/common/backend_task.hh"
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/memory_types.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/common/unit_completion.hh"
@@ -135,13 +136,15 @@ class AraVLSU
     using AddressCheckSender = std::function<void(CommandKey)>;
 
     // availability puede no tener slices (sin riesgos por rangos); debe
-    // sobrevivir a la VLSU.
+    // sobrevivir a la VLSU, como placement, que sólo atribuye bytes del
+    // VRF a grupos en las estadísticas.
     AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
             const VlsuParameters &parameters, unsigned address_bits,
             MemorySender send_memory, BoundaryQuery query_boundaries,
             VrfWakeup wake_vrf, CompletionSender send_completion,
             AddressCheckSender send_address_check,
-            AvailabilityDirectory &availability);
+            AvailabilityDirectory &availability,
+            const LanePlacement &placement);
     ~AraVLSU();
 
     AraVLSU(const AraVLSU &) = delete;
@@ -319,6 +322,10 @@ class AraVLSU
     statistics::Scalar memoryTicks;
     statistics::Scalar vrfReadsGranted;
     statistics::Scalar vrfWritesGranted;
+    // Bytes de palabras leídas (stores) y escritas (cargas) en el VRF, por
+    // grupo propietario de la palabra (fase 3.7-C).
+    statistics::Vector vrfReadBytes;
+    statistics::Vector vrfWriteBytes;
     statistics::Scalar vrfGatherTicks;
     statistics::Scalar vrfScatterTicks;
     statistics::Scalar maskedOffBlocks;
@@ -339,6 +346,7 @@ class AraVLSU
     CompletionSender sendCompletion;
     AddressCheckSender sendAddressCheck;
     AvailabilityDirectory &availability;
+    const LanePlacement &placement;
     // Tareas aceptadas, en orden de programa.
     std::deque<TaskState> tasks;
     PredicateInput predicateInput;

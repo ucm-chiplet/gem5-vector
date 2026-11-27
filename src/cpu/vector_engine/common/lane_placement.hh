@@ -68,6 +68,12 @@ class LanePlacement
     /** Verdadero si ambas lanes pertenecen al mismo grupo. */
     bool sameCluster(LaneId a, LaneId b) const;
 
+    /**
+     * Posición de la lane dentro de lanesOf(clusterOf(lane)), de 0 al
+     * tamaño de su grupo menos uno; panic si la lane no existe.
+     */
+    uint32_t indexInCluster(LaneId lane) const;
+
   private:
     /**
      * Comprueba que cada lane pertenece a un único grupo existente y que
@@ -76,8 +82,9 @@ class LanePlacement
      */
     void validate() const;
 
-    // Grupo de cada lane, indexado por LaneId.
+    // Grupo de cada lane y su posición en él, indexados por LaneId.
     std::vector<ClusterId> clusterOfLane;
+    std::vector<uint32_t> indexOfLane;
     // Lanes de cada grupo, indexadas por ClusterId.
     std::vector<std::vector<LaneId>> lanesOfCluster;
 };

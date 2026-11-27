@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "cpu/vector_engine/common/backend_task.hh"
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/common/unit_completion.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
@@ -29,41 +30,68 @@ namespace gem5::vector_engine
 
 /**
  * Forma de la combinación entre lanes de un trabajo colectivo sin orden
- * (fase 3.6-C). Separa el algoritmo de reducción del transporte: dice a
- * qué nodo envía cada lane su parcial y cuántas contribuciones espera,
- * pero no cómo viajan. Las lanes se numeran relativas a la raíz,
- * rel = (lane - root) mod N, de modo que la raíz puede ser cualquier lane.
+ * (fases 3.6-C y 3.7-C). Separa el algoritmo de reducción del transporte:
+ * dice a qué nodo envía cada lane su parcial y cuántas contribuciones
+ * espera, pero no cómo viajan.
  *
- * Árbol binario como el de Ara (valu.sv, INTER_LANES_REDUCTION): en el
- * paso s, la lane con rel múltiplo impar de 2^s envía a rel - 2^s. Tras
- * log2(N) pasos el resultado queda en la raíz. Con N no potencia de dos,
- * los hijos que no existen se omiten. Una organización con clústeres
- * (3.7) o una plantilla T1 sustituirían esta clase por un árbol de dos
- * niveles o un anillo sin cambiar CollectiveUnit.
+ * Es un único plan en dos niveles, sobre los grupos de LanePlacement:
+ *
+ * 1. **Dentro del grupo.** Árbol binario como el de Ara (valu.sv,
+ *    INTER_LANES_REDUCTION) entre las n lanes del grupo, numeradas
+ *    relativas a la raíz del grupo: rel = (posición - posición raíz) mod n.
+ *    En el paso s, la lane con rel múltiplo impar de 2^s envía a
+ *    rel - 2^s. Tras log2(n) pasos el parcial del grupo queda en su raíz.
+ * 2. **Entre grupos.** El mismo árbol entre las raíces de los C grupos,
+ *    numerados relativos al grupo de la raíz global. Tras log2(C) pasos
+ *    el resultado queda en la raíz global.
+ *
+ * La raíz de cada grupo es la lane que ocupa en él la misma posición que
+ * la raíz global en el suyo, como hace AraXL con la lane 0 de cada
+ * clúster. Con N no potencia de dos, los hijos que no existen se omiten.
+ *
+ * Con un único grupo el segundo nivel no tiene pasos y el plan es el
+ * árbol de Ara de la 3.6-C, con rel = (lane - root) mod N. Con varios
+ * grupos, sólo los envíos del segundo nivel cruzan entre grupos: C - 1
+ * contribuciones por trabajo, en lugar de las que dé un árbol plano.
+ *
+ * Orden: el plan sólo sirve para combinaciones sin orden. Un orden
+ * Sequential (reducciones FP ordenadas) recorrería los elementos en orden
+ * de índice, grupo a grupo; queda para la fase 4.4. Una plantilla T1
+ * (anillo) sustituiría esta clase sin cambiar CollectiveUnit.
  */
 class CollectiveCombinePlan
 {
   public:
-    CollectiveCombinePlan(uint32_t num_lanes, LaneId root);
+    /** placement debe sobrevivir al plan; root, una lane existente. */
+    CollectiveCombinePlan(const LanePlacement &placement, LaneId root);
 
     LaneId
     root() const
     {
         return rootLane;
     }
-    /** Lane a la que envía su parcial; vacío en la raíz. */
+    /** Lane a la que envía su parcial; vacío en la raíz global. */
     std::optional<LaneId> parent(LaneId lane) const;
     /** Número de contribuciones que recibe y combina esa lane. */
     uint32_t children(LaneId lane) const;
-    /** Pasos del árbol: la profundidad de la combinación entre lanes. */
+    /**
+     * Pasos de la combinación entre lanes: los del árbol del grupo más
+     * grande más los del árbol entre grupos.
+     */
     uint32_t depth() const;
 
   private:
-    const uint32_t numLanes;
+    const LanePlacement &placement;
     const LaneId rootLane;
+    const ClusterId rootCluster;
+    const uint32_t rootIndex;
 
-    uint32_t relative(LaneId lane) const;
-    LaneId absolute(uint32_t relative) const;
+    /** Raíz del grupo: la lane en la posición de la raíz global. */
+    LaneId clusterRoot(ClusterId cluster) const;
+    /** Posición relativa a la raíz de su grupo. */
+    uint32_t localRelative(LaneId lane) const;
+    /** Grupo relativo al de la raíz global. */
+    uint32_t clusterRelative(ClusterId cluster) const;
 };
 
 /**
@@ -94,7 +122,8 @@ class CollectiveCombinePlan
  *    lane sin elementos tiene parcial vacío, que no altera la combinación.
  * 2. **Entre lanes.** Cuando ha combinado todas sus palabras y todas las
  *    contribuciones de sus hijos, una lane envía su parcial a su padre
- *    según CollectiveCombinePlan, por VectorInterconnect con la clase
+ *    según CollectiveCombinePlan (dentro de su grupo y, desde la raíz del
+ *    grupo, a otro grupo), por VectorInterconnect con la clase
  *    TransferKind::Contribution y TransferKey = (TaskKey, lane origen).
  * 3. **Final.** La raíz es la lane que posee el elemento 0 del destino
  *    vectorial (o de source si el destino es escalar). Con destino
@@ -109,7 +138,7 @@ class CollectiveCombinePlan
  *   liberan al combinarlas.
  * - Un combinador por lane, ocupado combineLatency ciclos por palabra o
  *   contribución.
- * - Un hueco de recepción por hijo del plan (como mucho log2(N)), dentro
+ * - Un hueco de recepción por hijo del plan (como mucho depth()), dentro
  *   del estado de la tarea: reserveReception sólo acepta contribuciones
  *   esperadas, una vez cada una. Se libera al combinarla.
  * - Una tarea activa a la vez; otra recibe Retry.
@@ -140,7 +169,9 @@ class CollectiveUnit
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
     // availability puede no tener slices (sin riesgos por rangos).
+    // placement da los grupos del plan de combinación y debe sobrevivir.
     CollectiveUnit(ClockedObject &owner, const AddressMapper &mapper,
+                   const LanePlacement &placement,
                    const CollectiveParameters &parameters,
                    VectorInterconnect &network,
                    AvailabilityDirectory &availability,
@@ -261,6 +292,7 @@ class CollectiveUnit
     statistics::Scalar scalarResults;
     ClockedObject &owner;
     const AddressMapper &mapper;
+    const LanePlacement &placement;
     const CollectiveParameters &parameters;
     VectorInterconnect &network;
     AvailabilityDirectory &availability;
