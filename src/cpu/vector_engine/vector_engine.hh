@@ -36,7 +36,7 @@
 #include "cpu/vector_engine/common/vpu_parameters.hh"
 #include "cpu/vector_engine/interface/cpu_vector_interface.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
-#include "cpu/vector_engine/vpu/register_file/word_availability.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 #include "cpu/vector_engine/vpu/vlsu/vector_memory_backend.hh"
 #include "enums/ByteOrder.hh"
 #include "params/VectorEngine.hh"
@@ -46,13 +46,11 @@
 namespace gem5::vector_engine
 {
 
-class AraLane;
 class AraSequencer;
 class AraVLSU;
 class CommandQueue;
-class EndpointDemux;
 class InterconnectStats;
-class LaneRegisterFile;
+class LaneCluster;
 class MaskUnit;
 class SlideUnit;
 class CollectiveUnit;
@@ -132,27 +130,28 @@ class VectorEngine : public ClockedObject,
     std::unique_ptr<InterconnectStats> interconnectStats;
     // Built before its producers and receivers and destroyed after them.
     std::unique_ptr<VectorInterconnect> network;
-    // Una slice por lane, sólo con chaining por rangos. Se declara antes
-    // que sus usuarios (secuenciador, LRFs y lanes) para sobrevivirles.
-    std::vector<std::unique_ptr<WordAvailability>> availability;
+    // Directorio de disponibilidad por propietario (fase 3.7-B). Sólo
+    // tiene slices con riesgos por rangos; las slices viven en los grupos.
+    // Se declara antes que sus usuarios para sobrevivirles.
+    AvailabilityDirectory availability;
     std::unique_ptr<CommandQueue> commandQueue;
     std::unique_ptr<AraSequencer> sequencer;
     std::unique_ptr<TaskDistributor> distributor;
-    // Destruction explicitly releases LRFs before their bound producers.
-    std::vector<std::unique_ptr<LaneRegisterFile>> registerFiles;
-    std::vector<std::unique_ptr<AraLane>> lanes;
+    // Grupos de lanes (fase 3.7-B), indexados por ClusterId. Contienen
+    // lanes, LRFs, slices y endpoints. El destructor los libera antes que
+    // las unidades globales con puertos en sus LRFs.
+    std::vector<std::unique_ptr<LaneCluster>> clusters;
     std::unique_ptr<AraVLSU> vlsu;
     std::unique_ptr<SlideUnit> slideUnit;
     std::unique_ptr<MaskUnit> maskUnit;
     // Trabajos colectivos (fase 3.6-C); ningún comando los crea todavía.
     std::unique_ptr<CollectiveUnit> collectiveUnit;
     std::unique_ptr<VectorMemoryBackend> memoryBackend;
-    // Receptor de red de cada lane: reparte slides y predicados. Se
-    // destruye antes que los receptores finales a los que apunta.
-    std::vector<std::unique_ptr<EndpointDemux>> endpoints;
     EventFunctionWrapper drainEvent;
 
     static VpuParameters makeConfiguration(const Params &params);
+    // Grupo que contiene la lane; panic si la lane no existe.
+    LaneCluster &clusterOf(LaneId lane) const;
     void requireCpuBinding() const;
     ThreadContext *resolveContext(ContextID context_id) const;
     void accepted(CommandKey command) override;

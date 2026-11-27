@@ -56,12 +56,12 @@ SlideUnit::LaneReceiver::receive(const InterconnectPacket &packet)
     unit.receivePacket(lane, packet);
 }
 
-SlideUnit::SlideUnit(
-    ClockedObject &owner, const AddressMapper &mapper,
-    const SlideParameters &parameters, VectorInterconnect &network,
-    const std::vector<std::unique_ptr<WordAvailability>> &availability,
-    ByteOrder target_byte_order, VrfWakeup wake_vrf,
-    CompletionSender send_completion)
+SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
+                     const SlideParameters &parameters,
+                     VectorInterconnect &network,
+                     AvailabilityDirectory &availability,
+                     ByteOrder target_byte_order, VrfWakeup wake_vrf,
+                     CompletionSender send_completion)
     : stats(&owner, "slide", "slide tasks"),
       slide1UpTasks(&stats, "slide1UpTasks", statistics::units::Count::get(),
                     "Accepted vslide1up tasks"),
@@ -118,7 +118,7 @@ SlideUnit::SlideUnit(
       mapper(mapper),
       parameters(parameters),
       network(network),
-      slices(availability),
+      availability(availability),
       targetByteOrder(target_byte_order),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
@@ -133,8 +133,6 @@ SlideUnit::SlideUnit(
     const auto lanes = mapper.geometry().numLanes;
     fatal_if(network.capabilities().endpoints != lanes,
              "Slide unit requires one interconnect endpoint per lane");
-    fatal_if(!slices.empty() && slices.size() != lanes,
-             "Slide unit requires one availability slice per lane");
     receivers.reserve(lanes);
     for (LaneId lane = 0; lane < lanes; ++lane) {
         receivers.push_back(std::make_unique<LaneReceiver>(*this, lane));
@@ -259,8 +257,8 @@ SlideUnit::validateTask(const SlideTask &task) const
     const auto &slide = task.slide;
     panic_if(!unit.valid() || unit.unit != VectorUnitClass::Slide,
              "Invalid slide task identity or unit");
-    panic_if(task.checkAvailability && slices.empty(),
-             "Slide task checks availability without slices");
+    panic_if(task.checkAvailability && !availability.enabled(),
+             "Slide task checks availability without a directory");
     panic_if(!VectorSupport::supportsConfiguration(config) ||
                  !VectorSupport::supportsSlide(slide, config.sewBits),
              "Unsupported configuration or operation in a slide task");
@@ -657,11 +655,11 @@ SlideUnit::accessAllowed(bool write, std::size_t index) const
     if (write) {
         // WAR y WAW: ningún comando anterior lee ni escribe ya esos bytes.
         const auto &access = state.destinations[index].access;
-        return slices.at(access.lane)->writable(command, access.word);
+        return availability.writable(command, access.word);
     }
     // RAW: ningún comando anterior tiene pendiente su escritura.
     const auto &access = state.sources[index].access;
-    return slices.at(access.lane)->readable(command, access.word);
+    return availability.readable(command, access.word);
 }
 
 bool

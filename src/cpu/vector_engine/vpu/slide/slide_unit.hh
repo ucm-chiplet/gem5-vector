@@ -42,6 +42,7 @@
 #include "cpu/vector_engine/common/unit_completion.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
 #include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "enums/ByteOrder.hh"
@@ -146,14 +147,12 @@ class SlideUnit
     using VrfWakeup = std::function<void(LaneId)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
-    // availability puede estar vacía (sin riesgos por rangos); debe
+    // availability puede no tener slices (sin riesgos por rangos); debe
     // sobrevivir a la unidad. Una tarea con checkAvailability la requiere.
-    SlideUnit(
-        ClockedObject &owner, const AddressMapper &mapper,
-        const SlideParameters &parameters, VectorInterconnect &network,
-        const std::vector<std::unique_ptr<WordAvailability>> &availability,
-        ByteOrder target_byte_order, VrfWakeup wake_vrf,
-        CompletionSender send_completion);
+    SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
+              const SlideParameters &parameters, VectorInterconnect &network,
+              AvailabilityDirectory &availability, ByteOrder target_byte_order,
+              VrfWakeup wake_vrf, CompletionSender send_completion);
     ~SlideUnit();
     SlideUnit(const SlideUnit &) = delete;
     SlideUnit &operator=(const SlideUnit &) = delete;
@@ -327,7 +326,7 @@ class SlideUnit
     const AddressMapper &mapper;
     const SlideParameters &parameters;
     VectorInterconnect &network;
-    const std::vector<std::unique_ptr<WordAvailability>> &slices;
+    AvailabilityDirectory &availability;
     const ByteOrder targetByteOrder;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;

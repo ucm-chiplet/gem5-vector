@@ -38,13 +38,13 @@
 namespace gem5::vector_engine
 {
 
-MaskUnit::MaskUnit(
-    ClockedObject &owner, const AddressMapper &mapper,
-    const MaskParameters &parameters, VectorInterconnect &network,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices,
-    ByteOrder target_byte_order, LocalReceiver local_receiver,
-    UnitReceiver unit_receiver, VrfWakeup wake_vrf,
-    CompletionSender send_completion)
+MaskUnit::MaskUnit(ClockedObject &owner, const AddressMapper &mapper,
+                   const MaskParameters &parameters,
+                   VectorInterconnect &network,
+                   AvailabilityDirectory &availability,
+                   ByteOrder target_byte_order, LocalReceiver local_receiver,
+                   UnitReceiver unit_receiver, VrfWakeup wake_vrf,
+                   CompletionSender send_completion)
     : stats(&owner, "mask", "mask tasks"),
       v0Reads(&stats, "v0Reads", statistics::units::Count::get(),
               "v0 word reads granted by the VRF"),
@@ -77,7 +77,7 @@ MaskUnit::MaskUnit(
       mapper(mapper),
       parameters(parameters),
       network(network),
-      slices(slices),
+      availability(availability),
       localReceiver(std::move(local_receiver)),
       unitReceiver(std::move(unit_receiver)),
       wakeVrf(std::move(wake_vrf)),
@@ -131,7 +131,7 @@ MaskUnit::validateTask(const MaskTask &task) const
                  task.consumer != VectorUnitClass::Slide &&
                  task.consumer != VectorUnitClass::Vlsu,
              "Mask task without a supported consumer");
-    panic_if(task.checkAvailability && slices.empty(),
+    panic_if(task.checkAvailability && !availability.enabled(),
              "Mask task needs word availability that does not exist");
     panic_if(unit.elements.firstElement != config.vstart ||
                  unit.elements.end() != config.vl,
@@ -319,7 +319,7 @@ MaskUnit::publishReads(TaskState &state, std::vector<bool> &woken)
         // estos bytes. Si el comando no está registrado (sin riesgos por
         // rangos, o una slide), el scoreboard ya esperó al productor.
         if (state.task.checkAvailability &&
-            !slices.at(word.mapping.laneId)->readable(command, word.mapping)) {
+            !availability.readable(command, word.mapping)) {
             ++v0RangeWaitCycles;
             break;
         }

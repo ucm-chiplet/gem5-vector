@@ -40,8 +40,8 @@
 #include "cpu/vector_engine/frontend/ara_sequencer.hh"
 #include "cpu/vector_engine/frontend/command_queue.hh"
 #include "cpu/vector_engine/frontend/task_distributor.hh"
+#include "cpu/vector_engine/vpu/cluster/lane_cluster.hh"
 #include "cpu/vector_engine/vpu/collective/collective_unit.hh"
-#include "cpu/vector_engine/vpu/interconnect/endpoint_demux.hh"
 #include "cpu/vector_engine/vpu/interconnect/interconnect_stats.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/lanes/ara_lane.hh"
@@ -350,6 +350,7 @@ VectorEngine::VectorEngine(const Params &params)
       targetByteOrder(params.target_byte_order),
       mapper(vpuParameters.vrf, *this, vpuParameters.mapping),
       placement(vpuParameters.vrf.numLanes, vpuParameters.numClusters),
+      availability(vpuParameters.vrf.numLanes),
       // Revisa si todos los módulos han terminado durante drain.
       drainEvent([this] { checkDrain(); }, name() + ".drain")
 {
@@ -370,11 +371,12 @@ VectorEngine::VectorEngine(const Params &params)
         vpuParameters.elenBits);
 
     // Riesgos por rangos (RAW, WAR y WAW): una slice de
-    // disponibilidad por LRF. El secuenciador registra y da de baja los
-    // comandos aritméticos y de memoria (3.5-B) y, con range_slides, las
-    // slides (3.6-A); los LRFs publican y las lanes, la VLSU, MaskUnit y
-    // SlideUnit consultan. Sin ningún riesgo habilitado, los ganchos
-    // quedan vacíos.
+    // disponibilidad por LRF, creada por su grupo y registrada en el
+    // directorio. El secuenciador registra y da de baja los comandos
+    // aritméticos y de memoria (3.5-B) y, con range_slides, las slides
+    // (3.6-A); los LRFs publican, las lanes consultan su slice y la VLSU,
+    // MaskUnit, SlideUnit y CollectiveUnit consultan por el directorio.
+    // Sin ningún riesgo habilitado, los ganchos quedan vacíos.
     AraSequencer::RangeChaining range_chaining;
     range_chaining.raw = vpuParameters.rangeChaining;
     range_chaining.war = vpuParameters.rangeWar;
@@ -382,11 +384,6 @@ VectorEngine::VectorEngine(const Params &params)
     range_chaining.slides = vpuParameters.rangeSlides;
     if (vpuParameters.rangeChaining || vpuParameters.rangeWar ||
         vpuParameters.rangeWaw) {
-        for (LaneId lane_id = 0; lane_id < vpuParameters.vrf.numLanes;
-             ++lane_id) {
-            availability.push_back(
-                std::make_unique<WordAvailability>(mapper, lane_id));
-        }
         range_chaining.open = [this](const VectorCommand &command) {
             openCommandRanges(command, mapper, availability);
         };
@@ -417,79 +414,67 @@ VectorEngine::VectorEngine(const Params &params)
     // Cada comando aritmético activo tiene como máximo una tarea en el
     // distribuidor, de modo que su capacidad deriva de max_active_commands.
     distributor = std::make_unique<TaskDistributor>(
-        *this, mapper, vpuParameters.maxActiveCommands,
+        *this, mapper, placement, vpuParameters.maxActiveCommands,
         vpuParameters.lane.admission, vpuParameters.lane.integerMultiplyUnit,
-        // Envía cada fragmento a la lane indicada por la tarea.
+        // Anuncia a cada grupo los fragmentos que tendrá de la tarea.
+        [this](ClusterId cluster, const TaskKey &task, uint32_t fragments,
+               bool fp_context) {
+            clusters.at(cluster)->expectTask(task, fragments, fp_context);
+        },
+        // Envía cada fragmento al grupo de la lane indicada por la tarea.
         [this](const LaneTask &task) {
-            panic_if(task.laneId >= lanes.size(),
-                     "VectorEngine received an invalid lane destination");
-            return lanes[task.laneId]->acceptTask(task);
+            return clusterOf(task.laneId).acceptLaneTask(task);
         },
         // Devuelve al sequencer la tarea aritmética ya agregada.
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
         });
 
-    const auto num_lanes = vpuParameters.vrf.numLanes;
-    registerFiles.reserve(num_lanes);
-    lanes.reserve(num_lanes);
-    for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
-        registerFiles.push_back(std::make_unique<LaneRegisterFile>(
-            *this, mapper, vpuParameters.bank, vpuParameters.vrfArbitration,
-            lane_id,
-            LaneRegisterFile::ResponsePort{
-                // La lectura de operandos vuelve a la lane solicitante.
-                [this, lane_id](const ReadResponse &response) {
-                    lanes[lane_id]->recvVrfReadResponse(response);
-                },
-                // La lane puede completar tras confirmar su writeback.
-                [this, lane_id](const WriteAck &ack) {
-                    lanes[lane_id]->recvVrfWriteAck(ack);
-                }},
-            LaneRegisterFile::ResponsePort{
-                // En un store, la VLSU recibe los datos leídos del VRF.
-                [this](const ReadResponse &response) {
-                    vlsu->recvVrfReadResponse(response);
-                },
-                // En una carga, el VRF confirma la escritura a la VLSU.
-                [this](const WriteAck &ack) { vlsu->recvVrfWriteAck(ack); }},
-            LaneRegisterFile::ResponsePort{
-                // SlideUnit recibe las palabras fuente leídas.
-                [this](const ReadResponse &response) {
-                    slideUnit->recvVrfReadResponse(response);
-                },
-                // Y la confirmación de cada palabra destino escrita.
-                [this](const WriteAck &ack) {
-                    slideUnit->recvVrfWriteAck(ack);
-                }},
-            LaneRegisterFile::ResponsePort{
-                // MaskUnit recibe las palabras de v0 leídas.
-                [this](const ReadResponse &response) {
-                    maskUnit->recvVrfReadResponse(response);
-                },
-                // No escribe el VRF: un WriteAck sería un error.
-                [this](const WriteAck &ack) {
-                    maskUnit->recvVrfWriteAck(ack);
-                }},
-            LaneRegisterFile::ResponsePort{
-                // CollectiveUnit recibe las palabras fuente y la semilla.
-                [this](const ReadResponse &response) {
-                    collectiveUnit->recvVrfReadResponse(response);
-                },
-                // Y la confirmación del elemento 0 del destino.
-                [this](const WriteAck &ack) {
-                    collectiveUnit->recvVrfWriteAck(ack);
-                }}));
-
-        lanes.push_back(std::make_unique<AraLane>(
-            *this, mapper, vpuParameters.lane, lane_id, targetByteOrder,
-            // Producer storage is stable until the LRF grants the offer.
-            [this, lane_id] { registerFiles[lane_id]->wakeup(); },
-            // Devuelve al distribuidor el fragmento terminado.
-            [this](const LaneCompletion &completion) {
+    // Cada grupo construye sus lanes, LRFs y slices. Las respuestas del
+    // VRF a las unidades globales se resuelven al llamar, así que pueden
+    // construirse después.
+    LaneCluster::GlobalResponders responders{
+        LaneRegisterFile::ResponsePort{
+            // En un store, la VLSU recibe los datos leídos del VRF.
+            [this](const ReadResponse &response) {
+                vlsu->recvVrfReadResponse(response);
+            },
+            // En una carga, el VRF confirma la escritura a la VLSU.
+            [this](const WriteAck &ack) { vlsu->recvVrfWriteAck(ack); }},
+        LaneRegisterFile::ResponsePort{
+            // SlideUnit recibe las palabras fuente leídas.
+            [this](const ReadResponse &response) {
+                slideUnit->recvVrfReadResponse(response);
+            },
+            // Y la confirmación de cada palabra destino escrita.
+            [this](const WriteAck &ack) { slideUnit->recvVrfWriteAck(ack); }},
+        LaneRegisterFile::ResponsePort{
+            // MaskUnit recibe las palabras de v0 leídas.
+            [this](const ReadResponse &response) {
+                maskUnit->recvVrfReadResponse(response);
+            },
+            // No escribe el VRF: un WriteAck sería un error.
+            [this](const WriteAck &ack) { maskUnit->recvVrfWriteAck(ack); }},
+        LaneRegisterFile::ResponsePort{
+            // CollectiveUnit recibe las palabras fuente y la semilla.
+            [this](const ReadResponse &response) {
+                collectiveUnit->recvVrfReadResponse(response);
+            },
+            // Y la confirmación del elemento 0 del destino.
+            [this](const WriteAck &ack) {
+                collectiveUnit->recvVrfWriteAck(ack);
+            }}};
+    clusters.reserve(placement.numClusters());
+    for (ClusterId cluster = 0; cluster < placement.numClusters(); ++cluster) {
+        clusters.push_back(std::make_unique<LaneCluster>(
+            *this, mapper, placement, cluster, vpuParameters, targetByteOrder,
+            availability, responders,
+            // Devuelve al distribuidor la parte terminada de una tarea.
+            [this](const ClusterCompletion &completion) {
                 distributor->recvCompletion(completion);
             }));
     }
+    availability.validate();
 
     vlsu = std::make_unique<AraVLSU>(
         *this, mapper, vpuParameters.vlsu, addressBits,
@@ -502,11 +487,7 @@ VectorEngine::VectorEngine(const Params &params)
             return memoryBackend->boundaries(context_id);
         },
         // Both load writeback and store reads arbitrate in the owning LRF.
-        [this](LaneId lane_id) {
-            panic_if(lane_id >= registerFiles.size(),
-                     "VectorEngine received an invalid VRF destination");
-            registerFiles[lane_id]->wakeup();
-        },
+        [this](LaneId lane_id) { clusterOf(lane_id).wakeupVrf(lane_id); },
         // Informa al sequencer de la carga o store terminados.
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
@@ -544,11 +525,7 @@ VectorEngine::VectorEngine(const Params &params)
         *this, mapper, vpuParameters.slide, *network, availability,
         targetByteOrder,
         // Lecturas de fuente y escrituras de destino arbitran en su LRF.
-        [this](LaneId lane_id) {
-            panic_if(lane_id >= registerFiles.size(),
-                     "VectorEngine received an invalid VRF destination");
-            registerFiles[lane_id]->wakeup();
-        },
+        [this](LaneId lane_id) { clusterOf(lane_id).wakeupVrf(lane_id); },
         // Informa al sequencer de la slide terminada.
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
@@ -560,9 +537,7 @@ VectorEngine::VectorEngine(const Params &params)
         *this, mapper, vpuParameters.mask, *network, availability,
         targetByteOrder,
         [this](LaneId lane_id) -> InterconnectReceiver & {
-            panic_if(lane_id >= lanes.size(),
-                     "VectorEngine received an invalid predicate lane");
-            return lanes[lane_id]->predicateReceiver();
+            return clusterOf(lane_id).predicateReceiver(lane_id);
         },
         // Canal directo hacia una unidad global consumidora.
         [this](VectorUnitClass unit) -> InterconnectReceiver & {
@@ -573,11 +548,7 @@ VectorEngine::VectorEngine(const Params &params)
                      "VectorEngine has no predicate input for that unit");
             return slideUnit->predicateReceiver();
         },
-        [this](LaneId lane_id) {
-            panic_if(lane_id >= registerFiles.size(),
-                     "VectorEngine received an invalid VRF destination");
-            registerFiles[lane_id]->wakeup();
-        },
+        [this](LaneId lane_id) { clusterOf(lane_id).wakeupVrf(lane_id); },
         // Informa al sequencer de que todos los predicados han salido.
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
@@ -588,63 +559,72 @@ VectorEngine::VectorEngine(const Params &params)
     collectiveUnit = std::make_unique<CollectiveUnit>(
         *this, mapper, vpuParameters.collective, *network, availability,
         targetByteOrder,
-        [this](LaneId lane_id) {
-            panic_if(lane_id >= registerFiles.size(),
-                     "VectorEngine received an invalid VRF destination");
-            registerFiles[lane_id]->wakeup();
-        },
+        [this](LaneId lane_id) { clusterOf(lane_id).wakeupVrf(lane_id); },
         [this](const UnitCompletion &completion) {
             sequencer->recvCompletion(completion);
         });
 
-    // Lane inputs (operand streams, then one writeback per context) precede
-    // the VLSU inputs, then the slide, mask and collective inputs; the order
-    // is stable. Each lane receives its network packets through a demux
-    // that sends register moves to its slide agent, predicates to its
-    // predicate queue and contributions to its collective agent.
-    for (LaneId lane_id = 0; lane_id < num_lanes; ++lane_id) {
-        for (auto &port : lanes[lane_id]->vrfPorts()) {
-            registerFiles[lane_id]->bindRequestPort(std::move(port));
-        }
+    // Lane inputs (operand streams, then one writeback per context) were
+    // bound by each cluster and precede the VLSU inputs, then the slide,
+    // mask and collective inputs; the order is stable. Each global unit
+    // reaches a lane's LRF only through the lane's cluster.
+    for (LaneId lane_id = 0; lane_id < placement.numLanes(); ++lane_id) {
+        LaneCluster &cluster = clusterOf(lane_id);
         for (uint32_t input = 0; input < vpuParameters.vlsu.vrfInputsPerLane;
              ++input) {
             auto port = vlsu->vrfPort(lane_id, input);
             port.name = "Vlsu" + std::to_string(input);
             port.group = VrfRequesterGroup::Vlsu;
-            registerFiles[lane_id]->bindRequestPort(std::move(port));
+            cluster.bindGlobalRequester(lane_id, std::move(port));
         }
         for (uint32_t input = 0; input < vpuParameters.slide.vrfInputsPerLane;
              ++input) {
             auto port = slideUnit->vrfPort(lane_id, input);
             port.name = "Slide" + std::to_string(input);
             port.group = VrfRequesterGroup::Slide;
-            registerFiles[lane_id]->bindRequestPort(std::move(port));
+            cluster.bindGlobalRequester(lane_id, std::move(port));
         }
         for (uint32_t input = 0; input < vpuParameters.mask.vrfInputsPerLane;
              ++input) {
             auto port = maskUnit->vrfPort(lane_id, input);
             port.name = "Mask" + std::to_string(input);
             port.group = VrfRequesterGroup::Mask;
-            registerFiles[lane_id]->bindRequestPort(std::move(port));
+            cluster.bindGlobalRequester(lane_id, std::move(port));
         }
         for (uint32_t input = 0;
              input < vpuParameters.collective.vrfInputsPerLane; ++input) {
             auto port = collectiveUnit->vrfPort(lane_id, input);
             port.name = "Collective" + std::to_string(input);
             port.group = VrfRequesterGroup::Collective;
-            registerFiles[lane_id]->bindRequestPort(std::move(port));
-        }
-        endpoints.push_back(std::make_unique<EndpointDemux>(
-            slideUnit->receiver(lane_id), lanes[lane_id]->predicateReceiver(),
-            collectiveUnit->receiver(lane_id)));
-        network->bindReceiver(lane_id, *endpoints.back());
-        if (!availability.empty()) {
-            registerFiles[lane_id]->attachAvailability(*availability[lane_id]);
-            lanes[lane_id]->attachAvailability(*availability[lane_id],
-                                               vpuParameters.rangeWar,
-                                               vpuParameters.warRelease);
+            cluster.bindGlobalRequester(lane_id, std::move(port));
         }
     }
+
+    // Each lane receives its network packets through a demux in its
+    // cluster that sends register moves to its slide agent, predicates to
+    // its predicate queue and contributions to its collective agent.
+    for (auto &cluster : clusters) {
+        cluster->bindNetwork(
+            *network,
+            [this](LaneId lane_id) -> InterconnectReceiver & {
+                return slideUnit->receiver(lane_id);
+            },
+            [this](LaneId lane_id) -> InterconnectReceiver & {
+                return collectiveUnit->receiver(lane_id);
+            });
+    }
+}
+
+/**
+ * Devuelve el grupo que contiene la lane, según LanePlacement.
+ * Lo usan las rutas que envían trabajo o despiertan un LRF.
+ */
+LaneCluster &
+VectorEngine::clusterOf(LaneId lane) const
+{
+    panic_if(lane >= placement.numLanes(),
+             "VectorEngine received an invalid lane %u", lane);
+    return *clusters[placement.clusterOf(lane)];
 }
 
 /**
@@ -657,10 +637,10 @@ VectorEngine::~VectorEngine()
     if (drainEvent.scheduled()) {
         deschedule(drainEvent);
     }
-    // LRF idle checks consult bound producer ports. Destroy the arbiters
-    // while lanes, VLSU, slide, mask and collective units still exist,
-    // before reverse member destruction.
-    registerFiles.clear();
+    // LRF idle checks consult bound producer ports. Destroy the clusters
+    // (and their arbiters) while the VLSU, slide, mask and collective
+    // units still exist, before reverse member destruction.
+    clusters.clear();
 }
 
 /**
@@ -847,19 +827,9 @@ VectorEngine::isIdle() const
         !network->isIdle() || !memoryBackend->isIdle()) {
         return false;
     }
-    for (const auto &lane : lanes) {
-        if (!lane->isIdle()) {
-            return false;
-        }
-    }
-    for (const auto &lrf : registerFiles) {
-        if (!lrf->isIdle()) {
-            return false;
-        }
-    }
-    // Cada comando registrado se da de baja al cerrarse en el secuenciador.
-    for (const auto &slice : availability) {
-        if (!slice->empty()) {
+    // Cada grupo cubre sus lanes, LRFs, slices y partes de tareas.
+    for (const auto &cluster : clusters) {
+        if (!cluster->isIdle()) {
             return false;
         }
     }

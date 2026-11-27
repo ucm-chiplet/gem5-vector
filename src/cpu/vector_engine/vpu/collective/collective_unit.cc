@@ -109,12 +109,13 @@ CollectiveUnit::LaneReceiver::receive(const InterconnectPacket &packet)
     unit.receiveContribution(lane, packet);
 }
 
-CollectiveUnit::CollectiveUnit(
-    ClockedObject &owner, const AddressMapper &mapper,
-    const CollectiveParameters &parameters, VectorInterconnect &network,
-    const std::vector<std::unique_ptr<WordAvailability>> &availability,
-    ByteOrder target_byte_order, VrfWakeup wake_vrf,
-    CompletionSender send_completion)
+CollectiveUnit::CollectiveUnit(ClockedObject &owner,
+                               const AddressMapper &mapper,
+                               const CollectiveParameters &parameters,
+                               VectorInterconnect &network,
+                               AvailabilityDirectory &availability,
+                               ByteOrder target_byte_order, VrfWakeup wake_vrf,
+                               CompletionSender send_completion)
     : stats(&owner, "collective", "collective tasks"),
       sourceReads(&stats, "sourceReads", statistics::units::Count::get(),
                   "Source and seed words read from the VRF"),
@@ -150,7 +151,7 @@ CollectiveUnit::CollectiveUnit(
       mapper(mapper),
       parameters(parameters),
       network(network),
-      slices(availability),
+      availability(availability),
       targetByteOrder(target_byte_order),
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
@@ -165,8 +166,6 @@ CollectiveUnit::CollectiveUnit(
     const auto lanes = mapper.geometry().numLanes;
     fatal_if(network.capabilities().endpoints != lanes,
              "Collective unit requires one interconnect endpoint per lane");
-    fatal_if(!slices.empty() && slices.size() != lanes,
-             "Collective unit requires one availability slice per lane");
     receivers.reserve(lanes);
     for (LaneId lane = 0; lane < lanes; ++lane) {
         receivers.push_back(std::make_unique<LaneReceiver>(*this, lane));
@@ -213,8 +212,8 @@ CollectiveUnit::validateTask(const CollectiveTask &task) const
     panic_if(config.vstart != 0 || unit.elements.firstElement != 0 ||
                  unit.elements.end() != config.vl,
              "Collective task must cover [0, vl) with vstart == 0");
-    panic_if(task.checkAvailability && slices.empty(),
-             "Collective task checks availability without slices");
+    panic_if(task.checkAvailability && !availability.enabled(),
+             "Collective task checks availability without a directory");
 
     // Sólo las combinaciones enteras están implementadas; el resto llega
     // con la fase que active su familia.
@@ -417,8 +416,7 @@ CollectiveUnit::readAllowed(const SourceWord &word) const
     }
     // RAW: ningún comando anterior tiene pendiente la escritura.
     const auto &access = word.access;
-    return slices.at(access.word.laneId)
-        ->readable(active->task.task.key.command, access.word);
+    return availability.readable(active->task.task.key.command, access.word);
 }
 
 bool
@@ -645,7 +643,7 @@ CollectiveUnit::finishRoot(std::vector<bool> &woken, bool &held)
     }
     auto &result = *state.result;
     if (state.task.checkAvailability &&
-        !slices.at(root)->writable(state.task.task.key.command, result.word)) {
+        !availability.writable(state.task.task.key.command, result.word)) {
         ++rangeWriteStalls;
         held = true;
         return false;

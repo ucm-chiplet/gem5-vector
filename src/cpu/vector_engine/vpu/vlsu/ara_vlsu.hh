@@ -15,6 +15,7 @@
 #include "cpu/vector_engine/common/unit_completion.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
 #include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "cpu/vector_engine/vpu/vlsu/memory_block_planner.hh"
@@ -133,15 +134,14 @@ class AraVLSU
     using CompletionSender = std::function<void(const UnitCompletion &)>;
     using AddressCheckSender = std::function<void(CommandKey)>;
 
-    // availability puede estar vacía (sin riesgos por rangos); debe
+    // availability puede no tener slices (sin riesgos por rangos); debe
     // sobrevivir a la VLSU.
-    AraVLSU(
-        ClockedObject &owner, const AddressMapper &mapper,
-        const VlsuParameters &parameters, unsigned address_bits,
-        MemorySender send_memory, BoundaryQuery query_boundaries,
-        VrfWakeup wake_vrf, CompletionSender send_completion,
-        AddressCheckSender send_address_check,
-        const std::vector<std::unique_ptr<WordAvailability>> &availability);
+    AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
+            const VlsuParameters &parameters, unsigned address_bits,
+            MemorySender send_memory, BoundaryQuery query_boundaries,
+            VrfWakeup wake_vrf, CompletionSender send_completion,
+            AddressCheckSender send_address_check,
+            AvailabilityDirectory &availability);
     ~AraVLSU();
 
     AraVLSU(const AraVLSU &) = delete;
@@ -338,7 +338,7 @@ class AraVLSU
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     AddressCheckSender sendAddressCheck;
-    const std::vector<std::unique_ptr<WordAvailability>> &slices;
+    AvailabilityDirectory &availability;
     // Tareas aceptadas, en orden de programa.
     std::deque<TaskState> tasks;
     PredicateInput predicateInput;

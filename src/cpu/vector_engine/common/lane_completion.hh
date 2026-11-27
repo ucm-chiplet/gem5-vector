@@ -29,6 +29,9 @@
 #ifndef __CPU_VECTOR_ENGINE_COMMON_LANE_COMPLETION_HH__
 #define __CPU_VECTOR_ENGINE_COMMON_LANE_COMPLETION_HH__
 
+#include <cstdint>
+
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/lane_task.hh"
 #include "cpu/vector_engine/common/unit_completion.hh"
 
@@ -44,6 +47,27 @@ struct LaneCompletion
     LaneFragmentKey key;
     UnitCompletionStatus status = UnitCompletionStatus::Success;
     // Publicados después de WriteAck, junto con la finalización del fragmento.
+    FpExceptionFlags fpFlags = 0;
+};
+
+/**
+ * Terminación de la parte de una tarea aritmética que corresponde a un
+ * grupo de lanes (fase 3.7-B). El grupo la emite cuando han terminado
+ * todos los fragmentos que el distribuidor le anunció para esa tarea, con
+ * el estado y la unión de los flags FP de sus lanes. El distribuidor sólo
+ * da por terminada la tarea cuando han informado todos los grupos con
+ * fragmentos: ningún grupo cierra una instrucción con trabajo en otro.
+ *
+ * Es el mensaje que cruzaría la frontera de un grupo; con un único grupo
+ * se entrega en el mismo instante que la última LaneCompletion.
+ */
+struct ClusterCompletion
+{
+    TaskKey task;
+    ClusterId cluster = 0;
+    // Fragmentos completados por el grupo; igual a los anunciados.
+    uint32_t fragments = 0;
+    UnitCompletionStatus status = UnitCompletionStatus::Success;
     FpExceptionFlags fpFlags = 0;
 };
 

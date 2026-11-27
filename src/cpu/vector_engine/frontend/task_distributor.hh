@@ -38,6 +38,7 @@
 
 #include "cpu/vector_engine/common/backend_task.hh"
 #include "cpu/vector_engine/common/lane_completion.hh"
+#include "cpu/vector_engine/common/lane_placement.hh"
 #include "cpu/vector_engine/common/module_stats.hh"
 #include "cpu/vector_engine/common/operation_traits.hh"
 #include "cpu/vector_engine/common/vpu_parameters.hh"
@@ -67,6 +68,13 @@ namespace gem5::vector_engine
  *   FPU no espera a que se envíen los fragmentos de una ALU anterior, como
  *   en las colas de instrucciones por unidad de Ara.
  *
+ * Terminación en dos niveles (fase 3.7-B): al aceptar una tarea, el
+ * distribuidor anuncia a cada grupo de lanes (LanePlacement) cuántos
+ * fragmentos tendrá. Cada grupo reúne las finalizaciones de sus lanes y
+ * devuelve una ClusterCompletion con su parte; la tarea termina cuando
+ * han informado todos los grupos con fragmentos. Con un solo grupo, su
+ * finalización llega en el mismo instante que la del último fragmento.
+ *
  * Las finalizaciones se asocian por TaskKey y pueden cerrar tareas en
  * cualquier orden. Sin chaining por rangos, las tareas activas no dependen
  * entre sí. Con él (fase 3.3-A) puede haber RAW entre tareas aritméticas;
@@ -83,12 +91,16 @@ class TaskDistributor
 {
   public:
     using LaneSender = std::function<TransferResult(const LaneTask &)>;
+    // Anuncia a un grupo los fragmentos que recibirá de una tarea.
+    using ClusterAnnouncer = std::function<void(
+        ClusterId, const TaskKey &, uint32_t fragments, bool fp_context)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
     TaskDistributor(ClockedObject &owner, const AddressMapper &mapper,
-                    uint32_t max_tasks, LaneAdmission admission,
+                    const LanePlacement &placement, uint32_t max_tasks,
+                    LaneAdmission admission,
                     IntegerMultiplyUnit integer_multiply_unit,
-                    LaneSender send_lane,
+                    ClusterAnnouncer announce_cluster, LaneSender send_lane,
                     CompletionSender send_completion);
     ~TaskDistributor();
 
@@ -96,7 +108,8 @@ class TaskDistributor
     TaskDistributor &operator=(const TaskDistributor &) = delete;
 
     TransferResult acceptTask(const ArithmeticTask &task);
-    void recvCompletion(const LaneCompletion &completion);
+    // Parte terminada de una tarea en un grupo de lanes.
+    void recvCompletion(const ClusterCompletion &completion);
 
     // Programa evaluación en el siguiente ciclo, nunca envía directamente.
     void wakeup();
@@ -114,7 +127,6 @@ class TaskDistributor
         Pending,
         Sending,
         Accepted,
-        Completed,
     };
 
     struct FragmentState
@@ -134,7 +146,11 @@ class TaskDistributor
         // Su tamaño es el siguiente identificador libre durante el reparto.
         std::vector<FragmentState> fragments;
         std::vector<std::deque<LaneFragmentId>> pendingByLane;
-        std::size_t unfinishedFragments = 0;
+        // Fragmentos anunciados a cada grupo; pasa a 0 cuando el grupo
+        // informa de su parte.
+        std::vector<uint32_t> fragmentsByCluster;
+        // Grupos con fragmentos que aún no han informado.
+        std::size_t unfinishedClusters = 0;
         FpExceptionFlags fpFlags = 0;
     };
 
@@ -145,6 +161,8 @@ class TaskDistributor
     statistics::Scalar laneRetries;
     ClockedObject &owner;
     const AddressMapper &mapper;
+    const LanePlacement &placement;
+    ClusterAnnouncer announceCluster;
     LaneSender sendLane;
     CompletionSender sendCompletion;
     const uint32_t maxTasks;

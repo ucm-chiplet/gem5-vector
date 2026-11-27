@@ -431,15 +431,14 @@ namespace
 /** Fase 3.5-B: bytes [vstart, vl) del grupo de datos y v0 si enmascara. */
 void
 openMemoryRanges(const VectorCommand &command, const MemoryCommand &memory,
-                 const AddressMapper &mapper,
-                 const std::vector<std::unique_ptr<WordAvailability>> &slices)
+                 const AddressMapper &mapper, AvailabilityDirectory &directory)
 {
     const auto &config = command.config;
     const auto range = operandRange(config, memory.elementWidthBits);
     const bool load = memory.direction == MemoryDirection::Load;
     for (const auto &word :
          mapper.map(memory.dataReg, range, ByteEnable(range.size, 1))) {
-        auto &slice = *slices.at(word.laneId);
+        auto &slice = directory.sliceFor(word);
         if (load) {
             slice.expectWrite(command.command, word);
         } else {
@@ -450,7 +449,7 @@ openMemoryRanges(const VectorCommand &command, const MemoryCommand &memory,
         const auto mask = maskRange(config);
         for (const auto &word :
              mapper.map(VectorRegRef{0, 1}, mask, ByteEnable(mask.size, 1))) {
-            slices.at(word.laneId)->expectMaskRead(command.command, word);
+            directory.sliceFor(word).expectMaskRead(command.command, word);
         }
     }
 }
@@ -463,14 +462,13 @@ openMemoryRanges(const VectorCommand &command, const MemoryCommand &memory,
  */
 void
 openSlideRanges(const VectorCommand &command, const SlideCommand &slide,
-                const AddressMapper &mapper,
-                const std::vector<std::unique_ptr<WordAvailability>> &slices)
+                const AddressMapper &mapper, AvailabilityDirectory &directory)
 {
     const auto &config = command.config;
     const auto destination = operandRange(config, config.sewBits);
     for (const auto &word : mapper.map(slide.destination, destination,
                                        ByteEnable(destination.size, 1))) {
-        slices.at(word.laneId)->expectWrite(command.command, word);
+        directory.sliceFor(word).expectWrite(command.command, word);
     }
     // vstart y vl caben en 32 bits: operandRange ya lo ha comprobado.
     const auto sources = VectorSupport::slideSourceElements(
@@ -482,14 +480,14 @@ openSlideRanges(const VectorCommand &command, const SlideCommand &slide,
                               sources.elementCount * eb};
         for (const auto &word : mapper.map(slide.vectorSource, range,
                                            ByteEnable(range.size, 1))) {
-            slices.at(word.laneId)->expectSlideRead(command.command, word);
+            directory.sliceFor(word).expectSlideRead(command.command, word);
         }
     }
     if (config.masked) {
         const auto mask = maskRange(config);
         for (const auto &word :
              mapper.map(VectorRegRef{0, 1}, mask, ByteEnable(mask.size, 1))) {
-            slices.at(word.laneId)->expectMaskRead(command.command, word);
+            directory.sliceFor(word).expectMaskRead(command.command, word);
         }
     }
 }
@@ -498,7 +496,7 @@ openSlideRanges(const VectorCommand &command, const SlideCommand &slide,
 
 void
 openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
-                  const std::vector<std::unique_ptr<WordAvailability>> &slices)
+                  AvailabilityDirectory &directory)
 {
     const auto *memory = std::get_if<MemoryCommand>(&command.payload);
     const auto *slide = std::get_if<SlideCommand>(&command.payload);
@@ -506,19 +504,17 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
                  !std::holds_alternative<ArithmeticCommand>(command.payload),
              "Only arithmetic, memory and slide commands register "
              "availability");
-    for (const auto &slice : slices) {
-        slice->open(command.command);
-    }
+    directory.open(command.command);
     const auto &config = command.config;
     if (config.vstart >= config.vl) {
         return;
     }
     if (memory) {
-        openMemoryRanges(command, *memory, mapper, slices);
+        openMemoryRanges(command, *memory, mapper, directory);
         return;
     }
     if (slide) {
-        openSlideRanges(command, *slide, mapper, slices);
+        openSlideRanges(command, *slide, mapper, directory);
         return;
     }
     const auto operands = describeOperands(command);
@@ -548,7 +544,7 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
             const auto range = maskRange(config);
             for (const auto &word :
                  mapper.map(*reg, range, ByteEnable(range.size, 1))) {
-                slices.at(word.laneId)->expectMaskRead(command.command, word);
+                directory.sliceFor(word).expectMaskRead(command.command, word);
             }
             continue;
         }
@@ -564,7 +560,7 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
                  "Source and destination cover different elements");
         for (std::size_t i = 0; i < words.size(); ++i) {
             const auto &word = words[i];
-            auto &slice = *slices.at(word.laneId);
+            auto &slice = directory.sliceFor(word);
             if (reads) {
                 const auto &result = (*destination)[i];
                 panic_if(result.laneId != word.laneId ||
@@ -580,13 +576,10 @@ openCommandRanges(const VectorCommand &command, const AddressMapper &mapper,
 }
 
 void
-closeCommandRanges(
-    CommandKey command,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices, bool discard)
+closeCommandRanges(CommandKey command, AvailabilityDirectory &directory,
+                   bool discard)
 {
-    for (const auto &slice : slices) {
-        slice->close(command, discard);
-    }
+    directory.close(command, discard);
 }
 
 } // namespace gem5::vector_engine

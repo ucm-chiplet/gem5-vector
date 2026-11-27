@@ -42,6 +42,7 @@
 #include "cpu/vector_engine/common/unit_completion.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
 #include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "enums/ByteOrder.hh"
@@ -106,7 +107,7 @@ namespace gem5::vector_engine
  *
  * Identidades: VrfAccessKey usa requester Mask y accessId = índice de la
  * palabra de v0. TransferKey = (TaskKey de la máscara, índice de la
- * palabra destino). Propietario, mapper, red, LRF, slices y receptores
+ * palabra destino). Propietario, mapper, red, LRF, directorio y receptores
  * sobreviven a la unidad hasta isIdle().
  */
 class MaskUnit
@@ -121,13 +122,12 @@ class MaskUnit
     using UnitReceiver =
         std::function<InterconnectReceiver &(VectorUnitClass)>;
 
-    // availability puede estar vacía (sin riesgos por rangos).
+    // availability puede no tener slices (sin riesgos por rangos).
     MaskUnit(ClockedObject &owner, const AddressMapper &mapper,
              const MaskParameters &parameters, VectorInterconnect &network,
-             const std::vector<std::unique_ptr<WordAvailability>> &slices,
-             ByteOrder target_byte_order, LocalReceiver local_receiver,
-             UnitReceiver unit_receiver, VrfWakeup wake_vrf,
-             CompletionSender send_completion);
+             AvailabilityDirectory &availability, ByteOrder target_byte_order,
+             LocalReceiver local_receiver, UnitReceiver unit_receiver,
+             VrfWakeup wake_vrf, CompletionSender send_completion);
     ~MaskUnit();
     MaskUnit(const MaskUnit &) = delete;
     MaskUnit &operator=(const MaskUnit &) = delete;
@@ -207,7 +207,7 @@ class MaskUnit
     const AddressMapper &mapper;
     const MaskParameters &parameters;
     VectorInterconnect &network;
-    const std::vector<std::unique_ptr<WordAvailability>> &slices;
+    AvailabilityDirectory &availability;
     LocalReceiver localReceiver;
     UnitReceiver unitReceiver;
     VrfWakeup wakeVrf;

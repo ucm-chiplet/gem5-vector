@@ -41,8 +41,10 @@ namespace gem5::vector_engine
 
 TaskDistributor::TaskDistributor(ClockedObject &owner,
                                  const AddressMapper &mapper,
+                                 const LanePlacement &placement,
                                  uint32_t max_tasks, LaneAdmission admission,
                                  IntegerMultiplyUnit integer_multiply_unit,
+                                 ClusterAnnouncer announce_cluster,
                                  LaneSender send_lane,
                                  CompletionSender send_completion)
     : stats(&owner, "distributor", "arithmetic tasks"),
@@ -59,6 +61,8 @@ TaskDistributor::TaskDistributor(ClockedObject &owner,
                   "Failed fragment admission attempts at lanes"),
       owner(owner),
       mapper(mapper),
+      placement(placement),
+      announceCluster(std::move(announce_cluster)),
       sendLane(std::move(send_lane)),
       sendCompletion(std::move(send_completion)),
       maxTasks(max_tasks),
@@ -66,8 +70,10 @@ TaskDistributor::TaskDistributor(ClockedObject &owner,
       integerMultiplyUnit(integer_multiply_unit),
       progressEvent([this] { evaluate(); }, owner.name() + ".task_distributor")
 {
-    fatal_if(!sendLane || !sendCompletion,
-             "TaskDistributor requires lane and completion senders");
+    fatal_if(!announceCluster || !sendLane || !sendCompletion,
+             "TaskDistributor requires cluster, lane and completion senders");
+    fatal_if(placement.numLanes() != mapper.geometry().numLanes,
+             "TaskDistributor placement and VRF geometry differ in lanes");
     fatal_if(maxTasks == 0, "TaskDistributor requires task capacity");
     tasks.reserve(maxTasks);
 }
@@ -135,6 +141,7 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
     state.unit =
         laneExecutionUnit(task.arithmetic.operation, integerMultiplyUnit);
     state.pendingByLane.resize(mapper.geometry().numLanes);
+    state.fragmentsByCluster.resize(placement.numClusters(), 0);
 
     const auto &arithmetic = task.arithmetic;
     const auto &range = task.destinationRange;
@@ -210,6 +217,7 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
 
         state.fragments.push_back(FragmentState{std::move(fragment)});
         state.pendingByLane[lane].push_back(fragment_id);
+        ++state.fragmentsByCluster[placement.clusterOf(lane)];
         for (std::size_t i = 0; i < mappings.size(); ++i) {
             if (end == mappings[i][positions[i]].originalRange.end()) {
                 ++positions[i];
@@ -222,7 +230,9 @@ TaskDistributor::makeDistribution(const ArithmeticTask &task) const
         panic_if(positions[i] != mappings[i].size(),
                  "Operand mapping extends beyond the task range");
     }
-    state.unfinishedFragments = state.fragments.size();
+    state.unfinishedClusters = std::count_if(
+        state.fragmentsByCluster.begin(), state.fragmentsByCluster.end(),
+        [](uint32_t fragments) { return fragments != 0; });
     return state;
 }
 
@@ -240,7 +250,18 @@ TaskDistributor::acceptTask(const ArithmeticTask &task)
                  "Duplicate arithmetic task in TaskDistributor");
     }
     tasks.push_back(makeDistribution(task));
-    fragmentsCreated += tasks.back().fragments.size();
+    const auto &state = tasks.back();
+    fragmentsCreated += state.fragments.size();
+    // Anunciar la parte de cada grupo antes de enviar ningún fragmento:
+    // el primer envío ocurre en evaluate(), en un ciclo posterior.
+    for (ClusterId cluster = 0; cluster < state.fragmentsByCluster.size();
+         ++cluster) {
+        const uint32_t fragments = state.fragmentsByCluster[cluster];
+        if (fragments != 0) {
+            announceCluster(cluster, task.task.key, fragments,
+                            task.fpContext.has_value());
+        }
+    }
     stats.accept(task.task.elements.elementCount, task.destinationRange.size);
     wakeup();
     return TransferResult::Accepted;
@@ -259,7 +280,7 @@ TaskDistributor::needsProgress() const
     // Hay trabajo propio si alguna tarea puede cerrarse o aún tiene
     // fragmentos por enviar. Los fragmentos aceptados progresan en la lane.
     return std::any_of(tasks.begin(), tasks.end(), [](const auto &state) {
-        return state.unfinishedFragments == 0 || hasPending(state);
+        return state.unfinishedClusters == 0 || hasPending(state);
     });
 }
 
@@ -290,23 +311,21 @@ TaskDistributor::sendToLane(std::size_t lane,
         panic_if(fragment.phase != FragmentPhase::Pending,
                  "Non-pending fragment in the lane send queue");
 
-        // Reservar recepción antes del callback: puede completar en él.
+        // El grupo puede informar de su parte durante el callback.
         // recvCompletion no añade ni elimina tareas, así que la referencia
-        // sigue siendo válida durante la llamada.
+        // sigue siendo válida durante la llamada. Una finalización de un
+        // fragmento rechazado la detecta el grupo, que no lo tiene
+        // pendiente en su cuenta.
         fragment.phase = FragmentPhase::Sending;
         switch (sendLane(fragment.task)) {
             case TransferResult::Accepted:
                 ++fragmentsAccepted;
-                if (fragment.phase == FragmentPhase::Sending) {
-                    fragment.phase = FragmentPhase::Accepted;
-                }
+                fragment.phase = FragmentPhase::Accepted;
                 pending.pop_front();
                 break;
 
             case TransferResult::Retry:
                 ++laneRetries;
-                panic_if(fragment.phase != FragmentPhase::Sending,
-                         "A lane completed a fragment that it rejected");
                 fragment.phase = FragmentPhase::Pending;
                 break;
 
@@ -324,7 +343,7 @@ TaskDistributor::evaluate()
     // entrada, de modo que el índice ya apunta a la siguiente.
     std::size_t i = 0;
     while (i < tasks.size()) {
-        if (tasks[i].unfinishedFragments == 0) {
+        if (tasks[i].unfinishedClusters == 0) {
             finish(i);
         } else {
             ++i;
@@ -348,44 +367,42 @@ TaskDistributor::evaluate()
 }
 
 void
-TaskDistributor::recvCompletion(const LaneCompletion &completion)
+TaskDistributor::recvCompletion(const ClusterCompletion &completion)
 {
-    panic_if(!completion.key.valid(),
-             "Lane completion without a valid identity");
+    panic_if(!completion.task.valid(),
+             "Cluster completion without a valid identity");
     DistributionState *state = nullptr;
     for (auto &candidate : tasks) {
-        if (candidate.task.task.key == completion.key.task) {
+        if (candidate.task.task.key == completion.task) {
             state = &candidate;
             break;
         }
     }
-    panic_if(!state || completion.key.fragmentId >= state->fragments.size(),
-             "Lane completion does not match an active fragment");
-
-    auto &fragment = state->fragments[completion.key.fragmentId];
-    panic_if(completion.key != fragment.task.key ||
-                 (fragment.phase != FragmentPhase::Sending &&
-                  fragment.phase != FragmentPhase::Accepted),
-             "Duplicate lane completion or fragment not issued");
+    panic_if(!state, "Cluster completion does not match an active task");
+    panic_if(completion.cluster >= state->fragmentsByCluster.size() ||
+                 state->fragmentsByCluster[completion.cluster] == 0 ||
+                 state->fragmentsByCluster[completion.cluster] !=
+                     completion.fragments,
+             "Duplicate cluster completion or fragments not announced");
     panic_if(completion.status != UnitCompletionStatus::Success,
-             "Arithmetic lane reported an invalid completion status");
+             "Arithmetic cluster reported an invalid completion status");
     panic_if(!validFpFlags(completion.fpFlags) ||
-                 (!fragment.task.fpContext && completion.fpFlags != 0),
-             "Lane completion has invalid or unexpected FP flags");
-    panic_if(state->unfinishedFragments == 0,
-             "Lane fragment completion accounting underflow");
+                 (!state->task.fpContext && completion.fpFlags != 0),
+             "Cluster completion has invalid or unexpected FP flags");
+    panic_if(state->unfinishedClusters == 0,
+             "Cluster completion accounting underflow");
 
-    ++fragmentsCompleted;
-    fragment.phase = FragmentPhase::Completed;
+    fragmentsCompleted += completion.fragments;
+    state->fragmentsByCluster[completion.cluster] = 0;
     state->fpFlags |= completion.fpFlags;
-    --state->unfinishedFragments;
+    --state->unfinishedClusters;
     wakeup();
 }
 
 void
 TaskDistributor::finish(std::size_t index)
 {
-    panic_if(index >= tasks.size() || tasks[index].unfinishedFragments != 0 ||
+    panic_if(index >= tasks.size() || tasks[index].unfinishedClusters != 0 ||
                  hasPending(tasks[index]),
              "Cannot complete an unfinished arithmetic task");
     const UnitCompletion completion{tasks[index].task.task.key,

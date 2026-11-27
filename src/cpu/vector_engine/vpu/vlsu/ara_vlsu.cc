@@ -13,13 +13,12 @@
 namespace gem5::vector_engine
 {
 
-AraVLSU::AraVLSU(
-    ClockedObject &owner, const AddressMapper &mapper,
-    const VlsuParameters &parameters, unsigned address_bits,
-    MemorySender send_memory, BoundaryQuery query_boundaries,
-    VrfWakeup wake_vrf, CompletionSender send_completion,
-    AddressCheckSender send_address_check,
-    const std::vector<std::unique_ptr<WordAvailability>> &availability)
+AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
+                 const VlsuParameters &parameters, unsigned address_bits,
+                 MemorySender send_memory, BoundaryQuery query_boundaries,
+                 VrfWakeup wake_vrf, CompletionSender send_completion,
+                 AddressCheckSender send_address_check,
+                 AvailabilityDirectory &availability)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
                 "Accepted vector load tasks"),
@@ -97,7 +96,7 @@ AraVLSU::AraVLSU(
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
       sendAddressCheck(std::move(send_address_check)),
-      slices(availability),
+      availability(availability),
       predicateInput(*this),
       progressEvent([this] { evaluate(); }, owner.name() + ".vlsu", false,
                     VpuProgressPriority)
@@ -147,7 +146,7 @@ AraVLSU::validateTask(const MemoryTask &task) const
              "Invalid memory task configuration or active elements");
     panic_if(!VectorSupport::supportsMemory(memory, config.sewBits),
              "Unsupported operation in an admitted memory task");
-    panic_if(task.checkAvailability && slices.empty(),
+    panic_if(task.checkAvailability && !availability.enabled(),
              "Memory task needs word availability that does not exist");
     panic_if(VectorSupport::elementBytes(memory.elementWidthBits) >
                  parameters.maxBlockBytes,
@@ -556,7 +555,7 @@ AraVLSU::releaseElements(const TaskState &state, uint32_t first, uint32_t end)
     const auto command = state.task.task.key.command;
     for (const auto &word : mapper.map(state.task.memory.dataReg, range,
                                        ByteEnable(range.size, 1))) {
-        slices.at(word.laneId)->releaseMemory(command, word);
+        availability.releaseMemory(command, word);
     }
 }
 
@@ -570,7 +569,7 @@ AraVLSU::accessAllowed(const TaskState &state,
     // Chaining hacia stores: la lectura espera las escrituras anteriores
     // de sus bytes. WAR/WAW de una carga: la escritura espera también las
     // lecturas anteriores (fase 3.5-B).
-    const auto &slice = *slices.at(access.laneId);
+    const auto &slice = availability.sliceFor(access.word);
     const auto command = state.task.task.key.command;
     if (std::holds_alternative<VrfWriteRequest>(*access.request)) {
         return slice.writable(command, access.word);

@@ -43,6 +43,41 @@ namespace gem5::vector_engine
 using LaneId = uint32_t;
 using BankId = uint32_t;
 
+/**
+ * Propietario de unos datos del VRF (fase 3.7-B): quien guarda la copia
+ * vigente de una palabra, publica sus lecturas y escrituras y responde a
+ * las consultas de disponibilidad. Hoy sólo existe la clase Lane, con
+ * index igual al LaneId que da AddressMapper.
+ *
+ * Un propietario que no sea una lane (el motor de T3 con C residente, un
+ * buffer de T1 o un clúster remoto) añadiría su clase y registraría su
+ * propia slice en AvailabilityDirectory; el directorio decidiría por
+ * registro y rango quién posee la palabra. No se reservan clases vacías:
+ * se añaden con la propuesta que las use.
+ */
+struct DataOwner
+{
+    enum class Kind : uint8_t
+    {
+        Lane,
+    };
+
+    Kind kind = Kind::Lane;
+    uint32_t index = 0;
+
+    static DataOwner
+    lane(LaneId lane_id)
+    {
+        return DataOwner{Kind::Lane, lane_id};
+    }
+
+    bool
+    operator==(const DataOwner &other) const
+    {
+        return kind == other.kind && index == other.index;
+    }
+};
+
 // Una entrada por byte, con valor 0 o 1; no es una máscara de predicación RVV.
 using ByteEnable = std::vector<uint8_t>;
 

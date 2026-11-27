@@ -13,6 +13,7 @@
 #include "cpu/vector_engine/common/vrf_types.hh"
 #include "cpu/vector_engine/interface/vector_command.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 
 namespace gem5::vector_engine
 {
@@ -130,6 +131,13 @@ class WordAvailability
     WordAvailability &operator=(const WordAvailability &) = delete;
 
     /** Registra un comando como el más joven; no puede estar ya. */
+    /** Propietario de los datos de esta slice (fase 3.7-B). */
+    DataOwner
+    owner() const
+    {
+        return DataOwner::lane(laneId);
+    }
+
     void open(CommandKey command);
     /**
      * Declara una lectura de esos bytes de una palabra de esta slice.
@@ -272,7 +280,8 @@ class WordAvailability
 };
 
 /**
- * Registra en sus slices las palabras que leerá y escribirá un comando
+ * Registra en las slices del directorio, cada palabra en la de su
+ * propietario (fase 3.7-B), las palabras que leerá y escribirá un comando
  * aritmético ya admitido: rango [vstart, vl) de cada grupo vectorial de
  * describeOperands, con su EEW. Cada lectura se asocia a la palabra del
  * destino con los mismos elementos; en las operaciones admitidas todos
@@ -289,9 +298,9 @@ class WordAvailability
  * VectorSupport::slideSourceElements, con SEW, cada una en la slice de
  * la lane que posee la palabra; y v0 si está enmascarada.
  */
-void openCommandRanges(
-    const VectorCommand &command, const AddressMapper &mapper,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices);
+void openCommandRanges(const VectorCommand &command,
+                       const AddressMapper &mapper,
+                       AvailabilityDirectory &directory);
 
 /**
  * Bytes de v0 con los bits [vstart, vl) de la máscara, relativos a v0.
@@ -300,10 +309,8 @@ void openCommandRanges(
 ByteRange maskRange(const VectorConfig &config);
 
 /** Da de baja el comando en todas las slices; discard como en close. */
-void closeCommandRanges(
-    CommandKey command,
-    const std::vector<std::unique_ptr<WordAvailability>> &slices,
-    bool discard = false);
+void closeCommandRanges(CommandKey command, AvailabilityDirectory &directory,
+                        bool discard = false);
 
 } // namespace gem5::vector_engine
 

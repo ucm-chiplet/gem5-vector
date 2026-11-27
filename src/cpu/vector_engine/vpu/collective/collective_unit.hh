@@ -17,6 +17,7 @@
 #include "cpu/vector_engine/common/unit_completion.hh"
 #include "cpu/vector_engine/vpu/interconnect/vector_interconnect.hh"
 #include "cpu/vector_engine/vpu/register_file/address_mapper.hh"
+#include "cpu/vector_engine/vpu/register_file/availability_directory.hh"
 #include "cpu/vector_engine/vpu/register_file/vrf_port.hh"
 #include "cpu/vector_engine/vpu/register_file/word_availability.hh"
 #include "enums/ByteOrder.hh"
@@ -138,13 +139,13 @@ class CollectiveUnit
     using VrfWakeup = std::function<void(LaneId)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
 
-    // availability puede estar vacía (sin riesgos por rangos).
-    CollectiveUnit(
-        ClockedObject &owner, const AddressMapper &mapper,
-        const CollectiveParameters &parameters, VectorInterconnect &network,
-        const std::vector<std::unique_ptr<WordAvailability>> &availability,
-        ByteOrder target_byte_order, VrfWakeup wake_vrf,
-        CompletionSender send_completion);
+    // availability puede no tener slices (sin riesgos por rangos).
+    CollectiveUnit(ClockedObject &owner, const AddressMapper &mapper,
+                   const CollectiveParameters &parameters,
+                   VectorInterconnect &network,
+                   AvailabilityDirectory &availability,
+                   ByteOrder target_byte_order, VrfWakeup wake_vrf,
+                   CompletionSender send_completion);
     ~CollectiveUnit();
     CollectiveUnit(const CollectiveUnit &) = delete;
     CollectiveUnit &operator=(const CollectiveUnit &) = delete;
@@ -262,7 +263,7 @@ class CollectiveUnit
     const AddressMapper &mapper;
     const CollectiveParameters &parameters;
     VectorInterconnect &network;
-    const std::vector<std::unique_ptr<WordAvailability>> &slices;
+    AvailabilityDirectory &availability;
     const ByteOrder targetByteOrder;
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
