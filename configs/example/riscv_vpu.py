@@ -42,6 +42,7 @@ from pathlib import Path
 import m5
 from m5.objects import (
     AddrRange,
+    Cache,
     Process,
     RiscvISA,
     RiscvMinorCPU,
@@ -66,6 +67,11 @@ from m5.objects.configuration import (
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--no-offload", action="store_true")
+parser.add_argument(
+    "--cpu-l1i",
+    action="store_true",
+    help="Enable a 4 KiB, 4-way read-only scalar instruction cache",
+)
 # Perfil de valores por defecto (fase 3.8 del hito 3). "ara" usa los de
 # VpuConfiguration y BaseMinorCPU, que siguen a Ara y CVA6; "hito2"
 # reproduce los anteriores, registrados en documentacion/hito3/Valores por
@@ -469,7 +475,21 @@ if args.minor_vector_mixed_window is not None:
 if args.minor_vector_retired is not None:
     system.cpu.maxRetiredVectorOffloads = args.minor_vector_retired
 system.membus = SystemXBar()
-system.cpu.icache_port = system.membus.cpu_side_ports
+if args.cpu_l1i:
+    system.cpu.icache = Cache(
+        size="4KiB",
+        assoc=4,
+        tag_latency=1,
+        data_latency=1,
+        response_latency=1,
+        mshrs=4,
+        tgts_per_mshr=8,
+        is_read_only=True,
+    )
+    system.cpu.icache_port = system.cpu.icache.cpu_side
+    system.cpu.icache.mem_side = system.membus.cpu_side_ports
+else:
+    system.cpu.icache_port = system.membus.cpu_side_ports
 system.cpu.dcache_port = system.membus.cpu_side_ports
 system.system_port = system.membus.cpu_side_ports
 system.memory = SimpleMemory(range=system.mem_ranges[0])
