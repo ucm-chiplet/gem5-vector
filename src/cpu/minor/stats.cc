@@ -96,6 +96,9 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
       ADD_STAT(vectorFpExceptions, statistics::units::Count::get(),
                "Total vector floating-point commands producing IEEE 754 "
                "flags"),
+      ADD_STAT(storeBufferSyncWaits, statistics::units::Count::get(),
+               "Execute evaluations where a non-speculative instruction "
+               "waited for the scalar store buffer to drain"),
       ADD_STAT(vectorBlockedStoreBuffer, statistics::units::Count::get(),
                "Execute evaluations where a vector memory command waited "
                "for the scalar store buffer to drain"),
@@ -124,6 +127,7 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
                "were still in the VPU")
 {
     quiesceCycles.prereq(quiesceCycles);
+    storeBufferSyncWaits.prereq(storeBufferSyncWaits);
     vectorActiveCommandsDistribution.init(8).flags(statistics::pdf |
                                                    statistics::total);
 

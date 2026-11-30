@@ -1945,6 +1945,15 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
         }
 
 #endif
+    } else if (inst->isInst() && mustWaitForScalarStores(inst)) {
+        /* La instrucción puede leer memoria de forma funcional (llamada
+         *  emulada en SE, m5op): espera a que los stores escalares ya
+         *  retirados salgan del store buffer. lsq.step() lo sigue vaciando
+         *  y needsToTick() mantiene Execute activo mientras tanto. */
+        DPRINTF(MinorExecute, "Waiting for the store buffer to drain: %s\n",
+                *inst);
+        cpu.stats.storeBufferSyncWaits++;
+        completed_inst = false;
     } else if (inst->isInst() && mustWaitForRetiredVectorCommands(inst)) {
         /* Fase 3.5: la instrucción sincroniza con comandos vectoriales
          *  ya retirados que siguen en la VPU. Su completed() despierta
@@ -2556,6 +2565,23 @@ Execute::hasPendingVpuMemoryConflict(MinorDynInstPtr inst) const
         }
     }
     return false;
+}
+
+bool
+Execute::mustWaitForScalarStores(MinorDynInstPtr inst) const
+{
+    const StaticInstPtr &static_inst = inst->staticInst;
+    if (!static_inst->isNonSpeculative()) {
+        return false;
+    }
+#if USE_RISCV_ISA
+    /* Los CSR también son no especulativos en gem5, pero no leen memoria:
+     *  no necesitan esperar al store buffer. */
+    if (dynamic_cast<const RiscvISA::CSROp *>(static_inst.get())) {
+        return false;
+    }
+#endif
+    return !lsq.storeBuffer.isDrained();
 }
 
 bool

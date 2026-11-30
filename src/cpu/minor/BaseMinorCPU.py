@@ -454,8 +454,11 @@ class BaseMinorCPU(BaseCPU):
         NULL, "Vector Engine to offload supported vector instructions to"
     )
 
+    # Desde la fase 3.8, los valores por defecto siguen a CVA6 con Ara:
+    # ventana de 8 instrucciones (NrVInsn de Ara), ventana mixta y
+    # retirada temprana. Los del hito 2 eran 2, False y 0.
     maxActiveVectorOffloads = Param.Unsigned(
-        2, "Maximum active vector commands in flight to VPU"
+        8, "Maximum active vector commands in flight to VPU"
     )
 
     vectorDispatchWidth = Param.Unsigned(
@@ -466,15 +469,16 @@ class BaseMinorCPU(BaseCPU):
     # otra aritmética (ventana del hito 2); con True, detrás de cualquier
     # offload consecutivo (memoria, aritmética o slide).
     vectorMixedWindow = Param.Bool(
-        False,
+        True,
         "Let young vector commands dispatch behind any consecutive vector "
         "offload (memory, arithmetic or slide), not only arithmetic",
     )
 
     # Fase 3.5: retirada como CVA6 con Ara. Con 0, toda instrucción
-    # vectorial se retira en completed, como en el hito 2.
+    # vectorial se retira en completed, como en el hito 2. 8 cubre las
+    # instrucciones que Ara puede tener en vuelo (NrVInsn).
     maxRetiredVectorOffloads = Param.Unsigned(
-        0,
+        8,
         "Vector commands tracked after retirement (arithmetic and slides "
         "retire on acceptance, memory once its addresses are checked); "
         "0 retires every vector instruction on completion",

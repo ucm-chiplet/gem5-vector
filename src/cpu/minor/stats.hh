@@ -124,6 +124,10 @@ struct MinorStats : public statistics::Group
     /** Comandos FP que produjeron excepciones IEEE 754 (fflags) */
     statistics::Scalar vectorFpExceptions;
 
+    /** Evaluaciones en que una instrucción no especulativa (ecall, m5op)
+     *  esperó a que se vaciara el store buffer escalar */
+    statistics::Scalar storeBufferSyncWaits;
+
     /** Fases 3.4--3.6: ventana y retirada (pendientes de Minor M5, N8 y
      *  P4). Las cuentas de evaluaciones siguen el criterio de los
      *  vectorBlocked* anteriores. */

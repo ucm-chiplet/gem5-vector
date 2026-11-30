@@ -32,8 +32,9 @@ Multiply-Add Instructions* y *Vector Floating-Point Instructions*
 
 ## Comprobación y métricas
 
-En offload exige trabajo en `multiplyAddElements` (ALU) y
-`multiplyAdd32Elements` (FPU). Con las trazas `VectorTimeline` y
+En offload exige trabajo de `vmacc` en la ALU (`multiplyAddElements`) o en
+la FPU (`integerMultiplyAddElements`, por defecto desde la fase 3.8, como
+en Ara) y de `vfmacc` en la FPU (`multiplyAdd32Elements`). Con las trazas `VectorTimeline` y
 `VrfArbitration`, [`analyze.py`](analyze.py) aplica la regla por palabra
 de [`common/vector_trace.py`](../common/vector_trace.py) a cada
 dependencia, incluida la lectura del acumulador, y cuenta en

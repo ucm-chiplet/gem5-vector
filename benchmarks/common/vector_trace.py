@@ -79,6 +79,35 @@ def war_enabled(run_dir):
     )
 
 
+def slides_enabled(run_dir):
+    """Indica si la ejecución activó range_slides (config.ini, fase 3.6-A)."""
+    config = Path(run_dir) / "config.ini"
+    return config.is_file() and bool(
+        re.search(r"^range_slides=true$", config.read_text(), re.M)
+    )
+
+
+def is_slide(mnemonic):
+    """Slide de un elemento (vslide1up/vslide1down)."""
+    return mnemonic.startswith("vslide")
+
+
+def resolved_by_ranges(first, second, option_enabled, slides):
+    """Indica si la VPU resuelve por palabra el riesgo entre dos comandos.
+
+    option_enabled es la opción del riesgo (range_chaining para RAW,
+    range_war para WAR). Con ella, la aritmética y, desde la fase 3.5-B,
+    las cargas y los stores esperan cada palabra. Una slide sólo entra en
+    la disponibilidad por palabras con range_slides (fase 3.6-A). En los
+    demás casos el riesgo se resuelve por comando completo.
+    """
+    if not option_enabled:
+        return False
+    if is_slide(first) or is_slide(second):
+        return slides
+    return True
+
+
 def disassembly(path):
     """Dirección -> (mnemónico, registros escritos, registros leídos).
 

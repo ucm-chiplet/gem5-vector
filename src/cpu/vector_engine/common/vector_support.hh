@@ -109,7 +109,8 @@ class VectorSupport
      * implementada y habilitada. Se llama incluso cuando la cola está llena.
      * Pasar esta revisión no reserva espacio. Desde CPU se admiten sólo
      * los anchos declarados en offloadWidths de cada ficha: FP32 para las
-     * operaciones FP y 8/16/32/64 bits para las enteras.
+     * operaciones FP, más FP64 en vfmacc (fase 3.8), y 8/16/32/64 bits para
+     * las enteras.
      */
     static std::optional<RejectionReason>
     checkCommand(const VectorCommand &command, uint32_t vlen_bytes,

@@ -44,6 +44,8 @@ Casos (en este orden; --list los muestra):
   concurrency-int   criterio 1: aritmética entera independiente
   concurrency-mixed criterios 1 y 4: ALU y FPU a la vez
   pathfinder        criterio 16: Pathfinder tiny
+  axpy              cierre del hito 3: AXPY (RiVEC), vfmacc.vf FP64
+  axpy-ramp         AXPY con datos distintos por elemento
   minimum           vmin.vv y vminu.vv, SEW 8-64, m1 y m4
   dependencies      criterio 2: cadenas productor-consumidor
   widths-retry      criterio 11: widths con retries de memoria forzados
@@ -54,9 +56,11 @@ por Git): un directorio por caso con los resultados de su run.py, su
 salida en <caso>.log y un summary.md con la tabla de todos los casos.
 Devuelve 0 sólo si todos los casos pasan.
 
---config-arg pasa una opción de riscv_vpu.py a todos los casos, en
-offload, además de las fijas de cada caso; por ejemplo, la regresión con
-chaining por rangos (fase 3.3-A del hito 3). --results-tag añade una
+--profile elige los valores por defecto de riscv_vpu.py en offload: ara
+(desde la fase 3.8, como Ara y CVA6, con todos los mecanismos del hito 3)
+o hito2 (los anteriores). --config-arg pasa una opción de riscv_vpu.py a
+todos los casos, en offload, además de las fijas de cada caso; por
+ejemplo, --config-arg=--no-vpu-range-chaining. --results-tag añade una
 etiqueta al nombre del directorio para distinguir esas ejecuciones.
 
 Uso:
@@ -141,6 +145,18 @@ CASES = (
         "pathfinder/run.py",
         ["--input=tiny"],
         "Criterio 16: Pathfinder (RiVEC), entrada tiny",
+    ),
+    (
+        "axpy",
+        "axpy/run.py",
+        [],
+        "Cierre del hito 3: AXPY (RiVEC), vfmacc.vf FP64, 1024 elementos",
+    ),
+    (
+        "axpy-ramp",
+        "axpy/run.py",
+        ["--pattern=ramp"],
+        "AXPY con datos distintos por elemento",
     ),
     (
         "minimum",
@@ -330,6 +346,13 @@ def main():
         "--config-arg=--vpu-range-chaining (repeatable)",
     )
     parser.add_argument(
+        "--profile",
+        choices=("ara", "hito2"),
+        default="ara",
+        help="riscv_vpu.py default profile in offload: ara (default since "
+        "phase 3.8, as Ara and CVA6) or hito2 (previous defaults)",
+    )
+    parser.add_argument(
         "--results-tag",
         help="Label for the default results directory: "
         "hito2-<tag>-<UTC date>",
@@ -341,6 +364,8 @@ def main():
         "benchmarks/results/hito2-<UTC date>",
     )
     args = parser.parse_args()
+    # El perfil es la primera opción: las de --config-arg lo sustituyen.
+    args.config_arg = [f"--profile={args.profile}", *args.config_arg]
 
     cases = [case for case in CASES if not args.only or case[0] in args.only]
     if args.list:

@@ -43,19 +43,21 @@ anterior que lo escribió (dependencia RAW) y aplica dos reglas:
   orden de concesión, así que esto garantiza que el consumidor lee el
   valor nuevo. No depende del mecanismo que lo consigue.
 - Por comando: el consumidor se inicia en el secuenciador en el mismo
-  tick o después de que el productor complete. Sin chaining por rangos
-  se exige a todas las dependencias. Con él (``range_chaining=true`` en
-  el ``config.ini`` de la ejecución, fase 3.3-A del hito 3) sólo a las
-  que tienen una slide, una carga o un store, que siguen siendo
-  conservadoras; entre dos instrucciones aritméticas basta la regla por
-  palabra.
+  tick o después de que el productor complete, cuando la VPU resuelve la
+  dependencia por comando completo. Con chaining por rangos
+  (``range_chaining=true`` en el ``config.ini`` de la ejecución, fase
+  3.3-A del hito 3) basta la regla por palabra entre aritmética, cargas y
+  stores (3.5-B); con una slide, sólo si además ``range_slides=true``
+  (3.6-A). Desde la fase 3.8 Minor entrega esos comandos juntos, así que
+  estas cadenas pueden solaparse.
 
 Para cada dependencia WAR (un comando sobrescribe un registro que leyó
 otro anterior) aplica las reglas simétricas: por palabra, siempre, cada
 escritura concedida al escritor es posterior a la última lectura
 concedida al lector sobre esa palabra; por comando, el escritor no
 empieza antes de que termine el lector, salvo con WAR por rangos
-(``range_war=true``, fase 3.3-B) entre dos instrucciones aritméticas.
+(``range_war=true``, fase 3.3-B), con las mismas reglas de memoria y
+slides que el RAW.
 
 Controles, para que la comprobación sea concluyente: en algún par
 independiente ``vdiv.vv`` → ``vadd.vv`` la suma se inicia antes de que
@@ -89,6 +91,7 @@ def analyse(run_dir, disasm):
     insns = vector_trace.disassembly(disasm)
     cmds, accesses, _ = vector_trace.traces(Path(run_dir) / "trace.out")
     chaining = vector_trace.chaining_enabled(run_dir)
+    slides = vector_trace.slides_enabled(run_dir)
     pairs, incomplete = vector_trace.raw_pairs(cmds, insns)
     errors = [
         f"comando {cid} sin inicio o fin en la traza" for cid in incomplete
@@ -110,12 +113,10 @@ def analyse(run_dir, disasm):
             checked, found = vector_trace.word_errors(pid, cid, reg, accesses)
             word_checked += checked
             errors.extend(found)
-        # Con chaining, una cadena entre dos aritméticas sólo exige la regla
+        # Con chaining, una cadena resuelta por palabra sólo exige la regla
         # por palabra; las demás siguen siendo conservadoras.
-        if (
-            chaining
-            and vector_trace.is_arithmetic(producer["insn"])
-            and vector_trace.is_arithmetic(consumer["insn"])
+        if vector_trace.resolved_by_ranges(
+            producer["insn"], consumer["insn"], chaining, slides
         ):
             chained_pairs += 1
             if consumer["start"] < producer["end"]:
@@ -143,10 +144,8 @@ def analyse(run_dir, disasm):
             checked, found = vector_trace.war_errors(rid, wid, reg, accesses)
             war_word_checked += checked
             errors.extend(found)
-        if (
-            war_enabled
-            and vector_trace.is_arithmetic(reader["insn"])
-            and vector_trace.is_arithmetic(writer["insn"])
+        if vector_trace.resolved_by_ranges(
+            reader["insn"], writer["insn"], war_enabled, slides
         ):
             war_relaxed += 1
             continue
@@ -191,15 +190,17 @@ def analyse(run_dir, disasm):
         )
     if chaining and not chained_overlaps:
         errors.append(
-            "con chaining, ninguna cadena aritmética empieza antes de que "
-            "termine su productor: el chaining no se ha ejercitado"
+            "con chaining, ninguna cadena resuelta por palabra empieza "
+            "antes de que termine su productor: el chaining no se ha "
+            "ejercitado"
         )
     summary = {
         "commands": len(cmds),
         "range_chaining": chaining,
+        "range_slides": slides,
         "raw_pairs_checked_per_command": command_checked,
         "consumer_word_reads_checked": word_checked,
-        "chained_arithmetic_pairs": chained_pairs,
+        "chained_pairs": chained_pairs,
         "chained_pairs_overlapping": chained_overlaps,
         "range_war": war_enabled,
         "war_pairs": len(war_pairs),

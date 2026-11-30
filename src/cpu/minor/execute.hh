@@ -307,6 +307,16 @@ class Execute : public Named
     bool mustWaitForRetiredVectorCommands(MinorDynInstPtr inst) const;
 
     /**
+     * Las instrucciones no especulativas que no son CSR (ecall, ebreak,
+     * retornos de trap, m5ops) pueden leer memoria de forma funcional:
+     * en SE, la emulación de una llamada lee directamente la memoria, sin
+     * ver el store buffer de Minor. Deben esperar a que los stores
+     * escalares ya retirados salgan de él; si no, por ejemplo, write()
+     * imprime bytes antiguos de la pila. Devuelve true si inst debe esperar.
+     */
+    bool mustWaitForScalarStores(MinorDynInstPtr inst) const;
+
+    /**
      * Indica si la instrucción en cabeza puede retirarse antes de su
      * completed: aritmética y slides en Accepted, y memoria con
      * addressesChecked, si hay sitio en retiredVpuCommands y la instrucción

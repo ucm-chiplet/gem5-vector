@@ -36,7 +36,8 @@ namespace gem5::vector_engine
  * Dos subrecursos independientes:
  * - Pipeline segmentado de suma/multiplicación, con parameters.unit.capacity
  *   entradas e intervalo de iniciación propio. La FMA también lo usa, con
- *   el mismo perfil temporal addMultiply. La multiplicación entera ocupa
+ *   el mismo perfil temporal addMultiply; la FMA binary64 (fase 3.8), con
+ *   addMultiply64. La multiplicación entera ocupa
  *   las mismas entradas y el mismo hueco de emisión, con el perfil
  *   integerMultiply.
  * - Divisor no segmentado, con un bundle como máximo hasta su resultado.
@@ -83,6 +84,7 @@ class Fpu
     statistics::Scalar multiply32Elements;
     statistics::Scalar divide32Elements;
     statistics::Scalar multiplyAdd32Elements;
+    statistics::Scalar multiplyAdd64Elements;
     statistics::Scalar integerMultiplyElements;
     statistics::Scalar integerMultiplyAddElements;
     statistics::Scalar inexactBundles;

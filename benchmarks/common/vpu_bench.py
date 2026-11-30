@@ -330,6 +330,31 @@ def require_nonzero(*patterns):
     return check
 
 
+# Multiplicación entera: en la ALU (hito 2) o en la FPU, como la VMFPU de
+# Ara (fase 3.1-C, por defecto desde la 3.8).
+INTEGER_MULTIPLY_PATTERNS = (
+    "lane*.alu*.multiplyElements",
+    "lane*.fpu.integerMultiplyElements",
+)
+
+
+def require_any_nonzero(description, *patterns):
+    """Comprobación de offload: alguna de las estadísticas no es 0.
+
+    Sirve cuando el trabajo puede ir a unidades distintas según la
+    configuración, como la multiplicación entera (integer_multiply_unit).
+    """
+
+    def check(stats):
+        values = [metric(stats, ENGINE + pattern) for pattern in patterns]
+        if any(values):
+            return []
+        listed = ", ".join(patterns)
+        return [f"{description}: {listed} valen 0; la VPU no hizo ese trabajo"]
+
+    return check
+
+
 def git_commit():
     """Commit actual del repositorio, con -dirty si hay cambios."""
     result = subprocess.run(
@@ -387,6 +412,13 @@ def run_mode(bench, args, mode, binary, run_dir):
     command.append(str(CONFIG))
     if mode == "native":
         command.append("--no-offload")
+        # El perfil y VLEN también fijan la ISA de Minor: native los recibe
+        # para que ambas huellas se obtengan con el mismo VLEN.
+        command.extend(
+            option
+            for option in args.config_arg
+            if option.startswith(("--profile", "--vlen"))
+        )
     else:
         command.extend(bench.config_args)
         command.extend(args.config_arg)

@@ -136,6 +136,8 @@ struct FpuParameters
 {
     ExecutionParameters unit;
     OperationTiming addMultiply;
+    // FMA binary64 (fase 3.8): mismo pipeline, con su propia latencia.
+    OperationTiming addMultiply64;
     OperationTiming integerMultiply;
     Cycles divideLatency{1};
 
@@ -143,7 +145,8 @@ struct FpuParameters
     currentProfile(uint32_t word_bytes) const
     {
         return unit.currentProfile(word_bytes) && addMultiply.valid() &&
-               integerMultiply.valid() && divideLatency >= Cycles(1);
+               addMultiply64.valid() && integerMultiply.valid() &&
+               divideLatency >= Cycles(1);
     }
 };
 

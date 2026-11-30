@@ -78,15 +78,21 @@ BENCHMARK = Benchmark(
             "Elementos de producto (ALU)",
             ENGINE + "lane*.alu*.multiplyElements",
         ),
+        (
+            "Elementos de producto (FPU)",
+            ENGINE + "lane*.fpu.integerMultiplyElements",
+        ),
         ("Elementos de división (ALU)", ENGINE + "lane*.alu*.divideElements"),
         ("Elementos de resto (ALU)", ENGINE + "lane*.alu*.remainderElements"),
         ("ALUs ocupadas (ticks)", ENGINE + "lane*.alu*.busyTicks"),
     ),
     offload_checks=(
         vpu_bench.require_nonzero(
-            "lane*.alu*.multiplyElements",
             "lane*.alu*.divideElements",
             "lane*.alu*.remainderElements",
+        ),
+        vpu_bench.require_any_nonzero(
+            "producto entero", *vpu_bench.INTEGER_MULTIPLY_PATTERNS
         ),
     ),
 )

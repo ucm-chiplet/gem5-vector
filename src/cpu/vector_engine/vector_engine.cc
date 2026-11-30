@@ -149,6 +149,8 @@ VectorEngine::makeConfiguration(const Params &params)
                 params.fpu_result_entries};
     fpu.addMultiply = {params.fpu_add_multiply_latency,
                        params.fpu_add_multiply_initiation_interval};
+    fpu.addMultiply64 = {params.fpu_add_multiply_64_latency,
+                         params.fpu_add_multiply_64_initiation_interval};
     fpu.integerMultiply = {params.fpu_integer_multiply_latency,
                            params.fpu_integer_multiply_initiation_interval};
     fpu.divideLatency = params.fpu_divide_latency;

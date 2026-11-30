@@ -43,11 +43,13 @@ class VrfConfiguration:
     """Tamaño del VRF, reparto de sus palabras y arbitraje de sus bancos.
 
     arbitration (fase 3.3-C del hito 3) elige el árbitro de cada banco:
-    "round_robin" rota entre todas las entradas y conserva los tiempos del
-    hito 2; "priority" atiende antes los operandos y writebacks de la lane
-    que la VLSU y las slides, como Ara. Con "priority", una petición de
-    nivel bajo que lleva arbitration_max_wait ciclos VPU esperando compite
-    como alta; cero es prioridad estricta, como Ara.
+    "round_robin" rota entre todas las entradas (valor del hito 2);
+    "priority" (por defecto desde la fase 3.8) atiende antes los operandos
+    y writebacks de la lane que la VLSU y las slides, como Ara. Con
+    "priority", una petición de nivel bajo que lleva arbitration_max_wait
+    ciclos VPU esperando compite como alta; cero es prioridad estricta,
+    como Ara. El valor por defecto conserva el ascenso para que ninguna
+    clase espere indefinidamente (decisión del 13 de noviembre de 2026).
 
     num_clusters (fase 3.7-A del hito 3) agrupa las lanes en bloques
     contiguos del mismo tamaño, como AraXL; debe dividir num_lanes. Uno es
@@ -58,11 +60,11 @@ class VrfConfiguration:
 
     vlen_bytes: int
     lane_word_bytes: int = 8
-    num_lanes: int = 2
+    num_lanes: int = 4
     num_clusters: int = 1
-    banks_per_lane: int = 2
+    banks_per_lane: int = 8
     mapping_policy: str = "word_striped"
-    arbitration: str = "round_robin"
+    arbitration: str = "priority"
     arbitration_max_wait: int = 64
 
 
@@ -102,6 +104,8 @@ class AluConfiguration(ExecutionConfiguration):
     latencias de hardware verificadas.
     """
 
+    operand_entries_per_source: int = 5
+    result_entries: int = 2
     add_latency: int = 1
     add_initiation_interval: int = 1
     multiply_latency: int = 3
@@ -119,14 +123,23 @@ class FpuConfiguration(ExecutionConfiguration):
     integer_multiply_* es el perfil de vmul/vmacc cuando
     LaneConfiguration.integer_multiply_unit es "fpu" (fase 3.1-C del hito
     3): comparten entradas y emisión con el pipeline, con latencia propia.
-    Por defecto replican AluConfiguration.multiply_*, para que una
-    comparación alu/fpu sólo cambie la ubicación. Son parámetros del
-    modelo, no latencias de hardware verificadas.
+    Desde la fase 3.8, los valores por defecto siguen los registros de
+    pipeline de Ara (ara_pkg.sv): LatFCompEW32 = 4, LatFCompEW64 = 5 y
+    LatMultiplierEW64/32/16 = 1. capacity = 5 deja el pipeline lleno con
+    la latencia más larga, como fpnew segmentado. Son parámetros del modelo,
+    no latencias de hardware verificadas ciclo a ciclo.
+    add_multiply_64_* es el perfil de la FMA binary64 (fase 3.8, AXPY),
+    en el mismo pipeline.
     """
 
+    capacity: int = 5
+    operand_entries_per_source: int = 5
+    result_entries: int = 2
     add_multiply_latency: int = 4
     add_multiply_initiation_interval: int = 1
-    integer_multiply_latency: int = 3
+    add_multiply_64_latency: int = 5
+    add_multiply_64_initiation_interval: int = 1
+    integer_multiply_latency: int = 1
     integer_multiply_initiation_interval: int = 1
     divide_latency: int = 12
 
@@ -136,24 +149,26 @@ class LaneConfiguration:
     """Recursos por lane para fragmentos de las instrucciones activas.
 
     task_entries limita contextos hasta confirmar writeback. Con admission
-    "shared" (por defecto, comportamiento del hito 2) los comparten ALUs y
-    FPU y se llenan en orden de tarea; con "per_class" (fase 3.3-A2 del
-    hito 3) cada clase tiene alu.task_entries y fpu.task_entries contextos
-    y el orden de tarea se respeta dentro de cada clase. alus_per_lane
+    "shared" (comportamiento del hito 2) los comparten ALUs y FPU y se
+    llenan en orden de tarea; con "per_class" (fase 3.3-A2 del hito 3, por
+    defecto desde la 3.8, como las colas por unidad de Ara) cada clase
+    tiene alu.task_entries y fpu.task_entries contextos y el orden de
+    tarea se respeta dentro de cada clase. alus_per_lane
     crea instancias de ALU independientes con la misma configuración; no
     cambia el ancho de cada bundle. integer_multiply_unit elige la clase
-    que ejecuta vmul y vmacc (fase 3.1-C): "alu" (por defecto, hito 2) o
-    "fpu", la organización de Ara, que usa sus contextos, colas y créditos.
+    que ejecuta vmul y vmacc (fase 3.1-C): "alu" (hito 2) o "fpu" (por
+    defecto desde la 3.8), la organización de Ara, que usa sus contextos,
+    colas y créditos.
     predicate_entries es la cola de predicados de la lane (fase 3.2): bits
     de v0 recibidos o reservados para fragmentos enmascarados, comunes a
     ALU y FPU.
     """
 
     task_entries: int = 4
-    admission: str = "shared"
+    admission: str = "per_class"
     max_bundle_bytes: int = 0
     alus_per_lane: int = 1
-    integer_multiply_unit: str = "alu"
+    integer_multiply_unit: str = "fpu"
     predicate_entries: int = 4
     alu: AluConfiguration = field(default_factory=AluConfiguration)
     fpu: FpuConfiguration = field(default_factory=FpuConfiguration)
@@ -199,10 +214,10 @@ class VlsuConfiguration:
     """
 
     max_block_bytes: int = 64
-    active_blocks: int = 1
+    active_blocks: int = 4
     vrf_inputs_per_lane: int = 1
     predicate_entries: int = 0
-    task_entries: int = 1
+    task_entries: int = 4
 
 
 @dataclass(frozen=True)
@@ -215,7 +230,7 @@ class MemoryBackendConfiguration:
     """
 
     address_bits: int = 64
-    max_outstanding_packets: int = 1
+    max_outstanding_packets: int = 4
 
 
 @dataclass(frozen=True)
@@ -264,7 +279,7 @@ class MaskConfiguration:
     """
 
     vrf_inputs_per_lane: int = 1
-    task_entries: int = 2
+    task_entries: int = 1
     v0_buffer_words: int = 2
 
 
@@ -305,12 +320,15 @@ class VpuConfiguration:
     de la aritmética con MaskUnit (mask) y la cola de predicados de cada
     lane (lane.predicate_entries).
     LMUL usa exponentes de dos (-3 para mf8, 3 para m8).
-    Los predeterminados conservan 16/32 bits y m1 y activan la concurrencia
-    (cuatro comandos y cuatro contextos por lane); las rutas CPU se
-    documentan por separado.
+    Desde la fase 3.8 del hito 3, los valores por defecto siguen a Ara en
+    su configuración por defecto (4 lanes, 8 bancos, colas de Ara y todos
+    los mecanismos del hito 3 activados). Los anteriores, del hito 2, se
+    recuperan con el perfil hito2 de configs/example/riscv_vpu.py y se
+    registran en documentacion/hito3/Valores por defecto - de hito 2 a
+    Ara.md. Las rutas CPU se documentan por separado.
     range_chaining (fase 3.3-A del hito 3) deja que un consumidor
     aritmético con RAW sobre un productor aritmético empiece antes y espere
-    cada palabra del VRF; desactivado conserva los tiempos del hito 2.
+    cada palabra del VRF; desactivado reproduce los tiempos del hito 2.
     range_war (fase 3.3-B) hace lo mismo con WAR entre comandos
     aritméticos: el escritor empieza y espera cada palabra.
     range_war_release elige cuándo queda libre: "read", cuando el lector
@@ -346,17 +364,17 @@ class VpuConfiguration:
     collective: CollectiveConfiguration = field(
         default_factory=CollectiveConfiguration
     )
-    supported_sews: Tuple[int, ...] = (16, 32)
-    supported_lmuls: Tuple[int, ...] = (0,)
+    supported_sews: Tuple[int, ...] = (8, 16, 32, 64)
+    supported_lmuls: Tuple[int, ...] = (-3, -2, -1, 0, 1, 2, 3)
     elen_bits: int = 64
-    command_queue_entries: int = 4
-    max_active_commands: int = 4
-    range_chaining: bool = False
-    range_war: bool = False
-    range_waw: bool = False
-    range_slides: bool = False
-    memory_compute_overlap: bool = False
-    range_war_release: str = "read"
+    command_queue_entries: int = 8
+    max_active_commands: int = 8
+    range_chaining: bool = True
+    range_war: bool = True
+    range_waw: bool = True
+    range_slides: bool = True
+    memory_compute_overlap: bool = True
+    range_war_release: str = "result"
     target_byte_order: str = "little"
 
     def parameters(self):

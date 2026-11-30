@@ -28,6 +28,10 @@
 
 This example uses explicit SimObjects to connect the custom VectorEngine port.
 It models functional ordering; its timing is not calibrated to Ara hardware.
+
+Since phase 3.8 the defaults follow Ara's default configuration (4 lanes,
+VLEN 4096, Ara queue depths and every hito 3 mechanism enabled) and CVA6
+retirement in MinorCPU. --profile hito2 restores the previous defaults.
 """
 
 import argparse
@@ -62,6 +66,17 @@ from m5.objects.configuration import (
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--no-offload", action="store_true")
+# Perfil de valores por defecto (fase 3.8 del hito 3). "ara" usa los de
+# VpuConfiguration y BaseMinorCPU, que siguen a Ara y CVA6; "hito2"
+# reproduce los anteriores, registrados en documentacion/hito3/Valores por
+# defecto - de hito 2 a Ara.md. Las opciones explícitas prevalecen siempre.
+parser.add_argument(
+    "--profile",
+    choices=("ara", "hito2"),
+    default="ara",
+    help="Default values: ara (current, as Ara and CVA6) or hito2 "
+    "(previous defaults); explicit options always win",
+)
 # Concurrencia de la VPU (fase 5 del hito 2). Los valores por defecto
 # coinciden con VpuConfiguration; max_active_commands no puede superar
 # command_queue_entries.
@@ -77,29 +92,34 @@ parser.add_argument(
     default=VpuConfiguration.max_active_commands,
     help="Independent VPU commands that may execute at the same time",
 )
-# Chaining por rangos (fase 3.3-A del hito 3); desactivado por defecto.
+# Chaining por rangos (fase 3.3-A del hito 3); activado por defecto desde
+# la 3.8, como Ara. --no-vpu-range-* lo desactiva.
 parser.add_argument(
     "--vpu-range-chaining",
-    action="store_true",
+    action=argparse.BooleanOptionalAction,
+    default=VpuConfiguration.range_chaining,
     help="Let arithmetic RAW consumers start and wait per VRF word",
 )
-# WAR por rangos (fase 3.3-B del hito 3); desactivado por defecto.
+# WAR por rangos (fase 3.3-B del hito 3).
 parser.add_argument(
     "--vpu-range-war",
-    action="store_true",
+    action=argparse.BooleanOptionalAction,
+    default=VpuConfiguration.range_war,
     help="Let arithmetic WAR writers start and wait per VRF word",
 )
 # WAW por rangos (fase 3.3-B2); independiente de RAW y WAR.
 parser.add_argument(
     "--vpu-range-waw",
-    action="store_true",
+    action=argparse.BooleanOptionalAction,
+    default=VpuConfiguration.range_waw,
     help="Let arithmetic WAW writers start and wait per VRF word",
 )
 # Slides en la disponibilidad por palabras (fase 3.6-A); requiere alguna de
 # las tres opciones anteriores.
 parser.add_argument(
     "--vpu-range-slides",
-    action="store_true",
+    action=argparse.BooleanOptionalAction,
+    default=VpuConfiguration.range_slides,
     help="Resolve the enabled range hazards with slides per VRF word",
 )
 parser.add_argument(
@@ -272,7 +292,8 @@ parser.add_argument(
 # Fases 3.4--3.6: ventana joven con memoria, aritmética y slides.
 parser.add_argument(
     "--minor-vector-mixed-window",
-    action="store_true",
+    action=argparse.BooleanOptionalAction,
+    default=None,
     help="MinorCPU vectorMixedWindow: young vector commands may dispatch "
     "behind any consecutive vector offload, not only arithmetic",
 )
@@ -286,8 +307,10 @@ parser.add_argument(
 # Contraste con Ara RTL: latencia de SimpleMemory, compartida por CPU y VPU.
 parser.add_argument(
     "--mem-latency",
-    help="SimpleMemory request-to-response latency, e.g. 5ns "
-    "(default: SimpleMemory parameter)",
+    default="0ns",
+    help="SimpleMemory request-to-response latency, e.g. 5ns (default: "
+    "0ns, the memAra calibration against Ara; the hito2 profile uses the "
+    "SimpleMemory parameter)",
 )
 # Ancho de banda de SimpleMemory. Con un valor bajo la memoria rechaza
 # peticiones mientras está ocupada y fuerza retries en los puertos.
@@ -300,12 +323,66 @@ parser.add_argument(
 parser.add_argument(
     "--vlen",
     type=int,
-    default=256,
-    help="VLEN in bits for the ISA and the VPU VRF (default: 256)",
+    default=4096,
+    help="VLEN in bits for the ISA and the VPU VRF (default: 4096, as Ara)",
+)
+# Drain en un tick (fase 3.8): el mismo m5.drain() que precede a un
+# checkpoint o a un cambio de CPU, con comandos vectoriales en vuelo. La
+# simulación se reanuda después. No escribe checkpoint: VectorEngine no
+# serializa su estado.
+parser.add_argument(
+    "--drain-at",
+    type=int,
+    metavar="TICK",
+    help="Drain the whole system at this tick and resume simulating",
 )
 parser.add_argument("binary", type=Path, help="RV64 SE executable")
 parser.add_argument("arguments", nargs=argparse.REMAINDER)
+# Valores del perfil hito2 para las opciones con nombre propio. Se fijan
+# como valores por defecto antes de leer la línea de órdenes, de modo que
+# una opción explícita los sustituye.
+HITO2_OPTION_DEFAULTS = {
+    "vpu_command_queue_entries": 4,
+    "vpu_max_active_commands": 4,
+    "vpu_range_chaining": False,
+    "vpu_range_war": False,
+    "vpu_range_waw": False,
+    "vpu_range_slides": False,
+    "vpu_range_war_release": "read",
+    "vpu_vrf_arbitration": "round_robin",
+    "vpu_lane_admission": "shared",
+    "vpu_integer_multiply_unit": "alu",
+    "vpu_fpu_integer_multiply_latency": 3,
+    "vpu_alu_operand_entries": 2,
+    "vpu_alu_result_entries": 1,
+    "vpu_fpu_operand_entries": 2,
+    "vpu_fpu_result_entries": 1,
+    "minor_vector_window": 2,
+    "minor_vector_mixed_window": False,
+    "minor_vector_retired": 0,
+    "vlen": 256,
+    "mem_latency": None,
+}
+# Campos sin opción propia: se aplican como --vpu-set antes de los del
+# usuario, que se aplican después y prevalecen.
+HITO2_VPU_SETS = [
+    "vrf.num_lanes=2",
+    "vrf.banks_per_lane=2",
+    "lane.fpu.capacity=1",
+    "vlsu.task_entries=1",
+    "vlsu.active_blocks=1",
+    "memory.max_outstanding_packets=1",
+    "mask.task_entries=2",
+    "supported_sews=16,32",
+    "supported_lmuls=0",
+    "memory_compute_overlap=false",
+]
+profile_args, _ = parser.parse_known_args()
+if profile_args.profile == "hito2":
+    parser.set_defaults(**HITO2_OPTION_DEFAULTS)
 args = parser.parse_args()
+if args.profile == "hito2":
+    args.vpu_set = HITO2_VPU_SETS + args.vpu_set
 binary = args.binary.expanduser().resolve()
 if not binary.is_file():
     parser.error(f"Executable does not exist: {binary}")
@@ -387,8 +464,8 @@ if args.minor_vector_window is not None:
     system.cpu.maxActiveVectorOffloads = args.minor_vector_window
 if args.minor_vector_dispatch_width is not None:
     system.cpu.vectorDispatchWidth = args.minor_vector_dispatch_width
-if args.minor_vector_mixed_window:
-    system.cpu.vectorMixedWindow = True
+if args.minor_vector_mixed_window is not None:
+    system.cpu.vectorMixedWindow = args.minor_vector_mixed_window
 if args.minor_vector_retired is not None:
     system.cpu.maxRetiredVectorOffloads = args.minor_vector_retired
 system.membus = SystemXBar()
@@ -467,6 +544,16 @@ system.cpu.createThreads()
 system.cpu.createInterruptController()
 root = Root(full_system=False, system=system)
 m5.instantiate()
-exit_event = m5.simulate()
+exit_event = None
+if args.drain_at is not None:
+    exit_event = m5.simulate(args.drain_at)
+    if exit_event.getCause() == "simulate() limit reached":
+        start = m5.curTick()
+        m5.drain()
+        print(f"Drained from tick {start} to tick {m5.curTick()}")
+        exit_event = None
+if exit_event is None:
+    # simulate() reanuda los objetos drenados antes de continuar.
+    exit_event = m5.simulate()
 print(f"Exiting at tick {m5.curTick()}: {exit_event.getCause()}")
 sys.exit(exit_event.getCode())

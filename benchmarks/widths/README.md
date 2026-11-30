@@ -47,9 +47,10 @@ python3 benchmarks/widths/run.py --elements 500 -v
 make -C benchmarks/widths help
 ```
 
-La configuración por defecto de `riscv_vpu.py` sólo habilita SEW 16/32 y
-m1. `run.py` añade siempre en offload `--vpu-set
+`run.py` añade siempre en offload `--vpu-set
 supported_sews=8,16,32,64` y `--vpu-set supported_lmuls=-3,-2,-1,0,1,2,3`.
+Desde la fase 3.8 es la configuración por defecto; con `--profile hito2`
+(SEW 16/32 y m1) siguen siendo necesarias.
 En offload exige trabajo de suma en la ALU y bloques en la VLSU.
 
 ### Retries de memoria (criterio 11)

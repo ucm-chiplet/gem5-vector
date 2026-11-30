@@ -38,9 +38,9 @@ python3 benchmarks/examples/run.py --variant fp32 -v   # salida detallada
 make -C benchmarks/examples help
 ```
 
-Usa la configuración por defecto de `riscv_vpu.py`, que ya habilita SEW
-16 y 32 con m1. En offload exige que la ALU (suma y producto) y la
-SlideUnit, o la FPU, hayan hecho trabajo.
+Usa la configuración por defecto de `riscv_vpu.py`. En offload exige que la ALU (suma), la unidad del producto
+entero (la FPU por defecto desde la fase 3.8, como en Ara, o la ALU con
+`--profile hito2`) y la SlideUnit, o la FPU en FP32, hayan hecho trabajo.
 
 ## Estado
 

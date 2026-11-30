@@ -11,13 +11,19 @@ python3 benchmarks/run_hito2.py --help    # opciones y lista de casos
 python3 benchmarks/run_hito2.py           # todos los casos
 python3 benchmarks/run_hito2.py -j 4 -v   # en paralelo y con salida detallada
 python3 benchmarks/run_hito2.py --only widths --only muldiv
-python3 benchmarks/run_hito2.py -j 8 --config-arg=--vpu-range-chaining \
-    --results-tag=chaining
+python3 benchmarks/run_hito2.py --profile hito2  # valores anteriores a la 3.8
+python3 benchmarks/run_hito2.py -j 8 --config-arg=--no-vpu-range-chaining \
+    --results-tag=sin-chaining
 ```
 
+Desde la fase 3.8, los valores por defecto de `riscv_vpu.py` siguen a Ara:
+4 lanes, VLEN 4096, sus colas y todos los mecanismos del hito 3 activados.
+`--profile hito2` recupera los anteriores; ambos se registran en
+[Valores por defecto - de hito 2 a Ara][valores]. `run_hito2.py --profile`
+lo pasa a offload y a native, para que ambos usen el mismo VLEN.
+
 `--config-arg` añade una opción de `riscv_vpu.py` a todos los casos en
-offload; por ejemplo, la regresión con chaining por rangos (fase 3.3-A
-del hito 3). `--results-tag` la distingue en el nombre del directorio
+offload; por ejemplo, la regresión sin chaining por rangos. `--results-tag` la distingue en el nombre del directorio
 (`hito2-<tag>-<fecha>`).
 
 Un caso pasa si compila con el perfil RVV esperado, cada modo imprime
@@ -36,6 +42,7 @@ traps. El resultado queda en
 | `muldiv` | [Mul/Div/resto](muldiv/README.md) | Criterio 13: `.vv` y `.vx` en SEW 8--64, con división por cero y desbordamiento |
 | `concurrency-int`, `concurrency-mixed` | [Concurrencia aritmética](concurrency/README.md) | Criterios 1 y 4: comandos a la vez, ALU y FPU juntas |
 | `pathfinder` | [Pathfinder](pathfinder/README.md) | Criterio 16: carga RiVEC con sus 7 tipos RVV |
+| `axpy`, `axpy-ramp` | [AXPY](axpy/README.md) | Cierre del hito 3: `vfmacc.vf` FP64 con sus 4 tipos RVV, datos de RiVEC y distintos por elemento |
 | `minimum` | [Mínimo entero](minimum/README.md) | `vmin.vv` y `vminu.vv` en SEW 8--64, m1 y m4 |
 | `dependencies` | [Cadenas productor--consumidor](dependencies/README.md) | Criterio 2: ningún consumidor lee una palabra antes de que su productor la escriba; sin chaining, tampoco empieza antes de que termine |
 | `widths-retry` | [Anchos y grupos](widths/README.md) con `--mem-bandwidth=200MiB/s` | Criterio 11: el resultado no cambia con la memoria rechazando peticiones; exige `memory.portRetries` > 0 |
@@ -76,3 +83,12 @@ comprobación del perfil RVV (`check_profile.py`), lectura de las trazas
 Las fuentes y los scripts se suben a Git. Los binarios y los resultados
 permanecen en carpetas locales ignoradas: `*/build/`, `*/results/` y
 `results/`. Cada ejecución genera su propia guía `summary.md`.
+
+## Drain con comandos en vuelo
+
+`riscv_vpu.py --drain-at TICK` drena todo el sistema en ese tick (el
+`m5.drain()` previo a un checkpoint o a un cambio de CPU) y continúa la
+simulación. Sirve para comprobar el drain con comandos vectoriales
+pendientes. No escribe checkpoint: `VectorEngine` no serializa su estado.
+
+[valores]: <../documentacion/hito3/Valores por defecto - de hito 2 a Ara.md>

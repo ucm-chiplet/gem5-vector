@@ -54,10 +54,13 @@ from vpu_bench import (  # noqa: E402
     BuildOption,
 )
 
-INT16_CHECK = vpu_bench.require_nonzero(
-    "lane*.alu*.addElements",
-    "lane*.alu*.multiplyElements",
-    "slide.slide1DownTasks",
+INT16_CHECKS = (
+    vpu_bench.require_nonzero(
+        "lane*.alu*.addElements", "slide.slide1DownTasks"
+    ),
+    vpu_bench.require_any_nonzero(
+        "producto entero", *vpu_bench.INTEGER_MULTIPLY_PATTERNS
+    ),
 )
 FP32_CHECK = vpu_bench.require_nonzero(
     "lane*.fpu.add32Elements", "lane*.fpu.multiply32Elements"
@@ -74,7 +77,7 @@ def check_variant(stats):
     fpu_work = vpu_bench.metric(stats, ENGINE + "lane*.fpu.add32Elements")
     if fpu_work:
         return FP32_CHECK(stats)
-    return INT16_CHECK(stats)
+    return [error for check in INT16_CHECKS for error in check(stats)]
 
 
 BENCHMARK = Benchmark(
@@ -107,6 +110,10 @@ BENCHMARK = Benchmark(
         (
             "Elementos de producto (ALU)",
             ENGINE + "lane*.alu*.multiplyElements",
+        ),
+        (
+            "Elementos de producto entero (FPU)",
+            ENGINE + "lane*.fpu.integerMultiplyElements",
         ),
         ("Tareas slide1down", ENGINE + "slide.slide1DownTasks"),
         ("Paquetes de red remotos", ENGINE + "interconnect.remotePackets"),

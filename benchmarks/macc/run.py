@@ -92,6 +92,10 @@ BENCHMARK = Benchmark(
             ENGINE + "lane*.alu*.multiplyAddElements",
         ),
         (
+            "Elementos vmacc (FPU)",
+            ENGINE + "lane*.fpu.integerMultiplyAddElements",
+        ),
+        (
             "Elementos vfmacc (FPU)",
             ENGINE + "lane*.fpu.multiplyAdd32Elements",
         ),
@@ -130,9 +134,13 @@ BENCHMARK = Benchmark(
         {"label": "chaining", "args": ["--vpu-range-chaining"]},
     ),
     offload_checks=(
-        vpu_bench.require_nonzero(
+        vpu_bench.require_nonzero("lane*.fpu.multiplyAdd32Elements"),
+        # vmacc va a la ALU (hito 2) o a la FPU, como la VMFPU de Ara
+        # (integer_multiply_unit, por defecto desde la fase 3.8).
+        vpu_bench.require_any_nonzero(
+            "vmacc",
             "lane*.alu*.multiplyAddElements",
-            "lane*.fpu.multiplyAdd32Elements",
+            "lane*.fpu.integerMultiplyAddElements",
         ),
     ),
     offload_run_checks=(analyze.check,),

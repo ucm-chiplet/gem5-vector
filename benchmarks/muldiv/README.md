@@ -2,7 +2,9 @@
 
 Micro-kernel del criterio 13 del [hito 2][cierre]: `vmul`, `vdiv`,
 `vdivu`, `vrem` y `vremu`, en formas `.vv` y `.vx`, con SEW 8/16/32/64 y
-LMUL m1, ejecutados en la ALU de la VPU.
+LMUL m1. División y resto se ejecutan en la ALU de la VPU; el producto,
+en la FPU por defecto desde la fase 3.8 (como la VMFPU de Ara) o en la ALU
+con `--profile hito2`.
 
 ## Kernel
 
@@ -43,8 +45,9 @@ make -C benchmarks/muldiv help
 ```
 
 `run.py` añade siempre en offload `--vpu-set supported_sews=8,16,32,64`,
-porque la configuración por defecto sólo habilita SEW 16 y 32. En offload
-exige productos, divisiones y restos en la ALU.
+que desde la fase 3.8 ya es el valor por defecto y sigue siendo necesario
+con `--profile hito2`. En offload exige divisiones y restos en la ALU y
+productos en la ALU o en la FPU.
 
 El escalar 0 va en un registro normal. El caso `x0` lo ejercita la slide
 del [ejemplo al cierre](../examples/README.md).

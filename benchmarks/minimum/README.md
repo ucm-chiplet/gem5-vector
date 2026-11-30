@@ -30,8 +30,8 @@ make -C benchmarks/minimum help
 ```
 
 `run.py` añade siempre en offload `--vpu-set supported_sews=8,16,32,64` y
-`--vpu-set supported_lmuls=0,2`, porque la configuración por defecto sólo
-habilita SEW 16 y 32 y m1. En offload exige mínimos en la ALU
+`--vpu-set supported_lmuls=0,2`, necesarias con `--profile hito2` (SEW 16
+y 32 y m1); desde la fase 3.8 la configuración por defecto ya los incluye. En offload exige mínimos en la ALU
 (`minimumElements`).
 
 [cierre-estado]: <../../documentacion/hito2/Cierre del hito 2 - Estado de los criterios.md>

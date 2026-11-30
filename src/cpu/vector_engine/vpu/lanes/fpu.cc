@@ -81,6 +81,7 @@ static_assert(FpInvalid == softfloat_flag_invalid);
 // por ellos (extensiones F y Zfh, aplicadas también a RVV).
 constexpr uint64_t CanonicalNan16 = 0x7e00;
 constexpr uint64_t CanonicalNan32 = 0x7fc00000;
+constexpr uint64_t CanonicalNan64 = 0x7ff8000000000000;
 
 bool
 isNan16(uint64_t bits)
@@ -92,6 +93,13 @@ bool
 isNan32(uint64_t bits)
 {
     return (bits & 0x7f800000) == 0x7f800000 && (bits & 0x007fffff);
+}
+
+bool
+isNan64(uint64_t bits)
+{
+    return (bits & 0x7ff0000000000000) == 0x7ff0000000000000 &&
+           (bits & 0x000fffffffffffff);
 }
 
 /**
@@ -119,6 +127,20 @@ computeFloat(ArithmeticOperation operation, uint16_t sew_bits, uint64_t lhs,
         const uint64_t value = f16_add(a, b).v;
         if (isNan16(value)) {
             return CanonicalNan16;
+        }
+        return value;
+    }
+    if (sew_bits == 64) {
+        // Fase 3.8: binary64 sólo para la FMA de AXPY (vfmacc.vv/.vf);
+        // la admisión rechaza FP64 en las demás operaciones.
+        panic_if(operation != ArithmeticOperation::FloatMultiplyAdd,
+                 "Only the binary64 fused multiply-add is implemented");
+        const float64_t a{lhs};
+        const float64_t b{rhs};
+        const float64_t c{accumulator};
+        const uint64_t value = f64_mulAdd(b, a, c).v;
+        if (isNan64(value)) {
+            return CanonicalNan64;
         }
         return value;
     }
@@ -171,6 +193,10 @@ Fpu::Fpu(ClockedObject &owner, LaneId lane_id, ResultSender send_result,
                             statistics::units::Count::get(),
                             "Admitted elements of binary32 fused "
                             "multiply-adds"),
+      multiplyAdd64Elements(&stats, "multiplyAdd64Elements",
+                            statistics::units::Count::get(),
+                            "Admitted elements of binary64 fused "
+                            "multiply-adds"),
       integerMultiplyElements(&stats, "integerMultiplyElements",
                               statistics::units::Count::get(),
                               "Admitted elements of integer multiplications "
@@ -213,6 +239,8 @@ Fpu::Fpu(ClockedObject &owner, LaneId lane_id, ResultSender send_result,
              "FPU capacity exceeds host container capacity");
     vpuClockEdge(owner, parameters.addMultiply.latency);
     vpuClockEdge(owner, parameters.addMultiply.initiationInterval);
+    vpuClockEdge(owner, parameters.addMultiply64.latency);
+    vpuClockEdge(owner, parameters.addMultiply64.initiationInterval);
     vpuClockEdge(owner, parameters.integerMultiply.latency);
     vpuClockEdge(owner, parameters.integerMultiply.initiationInterval);
     vpuClockEdge(owner, parameters.divideLatency);
@@ -293,7 +321,11 @@ Fpu::countElements(const ExecutionBundle &bundle)
             divide32Elements += count;
             break;
         case ArithmeticOperation::FloatMultiplyAdd:
-            multiplyAdd32Elements += count;
+            if (bundle.sewBits == 64) {
+                multiplyAdd64Elements += count;
+            } else {
+                multiplyAdd32Elements += count;
+            }
             break;
         case ArithmeticOperation::Multiply:
             integerMultiplyElements += count;
@@ -313,6 +345,10 @@ Fpu::pipelineTiming(const ExecutionBundle &bundle) const
     // el mismo pipeline: comparte entradas e intervalo con el FP.
     if (isIntegerMultiply(bundle.operation)) {
         return parameters.integerMultiply;
+    }
+    // binary64 tiene más etapas en Ara (LatFCompEW64 = 5 frente a 4).
+    if (bundle.sewBits == 64) {
+        return parameters.addMultiply64;
     }
     return parameters.addMultiply;
 }

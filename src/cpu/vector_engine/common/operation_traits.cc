@@ -164,9 +164,11 @@ operationTraits(ArithmeticOperation operation)
     static constexpr OperationTraits float_add = floatTraits({16, 32}, {32});
     static constexpr OperationTraits float_multiply = floatTraits({32}, {32});
     static constexpr OperationTraits float_divide = floatTraits({32}, {32});
-    // vfmacc.vv/.vf binary32: única operación FP con forma .vf por ahora.
+    // vfmacc.vv/.vf: única operación FP con forma .vf por ahora. binary64
+    // (fase 3.8) es el adelanto de AXPY; el resto de FP sigue en binary32.
+    // El ancho es de la operación, así que .vv también admite binary64.
     static constexpr OperationTraits float_multiply_add =
-        floatTraits({32}, {32}, true, true);
+        floatTraits({32, 64}, {32, 64}, true, true);
     switch (operation) {
         case ArithmeticOperation::Add:
             return &add;

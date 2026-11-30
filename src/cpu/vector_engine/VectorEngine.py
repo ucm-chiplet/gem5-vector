@@ -52,37 +52,37 @@ class VectorEngine(ClockedObject):
         "Supported LMUL exponents: -3 (mf8) through 3 (m8)"
     )
     supported_sews = VectorParam.UInt32(
-        [16, 32], "Enabled backend SEWs; implemented widths: 8/16/32/64"
+        [8, 16, 32, 64], "Enabled backend SEWs; implemented widths: 8/16/32/64"
     )
     elen_bits = Param.UInt32(64, "Must match the connected CPU ELEN")
     max_active_commands = Param.UInt32(
-        4, "Commands started and not yet completed; <= command_queue_entries"
+        8, "Commands started and not yet completed; <= command_queue_entries"
     )
     range_chaining = Param.Bool(
-        False, "Arithmetic RAW waits per VRF word instead of per command"
+        True, "Arithmetic RAW waits per VRF word instead of per command"
     )
     range_war = Param.Bool(
-        False, "Arithmetic WAR waits per VRF word instead of per command"
+        True, "Arithmetic WAR waits per VRF word instead of per command"
     )
     range_waw = Param.Bool(
-        False, "Arithmetic WAW waits per VRF word instead of per command"
+        True, "Arithmetic WAW waits per VRF word instead of per command"
     )
     range_slides = Param.Bool(
-        False,
+        True,
         "Slides join word availability: the enabled range hazards (RAW, "
         "WAR, WAW) are resolved per VRF word also with slides",
     )
     memory_compute_overlap = Param.Bool(
-        False,
+        True,
         "Vector memory overlaps arithmetic and slides; younger non-memory "
         "commands wait only for older memory address checks",
     )
     range_war_release = Param.String(
-        "read", "WAR word release: read (RVV limit) or result (Ara timing)"
+        "result", "WAR word release: read (RVV limit) or result (Ara timing)"
     )
     mapping_policy = Param.String("word_striped", "VRF placement policy")
     vrf_arbitration = Param.String(
-        "round_robin",
+        "priority",
         "VRF bank arbiter: round_robin (hito 2) or priority (lane over "
         "VLSU and slides, as Ara)",
     )
@@ -92,13 +92,13 @@ class VectorEngine(ClockedObject):
         "competing as high; 0 is strict priority, as Ara",
     )
     command_queue_entries = Param.UInt32(
-        4, "Command capacity: reservations, pending and active commands"
+        8, "Command capacity: reservations, pending and active commands"
     )
     lane_task_entries = Param.UInt32(
         4, "Fragment contexts per lane until writeback, shared by tasks"
     )
     lane_admission = Param.String(
-        "shared", "Lane fragment contexts: shared or per_class (ALU/FPU)"
+        "per_class", "Lane fragment contexts: shared or per_class (ALU/FPU)"
     )
     alu_task_entries = Param.UInt32(
         0, "ALU fragment contexts with per_class; 0 uses lane_task_entries"
@@ -114,18 +114,18 @@ class VectorEngine(ClockedObject):
     # Fase 3.1-C: unidad que ejecuta vmul y vmacc. alu conserva el hito 2;
     # fpu es la organización de Ara (simd_mul dentro de la VMFPU).
     integer_multiply_unit = Param.String(
-        "alu", "Lane unit for integer vmul/vmacc: alu or fpu"
+        "fpu", "Lane unit for integer vmul/vmacc: alu or fpu"
     )
     # Grupo de ALUs: buffers propios de la clase y perfil por operación.
     alu_width_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     alu_capacity = Param.UInt32(1, "Pending bundles per ALU instance")
     alu_operand_entries_per_source = Param.UInt32(
-        2,
+        5,
         "ALU-class entries in each operand queue per lane, including "
         "scalars; each operand is read by its own stream",
     )
     alu_result_entries = Param.UInt32(
-        1, "ALU-class result credits per lane, until WriteAck"
+        2, "ALU-class result credits per lane, until WriteAck"
     )
     alu_add_latency = Param.Cycles(1, "Integer add latency in VPU cycles")
     alu_add_initiation_interval = Param.Cycles(
@@ -152,15 +152,15 @@ class VectorEngine(ClockedObject):
     # FPU: pipeline de suma/multiplicación y divisor no segmentado.
     fpu_width_bytes = Param.UInt32(0, "Zero resolves to lane_word_bytes")
     fpu_capacity = Param.UInt32(
-        1, "Pending bundles in the FPU add/multiply pipeline"
+        5, "Pending bundles in the FPU add/multiply pipeline"
     )
     fpu_operand_entries_per_source = Param.UInt32(
-        2,
+        5,
         "FPU-class entries in each operand queue per lane; each operand "
         "is read by its own stream",
     )
     fpu_result_entries = Param.UInt32(
-        1, "FPU-class result credits per lane, until WriteAck"
+        2, "FPU-class result credits per lane, until WriteAck"
     )
     fpu_add_multiply_latency = Param.Cycles(
         4, "FP add/multiply latency in VPU cycles"
@@ -168,11 +168,18 @@ class VectorEngine(ClockedObject):
     fpu_add_multiply_initiation_interval = Param.Cycles(
         1, "Minimum VPU cycles between FP add/multiply admissions"
     )
+    # FMA binary64 (fase 3.8, AXPY): mismo pipeline, perfil propio.
+    fpu_add_multiply_64_latency = Param.Cycles(
+        5, "FP64 fused multiply-add latency in VPU cycles"
+    )
+    fpu_add_multiply_64_initiation_interval = Param.Cycles(
+        1, "Minimum VPU cycles between FP64 fused multiply-add admissions"
+    )
     # Multiplicación entera en la FPU: comparte entradas y emisión con el
     # pipeline de suma/multiplicación, con perfil propio. Los valores por
     # defecto replican alu_multiply_* para comparar sólo la ubicación.
     fpu_integer_multiply_latency = Param.Cycles(
-        3, "Integer multiply latency in the FPU, in VPU cycles"
+        1, "Integer multiply latency in the FPU, in VPU cycles"
     )
     fpu_integer_multiply_initiation_interval = Param.Cycles(
         1,
@@ -194,10 +201,10 @@ class VectorEngine(ClockedObject):
         64, "Maximum bytes per unit-stride block and block buffer"
     )
     memory_active_blocks = Param.UInt32(
-        1, "VLSU blocks in flight per task, from planning to close"
+        4, "VLSU blocks in flight per task, from planning to close"
     )
     memory_task_entries = Param.UInt32(
-        1, "Vector memory instructions accepted by the VLSU at once"
+        4, "Vector memory instructions accepted by the VLSU at once"
     )
     memory_predicate_entries = Param.UInt32(
         0,
@@ -208,7 +215,7 @@ class VectorEngine(ClockedObject):
         1, "Persistent VLSU word-access inputs per lane register file"
     )
     memory_max_outstanding_packets = Param.UInt32(
-        1, "Physical packets sent to memory without response"
+        4, "Physical packets sent to memory without response"
     )
     interconnect_model = Param.String(
         "crossbar", "Inter-lane transport model; only crossbar exists"
@@ -240,7 +247,7 @@ class VectorEngine(ClockedObject):
         1, "Persistent mask v0-read inputs per lane register file"
     )
     mask_task_entries = Param.UInt32(
-        2, "Accepted mask tasks; only the oldest reads and sends"
+        1, "Accepted mask tasks; only the oldest reads and sends"
     )
     mask_v0_buffer_words = Param.UInt32(
         2, "v0 words read or in flight until all their predicates leave"
