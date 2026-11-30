@@ -72,6 +72,11 @@ parser.add_argument(
     action="store_true",
     help="Enable a 4 KiB, 4-way read-only scalar instruction cache",
 )
+parser.add_argument(
+    "--coherent-l1d",
+    action="store_true",
+    help="Enable classic coherent data caches for Minor and the VPU",
+)
 # Perfil de valores por defecto (fase 3.8 del hito 3). "ara" usa los de
 # VpuConfiguration y BaseMinorCPU, que siguen a Ara y CVA6; "hito2"
 # reproduce los anteriores, registrados en documentacion/hito3/Valores por
@@ -490,7 +495,20 @@ if args.cpu_l1i:
     system.cpu.icache.mem_side = system.membus.cpu_side_ports
 else:
     system.cpu.icache_port = system.membus.cpu_side_ports
-system.cpu.dcache_port = system.membus.cpu_side_ports
+if args.coherent_l1d:
+    system.cpu.dcache = Cache(
+        size="8KiB",
+        assoc=4,
+        tag_latency=1,
+        data_latency=1,
+        response_latency=1,
+        mshrs=4,
+        tgts_per_mshr=8,
+    )
+    system.cpu.dcache_port = system.cpu.dcache.cpu_side
+    system.cpu.dcache.mem_side = system.membus.cpu_side_ports
+else:
+    system.cpu.dcache_port = system.membus.cpu_side_ports
 system.system_port = system.membus.cpu_side_ports
 system.memory = SimpleMemory(range=system.mem_ranges[0])
 if args.mem_latency is not None:
@@ -554,7 +572,22 @@ if not args.no_offload:
     )
     vpu_config = apply_overrides(vpu_config, args.vpu_set)
     system.cpu.vectorEngine = VectorEngine.from_configuration(vpu_config)
-    system.cpu.vectorEngine.mem_side = system.membus.cpu_side_ports
+    if args.coherent_l1d:
+        # The vector cache obtains ownership and merges partial stores.
+        # Unlike Ara, this control also caches vector data.
+        system.vpu_cache = Cache(
+            size="8KiB",
+            assoc=4,
+            tag_latency=1,
+            data_latency=1,
+            response_latency=1,
+            mshrs=4,
+            tgts_per_mshr=8,
+        )
+        system.cpu.vectorEngine.mem_side = system.vpu_cache.cpu_side
+        system.vpu_cache.mem_side = system.membus.cpu_side_ports
+    else:
+        system.cpu.vectorEngine.mem_side = system.membus.cpu_side_ports
 
 system.workload = SEWorkload.init_compatible(str(binary))
 process = Process()
