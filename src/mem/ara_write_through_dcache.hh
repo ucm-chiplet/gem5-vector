@@ -1,0 +1,144 @@
+/*
+ * Copyright (c) 2026 Félix Garcia Narocki (UCM)
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef __MEM_ARA_WRITE_THROUGH_DCACHE_HH__
+#define __MEM_ARA_WRITE_THROUGH_DCACHE_HH__
+
+#include <array>
+#include <list>
+
+#include "base/statistics.hh"
+#include "mem/port.hh"
+#include "sim/clocked_object.hh"
+
+namespace gem5
+{
+
+struct AraWriteThroughDCacheParams;
+
+/**
+ * Timing-only, single-hart SE experiment for ordinary RAM. Scalar reads
+ * allocate; scalar writes update a resident line and always go to memory.
+ * Vector accesses do not allocate. Vector stores invalidate every way in
+ * each index they touch. The response waits for both effects.
+ */
+class AraWriteThroughDCache : public ClockedObject
+{
+  public:
+    explicit AraWriteThroughDCache(const AraWriteThroughDCacheParams &params);
+    void init() override;
+    Port &getPort(const std::string &name,
+                  PortID id = InvalidPortID) override;
+    DrainState drain() override;
+
+  private:
+    static constexpr unsigned LineBytes = 32;
+    static constexpr unsigned Ways = 4;
+    static constexpr unsigned Sets = 8192 / Ways / LineBytes;
+
+    class UpstreamPort : public ResponsePort
+    {
+      public:
+        UpstreamPort(const std::string &name, AraWriteThroughDCache &owner,
+                     bool scalar);
+        const bool scalar;
+        bool requestRetry = false;
+        PacketPtr blockedResponse = nullptr;
+        bool responseRetry = false;
+
+      protected:
+        AddrRangeList getAddrRanges() const override;
+        bool recvTimingReq(PacketPtr pkt) override;
+        Tick recvAtomic(PacketPtr pkt) override;
+        void recvFunctional(PacketPtr pkt) override;
+        void recvRespRetry() override;
+
+      private:
+        AraWriteThroughDCache &owner;
+    };
+
+    class MemoryPort : public RequestPort
+    {
+      public:
+        MemoryPort(const std::string &name, AraWriteThroughDCache &owner);
+        bool isSnooping() const override { return true; }
+
+      protected:
+        bool recvTimingResp(PacketPtr pkt) override;
+        void recvReqRetry() override;
+        void recvRangeChange() override;
+        void recvTimingSnoopReq(PacketPtr pkt) override;
+        Tick recvAtomicSnoop(PacketPtr pkt) override;
+        void recvFunctionalSnoop(PacketPtr pkt) override;
+
+      private:
+        AraWriteThroughDCache &owner;
+    };
+
+    struct Line
+    {
+        std::array<uint8_t, LineBytes> data{};
+        Addr address = 0;
+        uint64_t lastUse = 0;
+        bool valid = false;
+    };
+
+    enum class Phase { Queued, InFlight, Arriving, Invalidating, Response };
+
+    struct Access
+    {
+        UpstreamPort &port;
+        PacketPtr original;
+        Addr firstLine;
+        Addr lastLine;
+        Tick ready;
+        bool write;
+        Phase phase = Phase::Queued;
+        PacketPtr memoryPacket = nullptr;
+        bool refill = false;
+        bool allowFill = true;
+    };
+
+    bool accept(UpstreamPort &port, PacketPtr pkt);
+    void dispatch(Access &access);
+    void memoryResponse(PacketPtr pkt);
+    void completeMemory(Access &access);
+    void pump();
+    void wakeup(Tick when);
+    void externalWrite(PacketPtr pkt);
+    void invalidate(Addr first, Addr last, bool all_ways);
+    void updateScalarLine(const Access &access);
+    Line *findLine(Addr address);
+    void fillLine(Addr address, PacketPtr data);
+
+    UpstreamPort cpuPort;
+    UpstreamPort vectorPort;
+    MemoryPort memoryPort;
+    std::array<std::array<Line, Ways>, Sets> lines{};
+    std::list<Access> accesses;
+    const unsigned maxEntries;
+    const unsigned maxScalarWrites;
+    const Cycles lookupLatency;
+    const Cycles invalidateLatency;
+    EventFunctionWrapper pumpEvent;
+    uint64_t useSequence = 0;
+    unsigned scalarWrites = 0;
+    bool waitingMemoryRetry = false;
+    Tick nextInvalidation = 0;
+
+    struct Stats : public statistics::Group
+    {
+        explicit Stats(statistics::Group *parent);
+        statistics::Scalar readHits;
+        statistics::Scalar readMisses;
+        statistics::Scalar writeThroughStores;
+        statistics::Scalar vectorInvalidations;
+        statistics::Scalar invalidatedWays;
+    } stats;
+};
+
+} // namespace gem5
+
+#endif // __MEM_ARA_WRITE_THROUGH_DCACHE_HH__

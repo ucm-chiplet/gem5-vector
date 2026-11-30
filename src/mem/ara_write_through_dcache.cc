@@ -1,0 +1,442 @@
+/*
+ * Copyright (c) 2026 Félix Garcia Narocki (UCM)
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "mem/ara_write_through_dcache.hh"
+
+#include <algorithm>
+
+#include "base/logging.hh"
+#include "mem/packet.hh"
+#include "params/AraWriteThroughDCache.hh"
+
+namespace gem5
+{
+
+AraWriteThroughDCache::Stats::Stats(statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(readHits, statistics::units::Count::get(), "Scalar read hits"),
+      ADD_STAT(readMisses, statistics::units::Count::get(),
+               "Scalar read misses that request a line refill"),
+      ADD_STAT(writeThroughStores, statistics::units::Count::get(),
+               "Scalar stores acknowledged by shared memory"),
+      ADD_STAT(vectorInvalidations, statistics::units::Count::get(),
+               "Line indices invalidated by vector stores"),
+      ADD_STAT(invalidatedWays, statistics::units::Count::get(),
+               "Valid ways removed by vector invalidations")
+{
+}
+
+AraWriteThroughDCache::AraWriteThroughDCache(
+        const AraWriteThroughDCacheParams &params)
+    : ClockedObject(params),
+      cpuPort(name() + ".cpu_side", *this, true),
+      vectorPort(name() + ".vector_side", *this, false),
+      memoryPort(name() + ".mem_side", *this),
+      maxEntries(params.entries), maxScalarWrites(params.write_buffer_entries),
+      lookupLatency(params.lookup_latency),
+      invalidateLatency(params.invalidate_latency),
+      pumpEvent([this] { pump(); }, name()), stats(this)
+{
+    fatal_if(!maxEntries || !maxScalarWrites || maxScalarWrites > maxEntries ||
+             lookupLatency == Cycles(0) || invalidateLatency == Cycles(0),
+             "%s requires positive capacities and service latencies", name());
+}
+
+void
+AraWriteThroughDCache::init()
+{
+    ClockedObject::init();
+    fatal_if(!cpuPort.isConnected() || !vectorPort.isConnected() ||
+             !memoryPort.isConnected(), "%s has an unconnected port", name());
+}
+
+Port &
+AraWriteThroughDCache::getPort(const std::string &port, PortID id)
+{
+    if (port == "cpu_side")
+        return cpuPort;
+    if (port == "vector_side")
+        return vectorPort;
+    if (port == "mem_side")
+        return memoryPort;
+    return ClockedObject::getPort(port, id);
+}
+
+DrainState
+AraWriteThroughDCache::drain()
+{
+    return accesses.empty() && !pumpEvent.scheduled() ? DrainState::Drained
+                                                     : DrainState::Draining;
+}
+
+AraWriteThroughDCache::UpstreamPort::UpstreamPort(
+        const std::string &name, AraWriteThroughDCache &owner, bool scalar)
+    : ResponsePort(name), scalar(scalar), owner(owner)
+{
+}
+
+AddrRangeList
+AraWriteThroughDCache::UpstreamPort::getAddrRanges() const
+{
+    return owner.memoryPort.getAddrRanges();
+}
+
+bool
+AraWriteThroughDCache::UpstreamPort::recvTimingReq(PacketPtr pkt)
+{
+    return owner.accept(*this, pkt);
+}
+
+Tick
+AraWriteThroughDCache::UpstreamPort::recvAtomic(PacketPtr pkt)
+{
+    panic("%s only supports timing data requests", name());
+}
+
+void
+AraWriteThroughDCache::UpstreamPort::recvFunctional(PacketPtr pkt)
+{
+    owner.externalWrite(pkt);
+    owner.memoryPort.sendFunctional(pkt);
+}
+
+void
+AraWriteThroughDCache::UpstreamPort::recvRespRetry()
+{
+    assert(blockedResponse && !responseRetry);
+    responseRetry = true;
+    owner.wakeup(owner.nextCycle());
+}
+
+AraWriteThroughDCache::MemoryPort::MemoryPort(
+        const std::string &name, AraWriteThroughDCache &owner)
+    : RequestPort(name), owner(owner)
+{
+}
+
+bool
+AraWriteThroughDCache::MemoryPort::recvTimingResp(PacketPtr pkt)
+{
+    owner.memoryResponse(pkt);
+    return true;
+}
+
+void
+AraWriteThroughDCache::MemoryPort::recvReqRetry()
+{
+    assert(owner.waitingMemoryRetry);
+    owner.waitingMemoryRetry = false;
+    owner.wakeup(owner.nextCycle());
+}
+
+void
+AraWriteThroughDCache::MemoryPort::recvRangeChange()
+{
+    owner.cpuPort.sendRangeChange();
+    owner.vectorPort.sendRangeChange();
+}
+
+void
+AraWriteThroughDCache::MemoryPort::recvTimingSnoopReq(PacketPtr pkt)
+{
+    owner.externalWrite(pkt);
+}
+
+Tick
+AraWriteThroughDCache::MemoryPort::recvAtomicSnoop(PacketPtr pkt)
+{
+    owner.externalWrite(pkt);
+    return 0;
+}
+
+void
+AraWriteThroughDCache::MemoryPort::recvFunctionalSnoop(PacketPtr pkt)
+{
+    // The SE system port bypasses this object. Its writes must still
+    // invalidate clean data here; reads can be satisfied by memory.
+    owner.externalWrite(pkt);
+}
+
+bool
+AraWriteThroughDCache::accept(UpstreamPort &port, PacketPtr pkt)
+{
+    fatal_if(pkt->cmd != MemCmd::ReadReq && pkt->cmd != MemCmd::WriteReq,
+             "%s only supports ordinary reads and writes, got %s",
+             name(), pkt->print());
+    fatal_if(pkt->isSecure() || pkt->req->isLocalAccess() ||
+             pkt->req->isUncacheable(),
+             "%s only supports cacheable non-secure RAM", name());
+    const bool write = pkt->isWrite();
+    if (port.requestRetry || accesses.size() == maxEntries ||
+        (port.scalar && write && scalarWrites == maxScalarWrites)) {
+        port.requestRetry = true;
+        return false;
+    }
+
+    const Tick ready = clockEdge(lookupLatency) +
+        pkt->headerDelay + pkt->payloadDelay;
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    const Addr first = pkt->getBlockAddr(LineBytes);
+    const Addr last =
+        (pkt->getAddr() + pkt->getSize() - 1) & ~Addr(LineBytes - 1);
+    accesses.push_back({port, pkt, first, last, ready, write});
+    if (port.scalar && write)
+        ++scalarWrites;
+    wakeup(ready);
+    return true;
+}
+
+AraWriteThroughDCache::Line *
+AraWriteThroughDCache::findLine(Addr address)
+{
+    auto &set = lines[(address / LineBytes) % Sets];
+    auto line = std::find_if(set.begin(), set.end(),
+        [address](const Line &way) {
+            return way.valid && way.address == address;
+        });
+    return line == set.end() ? nullptr : &*line;
+}
+
+void
+AraWriteThroughDCache::fillLine(Addr address, PacketPtr data)
+{
+    auto &set = lines[(address / LineBytes) % Sets];
+    auto &line = *std::min_element(set.begin(), set.end(),
+        [](const Line &a, const Line &b) {
+            return a.valid == b.valid ? a.lastUse < b.lastUse : !a.valid;
+        });
+    std::copy_n(data->getConstPtr<uint8_t>(), LineBytes, line.data.begin());
+    line.address = address;
+    line.lastUse = ++useSequence;
+    line.valid = true;
+}
+
+void
+AraWriteThroughDCache::dispatch(Access &access)
+{
+    auto *pkt = access.original;
+    if (!access.memoryPacket) {
+        access.memoryPacket = pkt;
+        // Minor splits at the system line size, which can differ from ours.
+        // A scalar read spanning two local lines bypasses the cache.
+        if (access.port.scalar && !access.write &&
+            access.firstLine == access.lastLine) {
+            if (auto *line = findLine(access.firstLine)) {
+                ++stats.readHits;
+                line->lastUse = ++useSequence;
+                pkt->makeResponse();
+                pkt->setDataFromBlock(line->data.data(), LineBytes);
+                access.phase = Phase::Response;
+                return;
+            }
+            ++stats.readMisses;
+            auto req = std::make_shared<Request>(
+                access.firstLine, LineBytes, Request::Flags(0),
+                pkt->req->requestorId());
+            access.memoryPacket = new Packet(req, MemCmd::ReadReq);
+            access.memoryPacket->allocate();
+            access.refill = true;
+        }
+    }
+    access.phase = Phase::InFlight;
+    if (!memoryPort.sendTimingReq(access.memoryPacket)) {
+        access.phase = Phase::Queued;
+        waitingMemoryRetry = true;
+    }
+}
+
+void
+AraWriteThroughDCache::updateScalarLine(const Access &access)
+{
+    // Write-no-allocate: update only resident bytes, preserving byte enables.
+    const auto *pkt = access.original;
+    const auto *data = pkt->getConstPtr<uint8_t>();
+    const auto &mask = pkt->req->getByteEnable();
+    for (Addr address = access.firstLine; address <= access.lastLine;
+         address += LineBytes) {
+        auto *line = findLine(address);
+        if (!line)
+            continue;
+        const Addr first = std::max(address, pkt->getAddr());
+        const Addr end = std::min(address + LineBytes,
+                                  pkt->getAddr() + pkt->getSize());
+        for (Addr byte = first; byte < end; ++byte) {
+            const auto offset = byte - pkt->getAddr();
+            if (mask.empty() || mask[offset])
+                line->data[byte - address] = data[offset];
+        }
+        line->lastUse = ++useSequence;
+    }
+}
+
+void
+AraWriteThroughDCache::memoryResponse(PacketPtr pkt)
+{
+    auto it = std::find_if(accesses.begin(), accesses.end(),
+        [pkt](const Access &access) {
+            return access.phase == Phase::InFlight &&
+                   access.memoryPacket == pkt;
+        });
+    panic_if(it == accesses.end(),
+             "%s got an unknown memory response", name());
+    auto &access = *it;
+    const Tick arrival = curTick() + pkt->headerDelay + pkt->payloadDelay;
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    access.ready = std::max(nextCycle(), arrival);
+    access.phase = Phase::Arriving;
+    wakeup(access.ready);
+}
+
+void
+AraWriteThroughDCache::completeMemory(Access &access)
+{
+    auto *pkt = access.memoryPacket;
+    access.phase = Phase::Response;
+    access.memoryPacket = nullptr;
+
+    if (access.refill) {
+        auto *original = access.original;
+        original->makeResponse();
+        if (pkt->isError()) {
+            original->copyError(pkt);
+        } else {
+            if (access.allowFill)
+                fillLine(access.firstLine, pkt);
+            original->setDataFromBlock(pkt->getConstPtr<uint8_t>(), LineBytes);
+        }
+        delete pkt;
+    } else if (access.write && !pkt->isError()) {
+        if (access.port.scalar) {
+            updateScalarLine(access);
+            ++stats.writeThroughStores;
+        } else {
+            const auto count =
+                (access.lastLine - access.firstLine) / LineBytes + 1;
+            nextInvalidation = std::max(nextInvalidation, access.ready) +
+                cyclesToTicks(invalidateLatency) * count;
+            access.ready = nextInvalidation;
+            access.phase = Phase::Invalidating;
+        }
+    }
+}
+
+void
+AraWriteThroughDCache::invalidate(Addr first, Addr last, bool all_ways)
+{
+    for (Addr address = first; address <= last; address += LineBytes) {
+        auto &set = lines[(address / LineBytes) % Sets];
+        for (auto &line : set) {
+            if (line.valid && (all_ways || line.address == address)) {
+                line.valid = false;
+                if (all_ways)
+                    ++stats.invalidatedWays;
+            }
+        }
+        if (all_ways)
+            ++stats.vectorInvalidations;
+    }
+}
+
+void
+AraWriteThroughDCache::externalWrite(PacketPtr pkt)
+{
+    if ((!pkt->isWrite() && !pkt->isInvalidate()) || !pkt->getSize())
+        return;
+    const Addr first = pkt->getBlockAddr(LineBytes);
+    const Addr last =
+        (pkt->getAddr() + pkt->getSize() - 1) & ~Addr(LineBytes - 1);
+    invalidate(first, last, false);
+    for (auto &access : accesses) {
+        if (access.refill && first <= access.lastLine &&
+            access.firstLine <= last)
+            access.allowFill = false;
+    }
+}
+
+void
+AraWriteThroughDCache::wakeup(Tick when)
+{
+    if (!pumpEvent.scheduled() || when < pumpEvent.when())
+        reschedule(pumpEvent, when, true);
+}
+
+void
+AraWriteThroughDCache::pump()
+{
+    for (auto &access : accesses) {
+        if (access.phase == Phase::Arriving && access.ready <= curTick())
+            completeMemory(access);
+        if (access.phase != Phase::Arriving &&
+            access.phase != Phase::Invalidating)
+            continue;
+        if (access.ready > curTick()) {
+            wakeup(access.ready);
+            continue;
+        }
+        invalidate(access.firstLine, access.lastLine, true);
+        access.phase = Phase::Response;
+    }
+
+    for (auto it = accesses.begin(); it != accesses.end();) {
+        auto &access = *it;
+        auto &port = access.port;
+        const bool can_respond = !port.blockedResponse ||
+            (port.responseRetry && port.blockedResponse == access.original);
+        if (access.phase != Phase::Response || !can_respond) {
+            ++it;
+            continue;
+        }
+        if (access.ready > curTick()) {
+            wakeup(access.ready);
+            ++it;
+            continue;
+        }
+        port.responseRetry = false;
+        if (!port.sendTimingResp(access.original)) {
+            port.blockedResponse = access.original;
+            ++it;
+            continue;
+        }
+        port.blockedResponse = nullptr;
+        if (port.scalar && access.write)
+            --scalarWrites;
+        it = accesses.erase(it);
+    }
+
+    // A FIFO at ingress limits issue to one access per cycle. Non-overlapping
+    // accesses can be in memory together. A consumer of a line waits for
+    // older accesses to the same line, including pending invalidations.
+    const auto next = std::find_if(accesses.begin(), accesses.end(),
+        [](const Access &access) { return access.phase == Phase::Queued; });
+    if (next != accesses.end() && !waitingMemoryRetry) {
+        const auto conflicts = [&next](const Access &older) {
+            return older.phase != Phase::Response &&
+                older.firstLine <= next->lastLine &&
+                next->firstLine <= older.lastLine;
+        };
+        if (next->ready > curTick()) {
+            wakeup(next->ready);
+        } else if (std::none_of(accesses.begin(), next, conflicts)) {
+            dispatch(*next);
+            wakeup(nextCycle());
+        }
+    }
+
+    if (accesses.size() < maxEntries) {
+        if (cpuPort.requestRetry && scalarWrites < maxScalarWrites) {
+            cpuPort.requestRetry = false;
+            cpuPort.sendRetryReq();
+        }
+        if (vectorPort.requestRetry && accesses.size() < maxEntries) {
+            vectorPort.requestRetry = false;
+            vectorPort.sendRetryReq();
+        }
+    }
+    if (accesses.empty() && !pumpEvent.scheduled() &&
+        drainState() == DrainState::Draining)
+        signalDrainDone();
+}
+
+} // namespace gem5

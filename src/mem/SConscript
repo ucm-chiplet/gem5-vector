@@ -71,6 +71,8 @@ SimObject('ThreadBridge.py', sim_objects=['ThreadBridge'])
 
 Source('abstract_mem.cc')
 Source('addr_mapper.cc')
+SimObject('AraWriteThroughDCache.py', sim_objects=['AraWriteThroughDCache'])
+Source('ara_write_through_dcache.cc')
 Source('backdoor_manager.cc')
 Source('bridge.cc')
 Source('coherent_xbar.cc')
