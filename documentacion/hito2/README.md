@@ -5,6 +5,14 @@ independientes a la vez, con enteros de 8/16/32/64 bits y coma flotante de
 32 bits (FP32). Modelar la capacidad y los tiempos de colas, bancos,
 unidades de cálculo y red para explicar sus esperas y límites de servicio.
 
+**Valores por defecto.** Los tiempos y configuraciones de este hito se
+obtuvieron con los valores por defecto anteriores a la fase 3.8 (2 lanes,
+VLEN 256, mecanismos del hito 3 desactivados). Desde la 3.8 los valores por
+defecto siguen a Ara; `riscv_vpu.py --profile hito2` reproduce los de este
+hito, con los mismos ticks salvo los pocos ciclos que añade una corrección
+posterior de Minor en los m5ops. Ambos conjuntos están en [Valores por defecto -
+de hito 2 a Ara](<../hito3/Valores por defecto - de hito 2 a Ara.md>).
+
 Este hito es un diseño propuesto, organizado en ocho fases de trabajo.
 La [entrega de contratos de fase 1](<Fase 1 - Contratos y capacidades.md>)
 documenta su implementación y límites. La [entrega VPU de fase 2](

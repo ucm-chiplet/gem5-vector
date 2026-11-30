@@ -1032,6 +1032,25 @@ escalar y resultado contrastado, y separa ejecución funcional de evidencia
 temporal. FP64 aritmético queda limitado a esta forma; el 4 amplía formatos
 y operaciones. `vfmv.v.f` y `vs2r.v` no son requisitos de este adelanto.
 
+**Decisiones y estado (30 de noviembre de 2026).** Implementado según el
+[plan de la 3.8](<hito3/Plan de implementación de la fase 3.8.md>):
+
+- **FMA FP64:** `vfmacc` binary64 en la FPU, con latencia de
+  `LatFCompEW64`.
+- **AXPY:** el de RiVEC en la versión de AraXL (`benchmarks/axpy`),
+  incorporado a la regresión.
+- **Analizadores:** admiten el chaining desde memoria y slides.
+- **Drain:** `--drain-at` lo comprueba con comandos en vuelo.
+- **Valores por defecto:** pasan a ser los de Ara, con un perfil `hito2`
+  que reproduce los anteriores
+  ([valores](<hito3/Valores por defecto - de hito 2 a Ara.md>)).
+
+El [cierre del hito 3](<hito3/Cierre del hito 3 - Estado de los criterios.md>)
+propone cerrarlo con dos reservas: la revisión de la 3.7 por el equipo y
+las rutas que SE no alcanza. Un fallo previo de Minor con los `ecall` en
+SE quedó corregido. La [entrega al hito 4](<hito3/Entrega al hito 4 - Contratos y campaña.md>)
+recoge contratos, datos de partida y campaña sugerida.
+
 ### Criterios de cierre del hito 3
 
 - AXPY ejecuta los 4 tipos RVV del kernel, con inicialización escalar,
