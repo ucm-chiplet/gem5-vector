@@ -267,6 +267,10 @@ class CoherentXBar : public BaseXBar
      */
     std::unordered_set<RequestPtr> outstandingSnoop;
 
+    // Pending filter entries, distinct from all requests that need a
+    // response. A CPU attached directly to the bus may snoop without caching.
+    std::unordered_set<RequestPtr> filterPending;
+
     /**
      * Store the outstanding cache maintenance that we are expecting
      * snoop responses from so we can determine when we received all
@@ -368,6 +372,8 @@ class CoherentXBar : public BaseXBar
      * @param source_mem_side_port_id Id of the memory-side port for
      * snoops from below
      * @param dests Vector of destination ports for the forwarded pkt
+     * @param filter_tracks_response A CPU-side request set a pending bit
+     * in the filter
      *
      * @return a pair containing the snoop response and snoop latency
      */
@@ -375,7 +381,8 @@ class CoherentXBar : public BaseXBar
                                           PortID exclude_cpu_side_port_id,
                                           PortID source_mem_side_port_id,
                                           const std::vector<QueuedResponsePort*>&
-                                          dests);
+                                          dests,
+                                          bool filter_tracks_response = false);
 
     /** Function called by the port when the crossbar is receiving a Functional
         transaction.*/

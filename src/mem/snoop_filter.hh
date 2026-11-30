@@ -127,6 +127,13 @@ class SnoopFilter : public SimObject
                  SNOOP_MASK_SIZE, id);
     }
 
+    struct RequestLookup
+    {
+        SnoopList ports;
+        Cycles latency;
+        bool tracksResponse;
+    };
+
     /**
      * Lookup a request (from a CPU-side port) in the snoop filter and
      * return a list of other CPU-side ports that need forwarding of the
@@ -137,10 +144,11 @@ class SnoopFilter : public SimObject
      *
      * @param cpkt              Pointer to the request packet. Not changed.
      * @param cpu_side_port     Response port where the request came from.
-     * @return Pair of a vector of snoop target ports and lookup latency.
+     * @return The snoop targets, lookup latency and whether the response
+     *         must clear a pending request in the filter.
      */
-    std::pair<SnoopList, Cycles> lookupRequest(const Packet* cpkt,
-                                        const ResponsePort& cpu_side_port);
+    RequestLookup lookupRequest(const Packet* cpkt,
+                                const ResponsePort& cpu_side_port);
 
     /**
      * For an un-successful request, revert the change to the snoop

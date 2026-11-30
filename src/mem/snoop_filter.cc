@@ -63,7 +63,7 @@ SnoopFilter::eraseIfNullEntry(SnoopFilterCache::iterator& sf_it)
     }
 }
 
-std::pair<SnoopFilter::SnoopList, Cycles>
+SnoopFilter::RequestLookup
 SnoopFilter::lookupRequest(const Packet* cpkt, const ResponsePort&
                            cpu_side_port)
 {
@@ -85,7 +85,7 @@ SnoopFilter::lookupRequest(const Packet* cpkt, const ResponsePort&
     // do not create a new snoop filter entry, simply return a NULL
     // portlist.
     if (!is_hit && !allocate)
-        return snoopDown(lookupLatency);
+        return {{}, lookupLatency, false};
 
     // If no hit in snoop filter create a new element and update iterator
     if (!is_hit) {
@@ -113,9 +113,9 @@ SnoopFilter::lookupRequest(const Packet* cpkt, const ResponsePort&
 
     // If we are not allocating, we are done
     if (!allocate)
-        return snoopSelected(maskToPortList(interested & ~req_port),
-                             lookupLatency);
+        return {maskToPortList(interested & ~req_port), lookupLatency, false};
 
+    bool tracks_response = false;
     if (cpkt->needsResponse()) {
         if (!cpkt->cacheResponding()) {
             // Max one request per address per port
@@ -125,6 +125,7 @@ SnoopFilter::lookupRequest(const Packet* cpkt, const ResponsePort&
 
             // Mark in-flight requests to distinguish later on
             sf_item.requested |= req_port;
+            tracks_response = true;
             DPRINTF(SnoopFilter, "%s:   new SF value %x.%x\n",
                     __func__,  sf_item.requested, sf_item.holder);
         } else {
@@ -153,7 +154,8 @@ SnoopFilter::lookupRequest(const Packet* cpkt, const ResponsePort&
         }
     }
 
-    return snoopSelected(maskToPortList(interested & ~req_port), lookupLatency);
+    return {maskToPortList(interested & ~req_port), lookupLatency,
+            tracks_response};
 }
 
 void

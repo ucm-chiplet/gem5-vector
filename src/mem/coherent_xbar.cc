@@ -198,6 +198,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     const bool snoop_caches = !system->bypassCaches() &&
         pkt->cmd != MemCmd::WriteClean;
+    bool filter_tracks_response = false;
     if (snoop_caches) {
         assert(pkt->snoopDelay == 0);
 
@@ -222,13 +223,14 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
         if (snoopFilter) {
             // check with the snoop filter where to forward this packet
             auto sf_res = snoopFilter->lookupRequest(pkt, *src_port);
+            filter_tracks_response = sf_res.tracksResponse;
             // the time required by a packet to be delivered through
             // the xbar has to be charged also with to lookup latency
             // of the snoop filter
-            pkt->headerDelay += sf_res.second * clockPeriod();
+            pkt->headerDelay += sf_res.latency * clockPeriod();
             DPRINTF(CoherentXBar, "%s: src %s packet %s SF size: %i lat: %i\n",
                     __func__, src_port->name(), pkt->print(),
-                    sf_res.first.size(), sf_res.second);
+                    sf_res.ports.size(), sf_res.latency);
 
             if (pkt->isEviction()) {
                 // for block-evicting packets, i.e. writebacks and
@@ -236,10 +238,10 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
                 // all we do is determine if the block is cached or
                 // not, instead just set it here based on the snoop
                 // filter result
-                if (!sf_res.first.empty())
+                if (!sf_res.ports.empty())
                     pkt->setBlockCached();
             } else {
-                forwardTiming(pkt, cpu_side_port_id, sf_res.first);
+                forwardTiming(pkt, cpu_side_port_id, sf_res.ports);
             }
         } else {
             forwardTiming(pkt, cpu_side_port_id);
@@ -305,6 +307,11 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     if (snoopFilter && snoop_caches) {
         // Let the snoop filter know about the success of the send operation
         snoopFilter->finishRequest(!success, addr, pkt->isSecure());
+        if (success && filter_tracks_response) {
+            [[maybe_unused]] const bool inserted =
+                filterPending.insert(pkt->req).second;
+            assert(inserted);
+        }
     }
 
     // check if we were successful in sending the packet onwards
@@ -425,7 +432,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
         rsp_pkt->makeResponse();
 
-        if (snoopFilter && !system->bypassCaches()) {
+        if (filterPending.erase(rsp_pkt->req)) {
             // let the snoop filter inspect the response and update its state
             snoopFilter->updateResponse(rsp_pkt, *cpuSidePorts[rsp_port_id]);
         }
@@ -481,7 +488,7 @@ CoherentXBar::recvTimingResp(PacketPtr pkt, PortID mem_side_port_id)
     // determine how long to be crossbar layer is busy
     Tick packetFinishTime = clockEdge(headerLatency) + pkt->payloadDelay;
 
-    if (snoopFilter && !system->bypassCaches()) {
+    if (filterPending.erase(pkt->req)) {
         // let the snoop filter inspect the response and update its state
         snoopFilter->updateResponse(pkt, *cpuSidePorts[cpu_side_port_id]);
     }
@@ -662,9 +669,7 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
         // but instead to where the original request came from
         assert(cpu_side_port_id != dest_port_id);
 
-        if (snoopFilter) {
-            // update the probe filter so that it can properly track
-            // the line
+        if (filterPending.erase(pkt->req)) {
             snoopFilter->updateSnoopResponse(pkt,
                         *cpuSidePorts[cpu_side_port_id],
                         *cpuSidePorts[dest_port_id]);
@@ -754,6 +759,7 @@ CoherentXBar::recvAtomicBackdoor(PacketPtr pkt, PortID cpu_side_port_id,
 
     const bool snoop_caches = !system->bypassCaches() &&
         pkt->cmd != MemCmd::WriteClean;
+    bool filter_tracks_response = false;
     if (snoop_caches) {
         // forward to all snoopers but the source
         std::pair<MemCmd, Tick> snoop_result;
@@ -762,10 +768,11 @@ CoherentXBar::recvAtomicBackdoor(PacketPtr pkt, PortID cpu_side_port_id,
             auto sf_res =
                 snoopFilter->lookupRequest(pkt,
                 *cpuSidePorts [cpu_side_port_id]);
-            snoop_response_latency += sf_res.second * clockPeriod();
+            filter_tracks_response = sf_res.tracksResponse;
+            snoop_response_latency += sf_res.latency * clockPeriod();
             DPRINTF(CoherentXBar, "%s: src %s packet %s SF size: %i lat: %i\n",
                     __func__, cpuSidePorts[cpu_side_port_id]->name(),
-                    pkt->print(), sf_res.first.size(), sf_res.second);
+                    pkt->print(), sf_res.ports.size(), sf_res.latency);
 
             // let the snoop filter know about the success of the send
             // operation, and do it even before sending it onwards to
@@ -779,11 +786,12 @@ CoherentXBar::recvAtomicBackdoor(PacketPtr pkt, PortID cpu_side_port_id,
                 // all we do is determine if the block is cached or
                 // not, instead just set it here based on the snoop
                 // filter result
-                if (!sf_res.first.empty())
+                if (!sf_res.ports.empty())
                     pkt->setBlockCached();
             } else {
                 snoop_result = forwardAtomic(pkt, cpu_side_port_id,
-                                            InvalidPortID, sf_res.first);
+                                             InvalidPortID, sf_res.ports,
+                                             filter_tracks_response);
             }
         } else {
             snoop_result = forwardAtomic(pkt, cpu_side_port_id);
@@ -833,7 +841,7 @@ CoherentXBar::recvAtomicBackdoor(PacketPtr pkt, PortID cpu_side_port_id,
 
 
     // if lower levels have replied, tell the snoop filter
-    if (!system->bypassCaches() && snoopFilter && pkt->isResponse()) {
+    if (filter_tracks_response && pkt->isResponse()) {
         snoopFilter->updateResponse(pkt, *cpuSidePorts[cpu_side_port_id]);
     }
 
@@ -928,8 +936,9 @@ CoherentXBar::recvAtomicSnoop(PacketPtr pkt, PortID mem_side_port_id)
 
 std::pair<MemCmd, Tick>
 CoherentXBar::forwardAtomic(PacketPtr pkt, PortID exclude_cpu_side_port_id,
-                           PortID source_mem_side_port_id,
-                           const std::vector<QueuedResponsePort*>& dests)
+                            PortID source_mem_side_port_id,
+                            const std::vector<QueuedResponsePort*>& dests,
+                            bool filter_tracks_response)
 {
     // the packet may be changed on snoops, record the original
     // command to enable us to restore it between snoops so that
@@ -978,8 +987,8 @@ CoherentXBar::forwardAtomic(PacketPtr pkt, PortID exclude_cpu_side_port_id,
                 assert(exclude_cpu_side_port_id == InvalidPortID);
                 snoopFilter->updateSnoopForward(pkt, *p,
                              *memSidePorts[source_mem_side_port_id]);
-            } else {
-                // Getting a response for a request from above
+            } else if (filter_tracks_response) {
+                // Getting a response for a tracked request from above
                 assert(source_mem_side_port_id == InvalidPortID);
                 snoopFilter->updateSnoopResponse(pkt, *p,
                              *cpuSidePorts[exclude_cpu_side_port_id]);
