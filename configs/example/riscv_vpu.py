@@ -269,6 +269,20 @@ parser.add_argument(
     type=int,
     help="MinorCPU vectorDispatchWidth (default: CPU parameter)",
 )
+# Fases 3.4--3.6: ventana joven con memoria, aritmética y slides.
+parser.add_argument(
+    "--minor-vector-mixed-window",
+    action="store_true",
+    help="MinorCPU vectorMixedWindow: young vector commands may dispatch "
+    "behind any consecutive vector offload, not only arithmetic",
+)
+# Fase 3.5: retirada como CVA6 con Ara; 0 conserva la del hito 2.
+parser.add_argument(
+    "--minor-vector-retired",
+    type=int,
+    help="MinorCPU maxRetiredVectorOffloads: commands tracked after early "
+    "retirement; 0 retires on completion (default: CPU parameter)",
+)
 # Contraste con Ara RTL: latencia de SimpleMemory, compartida por CPU y VPU.
 parser.add_argument(
     "--mem-latency",
@@ -299,6 +313,8 @@ for name in ("minor_vector_window", "minor_vector_dispatch_width"):
     value = getattr(args, name)
     if value is not None and value < 1:
         parser.error(f"--{name.replace('_', '-')} must be at least 1")
+if args.minor_vector_retired is not None and args.minor_vector_retired < 0:
+    parser.error("--minor-vector-retired must be at least 0")
 
 
 def convert_override(current, text, path):
@@ -371,6 +387,10 @@ if args.minor_vector_window is not None:
     system.cpu.maxActiveVectorOffloads = args.minor_vector_window
 if args.minor_vector_dispatch_width is not None:
     system.cpu.vectorDispatchWidth = args.minor_vector_dispatch_width
+if args.minor_vector_mixed_window:
+    system.cpu.vectorMixedWindow = True
+if args.minor_vector_retired is not None:
+    system.cpu.maxRetiredVectorOffloads = args.minor_vector_retired
 system.membus = SystemXBar()
 system.cpu.icache_port = system.membus.cpu_side_ports
 system.cpu.dcache_port = system.membus.cpu_side_ports

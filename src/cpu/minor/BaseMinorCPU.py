@@ -462,6 +462,24 @@ class BaseMinorCPU(BaseCPU):
         1, "Maximum vector offload commands dispatched per cycle"
     )
 
+    # Fases 3.4--3.6: con False, una instrucción joven sólo sale detrás de
+    # otra aritmética (ventana del hito 2); con True, detrás de cualquier
+    # offload consecutivo (memoria, aritmética o slide).
+    vectorMixedWindow = Param.Bool(
+        False,
+        "Let young vector commands dispatch behind any consecutive vector "
+        "offload (memory, arithmetic or slide), not only arithmetic",
+    )
+
+    # Fase 3.5: retirada como CVA6 con Ara. Con 0, toda instrucción
+    # vectorial se retira en completed, como en el hito 2.
+    maxRetiredVectorOffloads = Param.Unsigned(
+        0,
+        "Vector commands tracked after retirement (arithmetic and slides "
+        "retire on acceptance, memory once its addresses are checked); "
+        "0 retires every vector instruction on completion",
+    )
+
     def addCheckerCpu(self):
         print("Checker not yet supported by MinorCPU")
         exit(1)

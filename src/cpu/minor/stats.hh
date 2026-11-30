@@ -95,7 +95,8 @@ struct MinorStats : public statistics::Group
      * consecutivo */
     statistics::Scalar vectorBlockedOrder;
 
-    /** Bloqueos de la ventana concurrente. Motivo: operación no aritmética */
+    /** Bloqueos de la ventana concurrente. Motivo: pareja de clases no
+     *  admitida (sin vectorMixedWindow, una que no es aritmética) */
     statistics::Scalar vectorBlockedStructural;
 
     /** Bloqueos de la ventana concurrente. Motivo: instrucción aislada por
@@ -122,6 +123,42 @@ struct MinorStats : public statistics::Group
 
     /** Comandos FP que produjeron excepciones IEEE 754 (fflags) */
     statistics::Scalar vectorFpExceptions;
+
+    /** Fases 3.4--3.6: ventana y retirada (pendientes de Minor M5, N8 y
+     *  P4). Las cuentas de evaluaciones siguen el criterio de los
+     *  vectorBlocked* anteriores. */
+
+    /** Evaluaciones en que una memoria vectorial no se despachó porque el
+     *  store buffer escalar no estaba vacío (M2) */
+    statistics::Scalar vectorBlockedStoreBuffer;
+
+    /** Instrucciones vectoriales retiradas como Cancelled tras un trap */
+    statistics::Scalar vectorCancelledCommands;
+
+    /** Aritmética y slides retiradas al ser aceptadas (N2) */
+    statistics::Scalar vectorRetiredOnAccept;
+
+    /** Memoria retirada al recibir addressesChecked (N2) */
+    statistics::Scalar vectorRetiredOnAddressCheck;
+
+    /** Evaluaciones en que la cabeza podía retirarse antes del completed,
+     *  pero el seguimiento tras la retirada estaba lleno */
+    statistics::Scalar vectorRetiredTrackerFull;
+
+    /** Ciclos con algún comando retirado aún en la VPU */
+    statistics::Scalar vectorRetiredPendingCycles;
+
+    /** Evaluaciones en que una instrucción escalar esperó a comandos
+     *  retirados (fflags/fcsr, fence o no especulativa) */
+    statistics::Scalar vectorScalarSyncWaits;
+
+    /** Evaluaciones en que una memoria escalar esperó a memoria vectorial
+     *  anterior pendiente (reglas de CVA6) */
+    statistics::Scalar vectorScalarMemoryWaits;
+
+    /** Instrucciones escalares retiradas con comandos vectoriales retirados
+     *  aún en la VPU (progreso escalar útil, N6/N8) */
+    statistics::Scalar vectorScalarOverlapInsts;
 };
 
 } // namespace minor

@@ -62,11 +62,13 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
                "Total vector offload commands dispatched to the VPU"),
       ADD_STAT(vectorMultiActiveCycles, statistics::units::Cycle::get(),
                "Cycles with two or more commands in the VPU (dispatched, not "
-               "completed; includes queued ones, not only executing)"),
+               "completed; includes queued and retired ones, not only "
+               "executing)"),
       ADD_STAT(vectorActiveCommandsDistribution,
                statistics::units::Cycle::get(),
                "Cycles by number of commands in the VPU (dispatched, not "
-               "completed; includes queued ones); last bucket is 7 or more"),
+               "completed; includes queued and retired ones); last bucket "
+               "is 7 or more"),
       ADD_STAT(vectorBlockedCapacity, statistics::units::Count::get(),
                "Execute evaluations with more vector instructions than the "
                "dispatch window"),
@@ -74,8 +76,9 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
                "Execute evaluations where young dispatch stopped: not "
                "consecutive in program order"),
       ADD_STAT(vectorBlockedStructural, statistics::units::Count::get(),
-               "Execute evaluations where young dispatch stopped: a "
-               "non-arithmetic instruction"),
+               "Execute evaluations where young dispatch stopped: class "
+               "pair not allowed by the window (arithmetic only unless "
+               "vectorMixedWindow)"),
       ADD_STAT(vectorBlockedVstart, statistics::units::Count::get(),
                "Execute evaluations where young dispatch stopped: non-zero "
                "vstart"),
@@ -91,7 +94,34 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
       ADD_STAT(vectorSlideCommands, statistics::units::Count::get(),
                "Total slide commands dispatched to VPU"),
       ADD_STAT(vectorFpExceptions, statistics::units::Count::get(),
-               "Total vector floating-point commands producing IEEE 754 flags")
+               "Total vector floating-point commands producing IEEE 754 "
+               "flags"),
+      ADD_STAT(vectorBlockedStoreBuffer, statistics::units::Count::get(),
+               "Execute evaluations where a vector memory command waited "
+               "for the scalar store buffer to drain"),
+      ADD_STAT(vectorCancelledCommands, statistics::units::Count::get(),
+               "Vector instructions retired as Cancelled after a trap"),
+      ADD_STAT(vectorRetiredOnAccept, statistics::units::Count::get(),
+               "Vector arithmetic and slides retired on acceptance"),
+      ADD_STAT(vectorRetiredOnAddressCheck, statistics::units::Count::get(),
+               "Vector memory instructions retired once their addresses "
+               "were checked"),
+      ADD_STAT(vectorRetiredTrackerFull, statistics::units::Count::get(),
+               "Execute evaluations where the head could retire before "
+               "completion but the retired-command tracking was full"),
+      ADD_STAT(vectorRetiredPendingCycles, statistics::units::Cycle::get(),
+               "Cycles with a retired vector command still in the VPU, "
+               "counted by intervals"),
+      ADD_STAT(vectorScalarSyncWaits, statistics::units::Count::get(),
+               "Execute evaluations where a scalar instruction waited for "
+               "retired vector commands (fflags/fcsr, fence or "
+               "non-speculative)"),
+      ADD_STAT(vectorScalarMemoryWaits, statistics::units::Count::get(),
+               "Execute evaluations where a scalar memory access waited for "
+               "older pending vector memory"),
+      ADD_STAT(vectorScalarOverlapInsts, statistics::units::Count::get(),
+               "Scalar instructions retired while retired vector commands "
+               "were still in the VPU")
 {
     quiesceCycles.prereq(quiesceCycles);
     vectorActiveCommandsDistribution.init(8).flags(statistics::pdf |
@@ -118,6 +148,15 @@ MinorStats::MinorStats(BaseCPU *base_cpu, bool vector_offload)
         vectorMemCommands.prereq(vectorMemCommands);
         vectorSlideCommands.prereq(vectorSlideCommands);
         vectorFpExceptions.prereq(vectorFpExceptions);
+        vectorBlockedStoreBuffer.prereq(vectorBlockedStoreBuffer);
+        vectorCancelledCommands.prereq(vectorCancelledCommands);
+        vectorRetiredOnAccept.prereq(vectorRetiredOnAccept);
+        vectorRetiredOnAddressCheck.prereq(vectorRetiredOnAddressCheck);
+        vectorRetiredTrackerFull.prereq(vectorRetiredTrackerFull);
+        vectorRetiredPendingCycles.prereq(vectorRetiredPendingCycles);
+        vectorScalarSyncWaits.prereq(vectorScalarSyncWaits);
+        vectorScalarMemoryWaits.prereq(vectorScalarMemoryWaits);
+        vectorScalarOverlapInsts.prereq(vectorScalarOverlapInsts);
     }
 }
 

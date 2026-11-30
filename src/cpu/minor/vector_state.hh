@@ -49,6 +49,27 @@ enum class MinorVectorPhase : uint8_t
 };
 
 /**
+ * Clase de un offload a efectos de ventana, retirada y orden con la memoria
+ * escalar. Se deduce una vez del payload decodificado al emitir.
+ */
+enum class MinorVectorClass : uint8_t
+{
+    Arithmetic,   // Aritmética entera; sólo produce efectos en el VRF.
+    FpArithmetic, // Aritmética FP; además puede devolver fflags.
+    Slide,        // Slides; sólo produce efectos en el VRF.
+    Load,         // Carga vectorial: lee memoria.
+    Store,        // Store vectorial: escribe memoria.
+};
+
+/** Devuelve si la clase accede a memoria. */
+inline bool
+isVectorMemoryClass(MinorVectorClass vector_class)
+{
+    return vector_class == MinorVectorClass::Load ||
+           vector_class == MinorVectorClass::Store;
+}
+
+/**
  * Estado que Execute conserva hasta retirar la instrucción o tratar su fallo.
  * Execute es su propietario, no la instrucción a la que apunta inst.
  */
@@ -57,6 +78,14 @@ struct MinorVectorState
     MinorDynInstPtr inst;
     MinorVectorPhase phase = MinorVectorPhase::ReadyToGrant;
     DecodedVectorOp decoded;
+    MinorVectorClass vectorClass = MinorVectorClass::Arithmetic;
+
+    /**
+     * Fase 3.5-A: la VPU ha informado addressesChecked, así que el comando
+     * de memoria ya no puede terminar con un fault de traducción. Sólo
+     * puede activarse en Accepted y antes de Completed.
+     */
+    bool addressesChecked = false;
 
     // Execute asocia con esta clave el comando, la reserva y la respuesta.
     std::optional<vector_engine::CommandKey> commandKey;
@@ -92,6 +121,28 @@ struct MinorVectorState
                phase == MinorVectorPhase::Accepted ||
                phase == MinorVectorPhase::Completed;
     }
+};
+
+/**
+ * Seguimiento de un comando cuya instrucción ya se ha retirado, pero que
+ * sigue en la VPU (retirada como CVA6 con Ara, fase 3.5).
+ *
+ * La aritmética y las slides se retiran al ser aceptadas; la memoria, al
+ * recibir addressesChecked. La instrucción deja la cola de retirada y la
+ * ventana, pero Minor conserva aquí su identidad hasta el completed, para:
+ * - aplicar los fflags que llegan después, de forma asíncrona (N3);
+ * - ordenar la memoria escalar posterior con la vectorial pendiente;
+ * - esperar a los comandos pendientes en drain y en las instrucciones que
+ *   sincronizan (lectura de fflags/fcsr, fence, no especulativas).
+ * Execute es su propietario. CpuVectorInterface sigue validando el
+ * protocolo del mismo CommandKey con su propio estado.
+ */
+struct MinorRetiredVectorCommand
+{
+    vector_engine::CommandKey commandKey;
+    // Sólo para trazas: la instrucción ya no existe en la pipeline.
+    InstSeqNum execSeqNum = 0;
+    MinorVectorClass vectorClass = MinorVectorClass::Arithmetic;
 };
 
 } // namespace gem5::minor

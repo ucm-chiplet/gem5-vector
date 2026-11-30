@@ -140,6 +140,7 @@ class MinorCPU : public BaseCPU, public vector_engine::CpuCompletionEndpoint
     void startup() override;
     void wakeup(ThreadID tid) override;
     void accepted(vector_engine::CommandKey command) override;
+    void addressesChecked(vector_engine::CommandKey command) override;
     void completed(const vector_engine::VectorCompletion &completion) override;
 
     /** Processor-specific statistics */

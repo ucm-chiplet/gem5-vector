@@ -171,6 +171,11 @@ MinorCPU::accepted(vector_engine::CommandKey command)
     pipeline->accepted(command);
 }
 void
+MinorCPU::addressesChecked(vector_engine::CommandKey command)
+{
+    pipeline->addressesChecked(command);
+}
+void
 MinorCPU::completed(const vector_engine::VectorCompletion &completion)
 {
     pipeline->completed(completion);

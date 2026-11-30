@@ -113,6 +113,12 @@ Pipeline::accepted(vector_engine::CommandKey command)
 }
 
 void
+Pipeline::addressesChecked(vector_engine::CommandKey command)
+{
+    execute.addressesChecked(command);
+}
+
+void
 Pipeline::completed(const vector_engine::VectorCompletion &completion)
 {
     execute.completed(completion);

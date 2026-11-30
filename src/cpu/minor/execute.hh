@@ -108,6 +108,15 @@ class Execute : public Named
     /** Maximum vector offload commands that can be dispatched per cycle */
     unsigned int vectorDispatchWidth;
 
+    /** Ventana mixta (fases 3.4--3.6): una instrucción joven puede salir
+     *  detrás de cualquier offload consecutivo, no sólo aritmética tras
+     *  aritmética. */
+    bool vectorMixedWindow;
+
+    /** Capacidad del seguimiento tras la retirada (fase 3.5). Con 0, toda
+     *  instrucción vectorial se retira en Completed, como en el hito 2. */
+    unsigned int maxRetiredVectorOffloads;
+
     /** Longest latency of any FU, useful for setting up the activity
      *  recoder */
     Cycles longestFuLatency;
@@ -186,6 +195,10 @@ class Execute : public Named
 
         /** To handle VPU Offload state */
         std::deque<MinorVectorState> vpuOffloadStates;
+
+        /** Comandos ya retirados que siguen en la VPU, en orden de
+         *  programa. Su capacidad es maxRetiredVectorOffloads. */
+        std::deque<MinorRetiredVectorCommand> retiredVpuCommands;
 
         /** Index that we've completed upto in getInput data.  We can say we're
          *  popInput when this equals getInput()->width() */
@@ -273,8 +286,53 @@ class Execute : public Named
     /** Does the oldest offload have a reservation or unfinished effects? */
     bool mustCompleteVpuOffload(ThreadID thread_id) const;
 
-    /** Block scalar memory issue behind any older vector store. */
-    bool hasPendingVpuStoreBefore(MinorDynInstPtr inst) const;
+    /**
+     * Reglas escalar--vector del modo consistente de CVA6 (fase 3.4, sobre
+     * entradas vivas y retiradas desde la 3.5): un load escalar espera a
+     * los stores vectoriales anteriores pendientes; un store escalar, un
+     * AMO o un LR/SC, a los loads y stores vectoriales anteriores
+     * pendientes. Devuelve true si inst debe esperar.
+     */
+    bool hasPendingVpuMemoryConflict(MinorDynInstPtr inst) const;
+
+    /**
+     * Instrucciones escalares que deben esperar a los comandos ya
+     * retirados que siguen en la VPU (fase 3.5):
+     * - acceso a fflags/fcsr, mientras queden comandos FP (sus flags
+     *   llegan con completed);
+     * - fence, mientras quede memoria vectorial;
+     * - no especulativas (ecall, ebreak, m5ops), mientras quede cualquiera.
+     * Devuelve true si inst debe esperar.
+     */
+    bool mustWaitForRetiredVectorCommands(MinorDynInstPtr inst) const;
+
+    /**
+     * Indica si la instrucción en cabeza puede retirarse antes de su
+     * completed: aritmética y slides en Accepted, y memoria con
+     * addressesChecked, si hay sitio en retiredVpuCommands y la instrucción
+     * está en el flujo correcto. tracker_full, si se pasa, indica si sólo
+     * faltaba sitio en el seguimiento.
+     */
+    bool canRetireVectorBeforeCompletion(const MinorVectorState &state,
+                                         bool *tracker_full = nullptr) const;
+
+    /**
+     * Comprueba si una instrucción joven puede despacharse detrás de la
+     * anterior de la ventana según su clase (sin vectorMixedWindow, sólo
+     * aritmética tras aritmética, como en el hito 2).
+     */
+    bool canDispatchBehind(const MinorVectorState &previous,
+                           const MinorVectorState &current) const;
+
+    /**
+     * Procesa el completed de un comando cuya instrucción ya se retiró:
+     * acumula sus fflags (N3), termina con fatal() ante un error de acceso
+     * tardío (N9) y trata cualquier otro estado como violación del
+     * contrato. No borra la entrada; lo hace quien la busca.
+     */
+    void completeRetiredVectorCommand(
+        ThreadID thread_id, const MinorRetiredVectorCommand &retired,
+        const vector_engine::VectorCompletion &completion);
 
     /** Act on an interrupt.  Returns true if an interrupt was actually
      *  signalled and invoked */
@@ -337,9 +395,12 @@ class Execute : public Named
         bool inVpu = false;
         /** Alguna entrada joven completada espera su retirada. */
         bool retainedCompletion = false;
-        /** Entradas en la VPU: despachadas y sin terminar, incluidas las
-         *  que esperan en su cola. */
+        /** Comandos en la VPU: despachados y sin terminar, incluidas las
+         *  que esperan en su cola y los ya retirados. */
         unsigned int inVpuCount = 0;
+        /** Comandos ya retirados que siguen en la VPU (fase 3.5); también
+         *  se suman a inVpuCount. */
+        unsigned int retiredCount = 0;
     };
 
     /**
@@ -396,6 +457,7 @@ class Execute : public Named
     LSQ &getLSQ() { return lsq; }
 
     void accepted(vector_engine::CommandKey command);
+    void addressesChecked(vector_engine::CommandKey command);
     void completed(const vector_engine::VectorCompletion &completion);
 
     /** Does the given instruction have the right stream sequence number

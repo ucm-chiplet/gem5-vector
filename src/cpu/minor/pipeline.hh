@@ -141,6 +141,7 @@ class Pipeline : public Ticked
     MinorActivityRecorder *getActivityRecorder() { return &activityRecorder; }
 
     void accepted(vector_engine::CommandKey command);
+    void addressesChecked(vector_engine::CommandKey command);
     void completed(const vector_engine::VectorCompletion &completion);
 };
 

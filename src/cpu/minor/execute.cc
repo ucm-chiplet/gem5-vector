@@ -45,6 +45,7 @@
 
 #if USE_RISCV_ISA
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/insts/standard.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/regs/misc.hh"
@@ -74,6 +75,32 @@ namespace gem5
 
 namespace minor
 {
+
+/**
+ * Clase de un offload según su payload decodificado. La aritmética se
+ * separa en entera y FP con los rasgos de la operación, porque sólo la FP
+ * puede devolver fflags después de retirarse.
+ */
+static MinorVectorClass
+classifyVectorOffload(const DecodedVectorOp &decoded)
+{
+    panic_if(!decoded.payload, "VPU offload without a decoded payload");
+    const auto &payload = *decoded.payload;
+    if (const auto *arith = std::get_if<DecodedArithmeticOp>(&payload)) {
+        const auto *traits = vector_engine::operationTraits(arith->operation);
+        if (traits && traits->requiresFpContext) {
+            return MinorVectorClass::FpArithmetic;
+        }
+        return MinorVectorClass::Arithmetic;
+    }
+    if (const auto *memory = std::get_if<DecodedMemoryOp>(&payload)) {
+        if (memory->direction == vector_engine::MemoryDirection::Store) {
+            return MinorVectorClass::Store;
+        }
+        return MinorVectorClass::Load;
+    }
+    return MinorVectorClass::Slide;
+}
 
 #if USE_RISCV_ISA
 // Decodificador para el campo vlmul
@@ -319,6 +346,18 @@ Execute::advanceVectorDispatch(ThreadID thread_id)
          i < limit && num_dispatched_this_cycle < vectorDispatchWidth; ++i) {
         auto &vec_state = states[i];
 
+        /** M3 (fase 3.4): una finalización con fault de cualquier comando
+         *  de la ventana detiene el despacho hasta tomar el trap. Lo que se
+         *  enviara después no sabría que debe cancelarse; la VPU ya cancela
+         *  (Cancelled) los posteriores que tiene. Tras el trap cambia el
+         *  flujo y la comprobación de flujo de abajo bloquea el resto. */
+        if (vec_state.phase == MinorVectorPhase::Completed &&
+            vec_state.completion &&
+            vec_state.completion->status !=
+                vector_engine::CompletionStatus::Success) {
+            break;
+        }
+
         /** Si ya está despachada, aceptada o completada, o fue rechazada,
          *  no hay que despacharla otra vez. */
         if (vec_state.phase == MinorVectorPhase::Dispatched ||
@@ -326,6 +365,14 @@ Execute::advanceVectorDispatch(ThreadID thread_id)
             vec_state.phase == MinorVectorPhase::Completed ||
             vec_state.rejected) {
             continue;
+        }
+
+        /** Una instrucción de un flujo ya descartado (detrás de un trap)
+         *  nunca se envía: sólo sigue viva mientras llega a commit para
+         *  descartarse. Las anteriores ya despachadas se protegen del
+         *  descarte y se retiran sin efectos al llegar Cancelled. */
+        if (vec_state.inst->id.streamSeqNum != ex_info.streamSeqNum) {
+            break;
         }
 
         /** Comprobar permisos arquitectónicos en mstatus (VS y FS) antes
@@ -381,18 +428,9 @@ Execute::advanceVectorDispatch(ThreadID thread_id)
                 break;
             }
 
-            /** Ambas deben ser aritméticas (ventana aritmética
-             *  consecutiva). Operaciones de memoria vectorial o de
-             *  configuración no se solapan de forma concurrente. */
-            if (!prev_state.decoded.payload ||
-                !std::holds_alternative<DecodedArithmeticOp>(
-                    *prev_state.decoded.payload)) {
-                cpu.stats.vectorBlockedStructural++;
-                break;
-            }
-            if (!vec_state.decoded.payload ||
-                !std::holds_alternative<DecodedArithmeticOp>(
-                    *vec_state.decoded.payload)) {
+            /** Clases admitidas en la pareja: sin ventana mixta, sólo
+             *  aritmética tras aritmética, como en el hito 2. */
+            if (!canDispatchBehind(prev_state, vec_state)) {
                 cpu.stats.vectorBlockedStructural++;
                 break;
             }
@@ -407,17 +445,15 @@ Execute::advanceVectorDispatch(ThreadID thread_id)
                 cpu.stats.vectorBlockedVstart++;
                 break;
             }
-        } else {
-            /** Instrucción en cabeza (i == 0):
-             *  Si es memoria, esperar a que el store buffer escalar esté
-             *  completamente drenado. */
-            if (vec_state.decoded.payload &&
-                std::holds_alternative<DecodedMemoryOp>(
-                    *vec_state.decoded.payload)) {
-                if (!lsq.storeBuffer.isDrained()) {
-                    break;
-                }
-            }
+        }
+
+        /** M2 (fase 3.4), regla de CVA6: cada despacho de memoria
+         *  vectorial, en cabeza o joven, espera a que se vacíe el store
+         *  buffer escalar con los stores escalares anteriores. */
+        if (isVectorMemoryClass(vec_state.vectorClass) &&
+            !lsq.storeBuffer.isDrained()) {
+            cpu.stats.vectorBlockedStoreBuffer++;
+            break;
         }
 
         /** Consideramos que se puede pasar de ReadyToGrant a WaitGrant y
@@ -528,6 +564,8 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
       numFuncUnits(fuDescriptions.funcUnits.size()),
       maxActiveVectorOffloads(params.maxActiveVectorOffloads),
       vectorDispatchWidth(params.vectorDispatchWidth),
+      vectorMixedWindow(params.vectorMixedWindow),
+      maxRetiredVectorOffloads(params.maxRetiredVectorOffloads),
       setTraceTimeOnCommit(params.executeSetTraceTimeOnCommit),
       setTraceTimeOnIssue(params.executeSetTraceTimeOnIssue),
       allowEarlyMemIssue(params.executeAllowEarlyMemoryIssue),
@@ -1119,6 +1157,8 @@ Execute::issue(ThreadID thread_id)
                     MinorVectorState vector_state;
                     vector_state.inst = inst;
                     vector_state.decoded = inst->decodedVectorOp;
+                    vector_state.vectorClass =
+                        classifyVectorOffload(inst->decodedVectorOp);
                     vector_state.phase = MinorVectorPhase::ReadyToGrant;
 
                     QueuedInst fu_inst(inst);
@@ -1383,6 +1423,14 @@ Execute::doInstCommitAccounting(MinorDynInstPtr inst)
             cpu.commitStats[inst->id.threadId]->numInstsNotNOP++;
         }
 
+        /* N8 (fase 3.5): instrucciones escalares retiradas mientras la VPU
+         *  sigue con comandos ya retirados (progreso escalar útil). */
+        if (inst->decodedVectorOp.executionClass !=
+                VectorExecutionClass::VpuOffload &&
+            !executeInfo[tid].retiredVpuCommands.empty()) {
+            cpu.stats.vectorScalarOverlapInsts++;
+        }
+
         /* Act on events related to instruction counts */
         thread->comInstEventQueue.serviceEvents(thread->numInst);
     }
@@ -1454,15 +1502,45 @@ Execute::accepted(vector_engine::CommandKey command)
 
                 state.command.reset();
 
-                /** No se despierta Execute ante accepted porque la
-                 *  instrucción aún no ha terminado. Execute despertará
-                 *  al recibir completed(). */
+                /** Con la retirada al aceptar (fase 3.5), la aritmética y
+                 *  las slides pueden retirarse ya. Hoy accepted llega
+                 *  dentro de dispatch(), desde commit; despertar Execute
+                 *  cubre también una aceptación posterior. */
+                if (maxRetiredVectorOffloads > 0) {
+                    cpu.wakeupOnEvent(Pipeline::ExecuteStageId);
+                }
                 return;
             }
         }
     }
 
     panic("MinorCPU received acceptance for an unknown VPU command");
+}
+
+void
+Execute::addressesChecked(vector_engine::CommandKey command)
+{
+    /** Fase 3.5-A: llega una vez, sólo para memoria, después de accepted
+     *  y antes de completed. La instrucción sigue en la ventana: la
+     *  memoria no se retira antes de este evento. */
+    for (auto &thread_info : executeInfo) {
+        for (auto &state : thread_info.vpuOffloadStates) {
+            if (state.commandKey == command) {
+                panic_if(state.phase != MinorVectorPhase::Accepted ||
+                             !isVectorMemoryClass(state.vectorClass) ||
+                             state.addressesChecked,
+                         "MinorCPU received an unexpected VPU address "
+                         "check");
+                state.addressesChecked = true;
+                if (maxRetiredVectorOffloads > 0) {
+                    cpu.wakeupOnEvent(Pipeline::ExecuteStageId);
+                }
+                return;
+            }
+        }
+    }
+
+    panic("MinorCPU received an address check for an unknown VPU command");
 }
 
 void
@@ -1482,7 +1560,83 @@ Execute::completed(const vector_engine::VectorCompletion &completion)
         }
     }
 
+    /** Comando cuya instrucción ya se retiró (fase 3.5). */
+    for (ThreadID tid = 0; tid < executeInfo.size(); ++tid) {
+        auto &retired_commands = executeInfo[tid].retiredVpuCommands;
+        for (auto it = retired_commands.begin();
+             it != retired_commands.end(); ++it) {
+            if (it->commandKey != completion.command) {
+                continue;
+            }
+            completeRetiredVectorCommand(tid, *it, completion);
+            retired_commands.erase(it);
+
+            /** Puede desbloquear una instrucción que sincroniza con los
+             *  comandos retirados o una memoria escalar retenida. */
+            cpu.wakeupOnEvent(Pipeline::ExecuteStageId);
+            return;
+        }
+    }
+
     panic("MinorCPU received completion for an unknown VPU command");
+}
+
+void
+Execute::completeRetiredVectorCommand(
+    ThreadID thread_id, const MinorRetiredVectorCommand &retired,
+    const vector_engine::VectorCompletion &completion)
+{
+#if USE_RISCV_ISA
+    switch (completion.status) {
+        case vector_engine::CompletionStatus::Success: {
+            /** N3: los flags FP llegan después de la retirada, como en
+             *  Ara. Se acumulan en fflags; FS ya se marcó Dirty al retirar
+             *  la instrucción FP, y quien lee o escribe fflags/fcsr ha
+             *  esperado a este completed. */
+            if (completion.fpFlags) {
+                ThreadContext *thread = cpu.getContext(thread_id);
+                const auto flags =
+                    thread->readMiscReg(RiscvISA::MISCREG_FFLAGS);
+                thread->setMiscReg(RiscvISA::MISCREG_FFLAGS,
+                                   flags | completion.fpFlags);
+                cpu.stats.vectorFpExceptions++;
+            }
+            break;
+        }
+
+        case vector_engine::CompletionStatus::MemoryFault: {
+            /** N9 (contrato de la 3.5-C): un error de acceso tardío de una
+             *  memoria ya retirada en addressesChecked no puede volverse
+             *  preciso. Es fatal, como un error de acceso escalar en
+             *  Execute::handleMemResponse. */
+            Addr vaddr = ~Addr(0);
+            std::string fault_name = "unknown";
+            if (completion.fault) {
+                vaddr = completion.fault->address.value_or(~Addr(0));
+                if (completion.fault->fault) {
+                    fault_name = completion.fault->fault->name();
+                }
+            }
+            fatal("Late vector memory access error after retirement: %s "
+                  "vaddr=%#x [ctx:%d, cmd:%lu, execSeqNum:%lu]\n",
+                  fault_name, vaddr, retired.commandKey.contextId,
+                  retired.commandKey.commandId, retired.execSeqNum);
+            break;
+        }
+
+        default:
+            /** Un comando retirado es anterior a toda memoria sin
+             *  comprobar, así que la VPU no lo cancela; y una aritmética o
+             *  slide aceptada no puede fallar. */
+            panic("Retired VPU command [ctx:%d, cmd:%lu] completed with "
+                  "an unexpected status %d\n",
+                  retired.commandKey.contextId, retired.commandKey.commandId,
+                  static_cast<int>(completion.status));
+            break;
+    }
+#else
+    panic("VPU offload requires RISC-V support");
+#endif
 }
 
 bool
@@ -1616,26 +1770,84 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
             return completed_inst;
         }
 
-        /** Si aún no ha completado (está en Dispatched o Accepted), esperamos
-         *  de forma asíncrona a recibir el callback completed(). */
+        /** Si aún no ha completado (está en Dispatched o Accepted), se
+         *  retira ya si su clase lo permite (fase 3.5, como CVA6 con Ara);
+         *  si no, se espera de forma asíncrona al callback completed(). */
         if (vec_state->phase != MinorVectorPhase::Completed) {
+            bool tracker_full = false;
+            if (!canRetireVectorBeforeCompletion(*vec_state, &tracker_full)) {
+                if (tracker_full) {
+                    cpu.stats.vectorRetiredTrackerFull++;
+                }
+                return completed_inst;
+            }
+
+            const auto *riscv_inst =
+                dynamic_cast<const RiscvISA::RiscvStaticInst *>(
+                    inst->staticInst.get());
+            fatal_if(!riscv_inst, "VPU offload requires a RISC-V instruction");
+
+            /** Efectos de una instrucción que ya no puede fallar: RVV pone
+             *  vstart a cero al terminar toda instrucción vectorial, y el
+             *  estado VS (y FS, si es FP) pasa a Dirty. Los fflags llegan
+             *  después con completed(); las instrucciones que los leen o
+             *  escriben esperan (mustWaitForRetiredVectorCommands). */
+            thread->setMiscReg(RiscvISA::MISCREG_VSTART, 0);
+            ExecContext context(cpu, *cpu.threads[thread_id], *this, inst);
+            RiscvISA::updateVPUStatus(&context, riscv_inst->machInst,
+                                      /* set_dirty */ true,
+                                      /* check_vill */ false);
+            if (vec_state->vectorClass == MinorVectorClass::FpArithmetic) {
+                RiscvISA::updateFPUStatus(&context, riscv_inst->machInst,
+                                          /* set_dirty */ true);
+            }
+
+            /** El comando sigue en la VPU: Minor conserva su identidad
+             *  hasta el completed. La entrada de la ventana se borra al
+             *  sacar la instrucción de inFlightInsts. */
+            MinorRetiredVectorCommand retired;
+            retired.commandKey = *vec_state->commandKey;
+            retired.execSeqNum = inst->id.execSeqNum;
+            retired.vectorClass = vec_state->vectorClass;
+            ex_info.retiredVpuCommands.push_back(retired);
+
+            if (isVectorMemoryClass(vec_state->vectorClass)) {
+                cpu.stats.vectorRetiredOnAddressCheck++;
+            } else {
+                cpu.stats.vectorRetiredOnAccept++;
+            }
+            DPRINTF(MinorExecute,
+                    "Retiring VPU offload before completion "
+                    "[ctx:%d, cmd:%lu]: %s\n",
+                    retired.commandKey.contextId,
+                    retired.commandKey.commandId, *inst);
+
+            completed_inst = true;
+            committed = true;
             return completed_inst;
         } else {
             /** Fase Completed: aplicar efectos arquitectónicos CPU
-             *  y retirar. */
-            if (vec_state->completion->fpFlags) {
-                const auto flags =
-                    thread->readMiscReg(RiscvISA::MISCREG_FFLAGS);
-                thread->setMiscReg(RiscvISA::MISCREG_FFLAGS,
-                                   flags | vec_state->completion->fpFlags);
-                cpu.stats.vectorFpExceptions++;
+             *  y retirar. M4 (fase 3.4): fflags y vstart sólo se escriben
+             *  con Success o MemoryFault. Un Cancelled llega detrás del
+             *  trap de una instrucción anterior y no debe tocar vstart. */
+            const auto status = vec_state->completion->status;
+            if (status == vector_engine::CompletionStatus::Success ||
+                status == vector_engine::CompletionStatus::MemoryFault) {
+                if (vec_state->completion->fpFlags) {
+                    const auto flags =
+                        thread->readMiscReg(RiscvISA::MISCREG_FFLAGS);
+                    thread->setMiscReg(RiscvISA::MISCREG_FFLAGS,
+                                       flags |
+                                           vec_state->completion->fpFlags);
+                    cpu.stats.vectorFpExceptions++;
+                }
+                thread->setMiscReg(RiscvISA::MISCREG_VSTART,
+                                   vec_state->completion->finalVstart);
             }
-            thread->setMiscReg(RiscvISA::MISCREG_VSTART,
-                               vec_state->completion->finalVstart);
 
             ExecContext context(cpu, *cpu.threads[thread_id], *this, inst);
 
-            switch (vec_state->completion->status) {
+            switch (status) {
                 case vector_engine::CompletionStatus::Success: {
                     const auto *riscv_inst =
                         dynamic_cast<const RiscvISA::RiscvStaticInst *>(
@@ -1712,6 +1924,7 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
                     DPRINTF(MinorExecute,
                             "VPU Offload instruction was cancelled: %s\n",
                             *inst);
+                    cpu.stats.vectorCancelledCommands++;
                     break;
 
                 case vector_engine::CompletionStatus::InternalError:
@@ -1732,10 +1945,19 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
         }
 
 #endif
+    } else if (inst->isInst() && mustWaitForRetiredVectorCommands(inst)) {
+        /* Fase 3.5: la instrucción sincroniza con comandos vectoriales
+         *  ya retirados que siguen en la VPU. Su completed() despierta
+         *  Execute para reintentarlo. */
+        DPRINTF(MinorExecute, "Waiting for retired VPU commands: %s\n",
+                *inst);
+        cpu.stats.vectorScalarSyncWaits++;
+        completed_inst = false;
     } else if (inst->staticInst->isMemRef()) {
-        if (hasPendingVpuStoreBefore(inst)) {
-            DPRINTF(MinorMem, "Waiting for an older vector store: %s\n",
+        if (hasPendingVpuMemoryConflict(inst)) {
+            DPRINTF(MinorMem, "Waiting for older vector memory: %s\n",
                     *inst);
+            cpu.stats.vectorScalarMemoryWaits++;
             return false;
         }
         /* Memory accesses are executed in two parts:
@@ -2017,7 +2239,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     fu_inst->canEarlyIssue &&
                     ex_info.streamSeqNum == fu_inst->id.streamSeqNum &&
                     head_exec_seq_num > fu_inst->instToWaitFor &&
-                    !hasPendingVpuStoreBefore(fu_inst)) {
+                    !hasPendingVpuMemoryConflict(fu_inst)) {
                     DPRINTF(MinorExecute, "Issuing mem ref early"
                         " inst: %s instToWaitFor: %d\n",
                         *(fu_inst), fu_inst->instToWaitFor);
@@ -2300,23 +2522,155 @@ Execute::mustCompleteVpuOffload(ThreadID thread_id) const
 }
 
 bool
-Execute::hasPendingVpuStoreBefore(MinorDynInstPtr inst) const
+Execute::hasPendingVpuMemoryConflict(MinorDynInstPtr inst) const
 {
-    const auto &states = executeInfo[inst->id.threadId].vpuOffloadStates;
-    for (const auto &state : states) {
+    /* Un store escalar, un AMO o un SC escribe memoria: debe esperar a los
+     *  loads y stores vectoriales anteriores. Un load escalar (también LR)
+     *  sólo a los stores. Hasta la fase 3.5 la parte de loads se cumplía
+     *  porque la memoria vectorial se retiraba en completed; con la
+     *  retirada en addressesChecked hay que comprobarla expresamente. */
+    const bool writes_memory =
+        inst->staticInst->isStore() || inst->staticInst->isAtomic();
+    auto conflicts = [writes_memory](MinorVectorClass vector_class) {
+        if (vector_class == MinorVectorClass::Store) {
+            return true;
+        }
+        return writes_memory && vector_class == MinorVectorClass::Load;
+    };
+
+    const auto &info = executeInfo[inst->id.threadId];
+
+    /* Los comandos retirados son todos anteriores a inst. */
+    for (const auto &retired : info.retiredVpuCommands) {
+        if (conflicts(retired.vectorClass)) {
+            return true;
+        }
+    }
+
+    for (const auto &state : info.vpuOffloadStates) {
         if (state.inst->id.execSeqNum >= inst->id.execSeqNum) {
             break;
         }
-        if (state.decoded.payload) {
-            const auto *memory =
-                std::get_if<DecodedMemoryOp>(&*state.decoded.payload);
-            if (memory &&
-                memory->direction == vector_engine::MemoryDirection::Store) {
-                return true;
-            }
+        if (conflicts(state.vectorClass)) {
+            return true;
         }
     }
     return false;
+}
+
+bool
+Execute::mustWaitForRetiredVectorCommands(MinorDynInstPtr inst) const
+{
+    const auto &retired_commands =
+        executeInfo[inst->id.threadId].retiredVpuCommands;
+    if (retired_commands.empty()) {
+        return false;
+    }
+
+    const StaticInstPtr &static_inst = inst->staticInst;
+
+    auto any_retired = [&retired_commands](auto predicate) {
+        for (const auto &retired : retired_commands) {
+            if (predicate(retired.vectorClass)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+#if USE_RISCV_ISA
+    /* Accesos a CSR (todos son no especulativos en gem5). Sólo fflags y
+     *  fcsr dependen de comandos retirados: los flags de un comando FP
+     *  llegan con su completed. Leer antes daría un valor incompleto, y
+     *  escribir antes dejaría que esos flags se acumularan sobre el valor
+     *  nuevo. frm, vl, vtype y vstart no esperan: cada comando capturó su
+     *  configuración al despacharse, y uno retirado ya no cambia vstart. */
+    if (dynamic_cast<const RiscvISA::CSROp *>(static_inst.get())) {
+        const auto *riscv_inst =
+            static_cast<const RiscvISA::RiscvStaticInst *>(static_inst.get());
+        const uint64_t csr = riscv_inst->machInst.funct12;
+        if (csr == RiscvISA::CSR_FFLAGS || csr == RiscvISA::CSR_FCSR) {
+            return any_retired([](MinorVectorClass vector_class) {
+                return vector_class == MinorVectorClass::FpArithmetic;
+            });
+        }
+        return false;
+    }
+#endif
+
+    /* ecall, ebreak, retornos de trap y m5ops: pueden observar memoria de
+     *  forma funcional (emulación de llamadas en SE), cambiar de contexto,
+     *  terminar la simulación o delimitar la región medida. Esperan a que
+     *  la VPU termine todo lo retirado. */
+    if (static_inst->isNonSpeculative()) {
+        return true;
+    }
+
+    /* fence: ordena también la memoria vectorial, que puede seguir en
+     *  vuelo tras retirarse en addressesChecked. */
+    if (static_inst->isReadBarrier() || static_inst->isWriteBarrier()) {
+        return any_retired(isVectorMemoryClass);
+    }
+
+    return false;
+}
+
+bool
+Execute::canRetireVectorBeforeCompletion(const MinorVectorState &state,
+                                         bool *tracker_full) const
+{
+    if (tracker_full) {
+        *tracker_full = false;
+    }
+    const auto &info = executeInfo[state.inst->id.threadId];
+
+    /* Sin capacidad de seguimiento, se retira en completed (hito 2). */
+    if (maxRetiredVectorOffloads == 0) {
+        return false;
+    }
+
+    /* Una instrucción protegida del descarte tras un trap anterior debe
+     *  esperar su Cancelled y retirarse sin efectos. */
+    if (state.inst->id.streamSeqNum != info.streamSeqNum ||
+        state.rejected || state.phase != MinorVectorPhase::Accepted) {
+        return false;
+    }
+
+    /* Aritmética y slides: aceptadas, ya no pueden fallar. Memoria: sólo
+     *  cuando ninguna de sus direcciones puede fallar por traducción. */
+    if (isVectorMemoryClass(state.vectorClass) && !state.addressesChecked) {
+        return false;
+    }
+
+    /* Sin sitio, la instrucción espera su completed y se retira como en
+     *  el hito 2: el seguimiento es un recurso finito. */
+    if (info.retiredVpuCommands.size() >= maxRetiredVectorOffloads) {
+        if (tracker_full) {
+            *tracker_full = true;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool
+Execute::canDispatchBehind(const MinorVectorState &previous,
+                           const MinorVectorState &current) const
+{
+    /* Con la ventana mixta, cualquier pareja consecutiva: memoria tras
+     *  memoria (3.4), memoria con aritmética o slide (3.5) y slides con
+     *  aritmética o con otra slide (3.6). La VPU ordena la memoria, aplica
+     *  la barrera de seguridad de fault y serializa las slides. */
+    if (vectorMixedWindow) {
+        return true;
+    }
+
+    auto is_arithmetic = [](MinorVectorClass vector_class) {
+        return vector_class == MinorVectorClass::Arithmetic ||
+               vector_class == MinorVectorClass::FpArithmetic;
+    };
+    return is_arithmetic(previous.vectorClass) &&
+           is_arithmetic(current.vectorClass);
 }
 
 bool
@@ -2349,6 +2703,9 @@ Execute::sampleVectorWaits()
         if (previous.retainedCompletion) {
             cpu.stats.vectorRetainedCompletionCycles += elapsed;
         }
+        if (previous.retiredCount > 0) {
+            cpu.stats.vectorRetiredPendingCycles += elapsed;
+        }
         if (previous.inVpuCount >= 2) {
             cpu.stats.vectorMultiActiveCycles += elapsed;
         }
@@ -2360,6 +2717,10 @@ Execute::sampleVectorWaits()
     // Observar el estado actual de la ventana de cada hilo.
     VectorWaitSample sample;
     for (const auto &info : executeInfo) {
+        /* Los comandos retirados siguen en la VPU: cuentan en la ocupación,
+         *  pero no como espera de Minor. */
+        sample.retiredCount += info.retiredVpuCommands.size();
+        sample.inVpuCount += info.retiredVpuCommands.size();
         for (size_t i = 0;
              i < info.vpuOffloadStates.size() && i < maxActiveVectorOffloads;
              ++i) {
@@ -2530,8 +2891,11 @@ Execute::evaluate()
                 ThreadID thread_id = head_inst.inst->id.threadId;
                 const auto &states = executeInfo[thread_id].vpuOffloadStates;
                 assert(!states.empty());
+                /* También puede retirarse ya si su clase lo permite antes
+                 *  del completed (fase 3.5). */
                 if (states.front().phase == MinorVectorPhase::Completed ||
-                    states.front().rejected) {
+                    states.front().rejected ||
+                    canRetireVectorBeforeCompletion(states.front())) {
                     head_inst_might_commit = true;
                 } else {
                     for (const auto &st : states) {
@@ -2838,7 +3202,10 @@ Execute::isDrained()
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         if (!inputBuffer[tid].empty() ||
             !executeInfo[tid].inFlightInsts->empty() ||
-            !executeInfo[tid].vpuOffloadStates.empty()) {
+            !executeInfo[tid].vpuOffloadStates.empty() ||
+            /* N7: un comando retirado sigue en la VPU hasta su completed,
+             *  que llega aunque Execute esté drenando. */
+            !executeInfo[tid].retiredVpuCommands.empty()) {
 
             return false;
         }
