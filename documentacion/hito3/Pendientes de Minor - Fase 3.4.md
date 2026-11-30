@@ -1,5 +1,10 @@
 # Pendientes de Minor - Fase 3.4
 
+**Estado (30 de noviembre de 2026).** Las tareas de este documento están
+implementadas en Minor, desactivadas por defecto, según el [plan de
+implementación de Minor][plan-minor]. Su sección 7 recoge las
+comprobaciones y lo que queda pendiente. M6 sigue abierta.
+
 Tareas de MinorCPU que la fase 3.4 necesita para que varias instrucciones
 de memoria vectorial estén en vuelo desde el programa. Por decisión del 23
 de noviembre de 2026, Minor no se modifica en los paquetes de la VPU: su
@@ -60,3 +65,4 @@ Minor si ya retiró la instrucción es la tarea N9 de los
 [pendientes de la 3.5](<Pendientes de Minor - Fase 3.5.md>).
 
 [plan-34]: <../Plan de evolución - Hitos 2 a 5.md#fase-34-varias-instrucciones-de-memoria-en-vuelo>
+[plan-minor]: <Plan de implementación de Minor - Fases 3.4 a 3.7.md>

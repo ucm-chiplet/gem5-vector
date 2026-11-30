@@ -1,5 +1,10 @@
 # Pendientes de Minor - Fase 3.6
 
+**Estado (30 de noviembre de 2026).** Las tareas de este documento están
+implementadas en Minor, desactivadas por defecto, según el [plan de
+implementación de Minor][plan-minor]. Su sección 7 recoge las
+comprobaciones y lo que queda pendiente.
+
 Tareas de MinorCPU que la fase 3.6 necesita para que el chaining y los
 riesgos por rangos con slides se ejecuten desde el programa. Como en la
 3.4 y la 3.5, Minor no se modifica en los paquetes de la VPU: su
@@ -65,3 +70,5 @@ Se proponen, sin crearlas, para acordarlas con el equipo:
 - Un productor aritmético de `vs2` seguido de la slide: `rangeReadStalls`
   mayor que cero y la slide termina antes que sin rangos.
 - WAR y WAW con la slide en cada papel, con resultado contrastado.
+
+[plan-minor]: <Plan de implementación de Minor - Fases 3.4 a 3.7.md>

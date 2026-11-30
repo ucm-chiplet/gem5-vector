@@ -1,5 +1,11 @@
 # Pendientes de Minor - Fase 3.5
 
+**Estado (30 de noviembre de 2026).** Las tareas de este documento están
+implementadas en Minor, desactivadas por defecto, según el [plan de
+implementación de Minor][plan-minor]. Su sección 7 recoge las
+comprobaciones y lo que queda pendiente. N4 espera a la primera
+productora escalar.
+
 Tareas de MinorCPU que la fase 3.5 necesita para que memoria y cálculo
 vectorial se solapen desde el programa y para retirar como CVA6 con Ara.
 Por la decisión del 23 de noviembre de 2026, Minor no se modifica en los
@@ -54,3 +60,4 @@ cubre el caso en que Minor ya hubiera retirado la instrucción que falla.
 
 [plan-35]: <../Plan de evolución - Hitos 2 a 5.md#fase-35-integrar-memoria-chaining-y-faults-precisos>
 [entrega]: <../hito2/Entrega al hito 3 - Contratos y campaña.md>
+[plan-minor]: <Plan de implementación de Minor - Fases 3.4 a 3.7.md>
