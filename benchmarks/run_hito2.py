@@ -50,6 +50,11 @@ Casos (en este orden; --list los muestra):
   dependencies      criterio 2: cadenas productor-consumidor
   widths-retry      criterio 11: widths con retries de memoria forzados
   faults            criterio 8: fault de página a mitad de vle32/vse32
+  masked            4.0-E: aritmética, slides y memoria enmascaradas
+  hazards           4.0-E: WAW con memoria y slides, store-carga
+  scalar-progress   4.0-E: progreso escalar, trabajo escalar fuera
+  scalar-progress-interleaved
+                    4.0-E: progreso escalar, trabajo escalar intercalado
 
 Los resultados quedan en benchmarks/results/hito2-<fecha UTC>/ (ignorado
 por Git): un directorio por caso con los resultados de su run.py, su
@@ -57,11 +62,13 @@ salida en <caso>.log y un summary.md con la tabla de todos los casos.
 Devuelve 0 sólo si todos los casos pasan.
 
 --profile elige los valores por defecto de riscv_vpu.py en offload: ara
-(desde la fase 3.8, como Ara y CVA6, con todos los mecanismos del hito 3)
-o hito2 (los anteriores). --config-arg pasa una opción de riscv_vpu.py a
-todos los casos, en offload, además de las fijas de cada caso; por
-ejemplo, --config-arg=--no-vpu-range-chaining. --results-tag añade una
-etiqueta al nombre del directorio para distinguir esas ejecuciones.
+(como Ara y CVA6, con todos los mecanismos del hito 3 y, desde la fase
+4.0-E, la temporización de la fase 4.0 con la ruta de memoria y las cachés
+de Ara), h3 (los de antes de la fase 4.0) o hito2 (los del hito 2).
+--config-arg pasa una opción de riscv_vpu.py a todos los casos, en
+offload, además de las fijas de cada caso; por ejemplo,
+--config-arg=--no-vpu-range-chaining. --results-tag añade una etiqueta al
+nombre del directorio para distinguir esas ejecuciones.
 
 Uso:
   python3 benchmarks/run_hito2.py                 # todos, uno tras otro
@@ -184,6 +191,31 @@ CASES = (
         "faults/run.py",
         [],
         "Criterio 8: fault de página a mitad de vle32/vse32 y vstart",
+    ),
+    (
+        "masked",
+        "masked/run.py",
+        [],
+        "Fase 4.0-E: aritmética, slides y memoria enmascaradas (tu, mu)",
+    ),
+    (
+        "hazards",
+        "hazards/run.py",
+        [],
+        "Fase 4.0-E: WAW con memoria y slides, vslide1down vd = vs2 y "
+        "solape store-carga",
+    ),
+    (
+        "scalar-progress",
+        "scalar_progress/run.py",
+        ["--variant=consecutive"],
+        "Fase 4.0-E: progreso escalar, trabajo escalar fuera del vectorial",
+    ),
+    (
+        "scalar-progress-interleaved",
+        "scalar_progress/run.py",
+        ["--variant=interleaved"],
+        "Fase 4.0-E: progreso escalar, trabajo escalar intercalado",
     ),
 )
 
@@ -347,10 +379,11 @@ def main():
     )
     parser.add_argument(
         "--profile",
-        choices=("ara", "hito2"),
+        choices=("ara", "h3", "hito2"),
         default="ara",
-        help="riscv_vpu.py default profile in offload: ara (default since "
-        "phase 3.8, as Ara and CVA6) or hito2 (previous defaults)",
+        help="riscv_vpu.py default profile in offload: ara (default, as "
+        "Ara and CVA6 with the phase 4.0 timing), h3 (before phase 4.0) "
+        "or hito2 (hito 2 defaults)",
     )
     parser.add_argument(
         "--results-tag",

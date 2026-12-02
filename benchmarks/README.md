@@ -47,6 +47,9 @@ traps. El resultado queda en
 | `dependencies` | [Cadenas productor--consumidor](dependencies/README.md) | Criterio 2: ningún consumidor lee una palabra antes de que su productor la escriba; sin chaining, tampoco empieza antes de que termine |
 | `widths-retry` | [Anchos y grupos](widths/README.md) con `--mem-bandwidth=200MiB/s` | Criterio 11: el resultado no cambia con la memoria rechazando peticiones; exige `memory.portRetries` > 0 |
 | `faults` | [Fault de página](faults/README.md) | Criterio 8: fault a mitad de `vle32`/`vse32`, con dirección y `vstart` |
+| `masked` | [Instrucciones enmascaradas](masked/README.md) | Fase 4.0-E: `vadd`, `vmacc`, `vslide1up`, `vslide1down`, `vle32` y `vse32` con `v0.t` y `mu`, m1 y m4 |
+| `hazards` | [Riesgos con memoria y slides](hazards/README.md) | Fase 4.0-E: WAW carga, ALU y slide en ambos sentidos, `vslide1down` con vd = vs2, carga tras un store solapado y dos stores solapados |
+| `scalar-progress`, `scalar-progress-interleaved` | [Progreso escalar](scalar_progress/README.md) | Fase 4.0-E: el mismo trabajo con el escalar fuera o entre las instrucciones vectoriales; con retirada al aceptar exige escalares retiradas con la VPU activa |
 
 Cada carga se puede ejecutar también por separado con su `run.py`.
 
