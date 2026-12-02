@@ -94,6 +94,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                       statistics::units::Cycle::get(),
                       "Evaluations with a VRF word access held by word "
                       "availability (phase 3.5-B)"),
+      bursts(&stats, "bursts", statistics::units::Count::get(),
+             "Unit-stride bursts started (phase 4.0-B)"),
+      burstBlocks(&stats, "burstBlocks", statistics::units::Count::get(),
+                  "Blocks that belong to a burst"),
       earlyAddressChecks(&stats, "earlyAddressChecks",
                          statistics::units::Count::get(),
                          "Tasks whose pages passed the early address check "
@@ -487,6 +491,45 @@ AraVLSU::releasePredicates(TaskState &state)
     }
 }
 
+void
+AraVLSU::assignBurst(TaskState &state, VectorMemoryRequest &request,
+                     bool split_element)
+{
+    if (!parameters.burstMaxBytes || split_element) {
+        state.burst.reset();
+        return;
+    }
+    // ¿Cabe entero en la ráfaga en curso? La resta enmascarada trata la
+    // vuelta del espacio de direcciones como fuera de la ráfaga.
+    auto &burst = state.burst;
+    if (burst) {
+        const Addr offset =
+            (request.virtualAddress - burst->start) & addressMask;
+        if (offset < burst->bytes &&
+            burst->bytes - offset >= uint64_t{request.size}) {
+            request.burstId = burst->id;
+            request.burstFirst = false;
+            ++burstBlocks;
+            return;
+        }
+    }
+    // Empieza otra: hasta burstMaxBytes, cortada en la página. El bloque
+    // cabe, porque no cruza página y burstMaxBytes >= maxBlockBytes.
+    panic_if(state.nextBurstId == InvalidBurstId,
+             "VLSU exhausted burst identifiers");
+    const Addr page_bytes = state.limits.boundaries.pageBytes;
+    const uint64_t bytes =
+        std::min<uint64_t>(parameters.burstMaxBytes,
+                           page_bytes - request.virtualAddress % page_bytes);
+    panic_if(bytes < request.size, "VLSU block does not fit its burst");
+    burst = TaskState::Burst{request.virtualAddress, bytes,
+                             state.nextBurstId++};
+    request.burstId = burst->id;
+    request.burstFirst = true;
+    ++bursts;
+    ++burstBlocks;
+}
+
 AraVLSU::PrepareResult
 AraVLSU::prepareBlock(TaskState &state)
 {
@@ -577,6 +620,7 @@ AraVLSU::prepareBlock(TaskState &state)
     request.pc = state.task.pc;
     request.requestorId = state.task.requestorId;
     block.splitElement = plan.splitElement;
+    assignBurst(state, request, plan.splitElement);
 
     // El mapper es la única autoridad de ubicación. Devuelve una entrada por
     // palabra local, en orden creciente de bytes; cada una se convierte en

@@ -173,7 +173,8 @@ VectorEngine::makeConfiguration(const Params &params)
                    params.memory_predicate_entries,
                    params.memory_task_entries, params.memory_load_block_bytes,
                    params.memory_store_block_bytes,
-                   params.memory_early_address_check};
+                   params.memory_early_address_check,
+                   params.memory_burst_max_bytes};
     // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
     // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
     // sus predicados a la vez. Cero se resuelve a ese mínimo.
@@ -187,6 +188,8 @@ VectorEngine::makeConfiguration(const Params &params)
              "memory_predicate_entries must cover the VRF words of one block");
     config.memory = {params.address_bits,
                      params.memory_max_outstanding_packets};
+    config.memory.packetBytes = params.memory_packet_bytes;
+    config.memory.maxOutstandingBursts = params.memory_max_outstanding_bursts;
     // La red se construye siempre; el modelo se elige aquí, una sola vez.
     fatal_if(params.interconnect_model != "crossbar",
              "Only the crossbar interconnect model is implemented");
@@ -292,6 +295,9 @@ VectorEngine::makeConfiguration(const Params &params)
              "Memory profile requires positive blocks, packets and VLSU VRF "
              "inputs");
     config.memory.transactionEntries = config.vlsu.activeBlocks;
+    fatal_if(config.vlsu.burstMaxBytes &&
+                 config.vlsu.burstMaxBytes < config.vlsu.maxBlockBytes,
+             "A VLSU burst must hold at least one block");
     check_extent({config.vlsu.activeBlocks, config.vlsu.maxBlockBytes});
     fatal_if(params.mapping_policy != "word_striped",
              "Only word_striped VRF mapping is implemented");

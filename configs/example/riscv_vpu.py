@@ -596,6 +596,16 @@ if not args.no_offload:
         range_war_release=args.vpu_range_war_release,
     )
     vpu_config = apply_overrides(vpu_config, args.vpu_set)
+    # Fase 4.0-B: una caché clásica no acepta paquetes de varias líneas;
+    # con ella la VPU vuelve a paquetes de una línea.
+    line_bytes = int(system.cache_line_size)
+    if args.coherent_l1d and vpu_config.memory.packet_bytes > line_bytes:
+        print(
+            f"riscv_vpu: memory.packet_bytes="
+            f"{vpu_config.memory.packet_bytes} needs multi-line packets; "
+            f"--coherent-l1d uses {line_bytes}-byte packets"
+        )
+        vpu_config = apply_override(vpu_config, "memory.packet_bytes", "0")
     system.cpu.vectorEngine = VectorEngine.from_configuration(vpu_config)
     if args.ara_wt_l1d:
         system.cpu.vectorEngine.mem_side = system.cpu.dcache.vector_side

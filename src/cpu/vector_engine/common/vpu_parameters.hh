@@ -312,6 +312,9 @@ struct VlsuParameters
     // Fase 4.0-A: comprobar al aceptar la tarea las páginas de un acceso
     // unit-stride y, si ninguna falla, informar enseguida al sequencer.
     bool earlyAddressCheck = false;
+    // Fase 4.0-B: bytes como máximo de una ráfaga (tramo contiguo dentro de
+    // una página que comparte traducción). Cero, sin ráfagas.
+    uint32_t burstMaxBytes = 0;
 };
 
 /**
@@ -326,6 +329,10 @@ struct MemoryBackendParameters
     unsigned addressBits = 64;
     uint32_t maxOutstandingPackets = 1;
     uint32_t transactionEntries = 1;
+    // Fase 4.0-B: tamaño de corte de los paquetes (cero, la línea) y
+    // ráfagas con paquetes en vuelo a la vez (cero, sin límite).
+    uint32_t packetBytes = 0;
+    uint32_t maxOutstandingBursts = 0;
 };
 
 /**

@@ -85,6 +85,16 @@ namespace gem5::vector_engine
  * vuelo, así que un bloque no puede fallar por traducción después de una
  * prueba limpia. Una tarea no termina con su prueba pendiente.
  *
+ * Ráfagas (fase 4.0-B, burstMaxBytes). Los bloques consecutivos de una
+ * tarea se agrupan en ráfagas, como las del addrgen de Ara: una empieza en
+ * un bloque y abarca hasta burstMaxBytes sin pasar de su página; los
+ * bloques siguientes que caben enteros en ella le pertenecen y el primero
+ * que no, empieza otra. Un bloque partido (splitElement) no pertenece a
+ * ninguna. El backend traduce sólo el primer bloque de cada ráfaga y
+ * limita cuántas tienen paquetes en vuelo; los datos siguen viajando y
+ * repartiéndose al VRF bloque a bloque, así que el chaining por palabras
+ * con las cargas no cambia.
+ *
  * Disponibilidad por palabras (fase 3.5-B). Si la tarea llega con
  * checkAvailability, su comando está registrado en WordAvailability y la
  * VLSU ofrece cada acceso al VRF sólo cuando su palabra lo permite: un
@@ -327,6 +337,16 @@ class AraVLSU
         bool probePending = false;
         bool probeClean = false;
         Tick probeSince = 0;
+        // Ráfaga en curso (fase 4.0-B): inicio virtual, bytes que abarca
+        // e identidad. Los bloques que caben enteros en ella le pertenecen.
+        struct Burst
+        {
+            Addr start = 0;
+            uint64_t bytes = 0;
+            BurstId id = InvalidBurstId;
+        };
+        std::optional<Burst> burst;
+        BurstId nextBurstId = 0;
     };
 
     ModuleStats stats;
@@ -359,6 +379,8 @@ class AraVLSU
     statistics::Scalar cancelledTasks;
     statistics::Scalar peakTasks;
     statistics::Scalar rangeWaitCycles;
+    statistics::Scalar bursts;
+    statistics::Scalar burstBlocks;
     statistics::Scalar earlyAddressChecks;
     statistics::Scalar earlyAddressCheckFallbacks;
     statistics::Scalar earlyAddressCheckTicks;
@@ -394,6 +416,9 @@ class AraVLSU
     // Tarea que forma bloques: la más antigua con elementos por planificar.
     std::optional<std::size_t> planner() const;
     PrepareResult prepareBlock(TaskState &state);
+    // Asigna el bloque a la ráfaga en curso o empieza una (fase 4.0-B).
+    void assignBurst(TaskState &state, VectorMemoryRequest &request,
+                     bool split_element);
     bool predicatesCover(const TaskState &state, uint32_t first_byte,
                          uint32_t end_byte) const;
     bool elementActive(const TaskState &state, uint32_t element) const;

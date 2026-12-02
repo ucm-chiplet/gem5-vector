@@ -25,8 +25,9 @@ struct MemoryBlockLimits
 
 /**
  * Siguiente bloque de un recorrido unit-stride. splitElement indica un
- * bloque de un elemento que cruza una línea, una página o el final del
- * espacio de direcciones; el backend lo transporta en varios fragmentos.
+ * bloque de un elemento que cruza el corte de paquete (la línea, o varias
+ * líneas con la fase 4.0-B), una página o el final del espacio de
+ * direcciones; el backend lo transporta en varios fragmentos.
  */
 struct MemoryBlock
 {
@@ -43,7 +44,8 @@ struct MemoryBlock
  * de dirección del objetivo; vstart sólo determina el primer índice, no
  * desplaza la base. El bloque contiene elementos completos y su tamaño es
  * el menor de: bytes restantes hasta end_element, maxBlockBytes y bytes
- * hasta fin de línea, de página o del espacio de direcciones. Nunca lee
+ * hasta el fin del paquete (packetBytes), de página o del espacio de
+ * direcciones. Nunca lee
  * elementos anteriores a next_element ni posteriores a end_element.
  *
  * Precondiciones (error interno si no se cumplen): next_element <

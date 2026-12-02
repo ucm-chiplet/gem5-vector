@@ -32,11 +32,13 @@ planMemoryBlock(Addr base, uint32_t element_bytes, uint32_t next_element,
     // mínimo, así que el tamaño resultante cabe en 32 bits.
     const uint64_t remaining_bytes =
         uint64_t{end_element - next_element} * element_bytes;
-    const Addr line_bytes = limits.boundaries.lineBytes;
+    // El corte es el del paquete físico: la línea o, con paquetes de varias
+    // líneas (fase 4.0-B), un múltiplo suyo dentro de la página.
+    const Addr packet_bytes = limits.boundaries.packetBytes;
     const Addr page_bytes = limits.boundaries.pageBytes;
     uint64_t block_bytes =
         std::min<uint64_t>({remaining_bytes, limits.maxBlockBytes,
-                            line_bytes - address % line_bytes,
+                            packet_bytes - address % packet_bytes,
                             page_bytes - address % page_bytes});
 
     // Bytes hasta el final del espacio de direcciones: addressMask - address

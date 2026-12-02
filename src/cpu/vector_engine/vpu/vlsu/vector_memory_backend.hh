@@ -93,10 +93,26 @@ namespace gem5::vector_engine
  * proporciona la función que construye los faults de acceso del objetivo.
  * Los faults de traducción proceden directamente de la MMU del contexto.
  *
- * Un bloque de varios elementos cabe en una línea y una página: se traduce
- * una vez y viaja en un paquete. Un bloque de un elemento puede cruzar esas
- * fronteras; en RISC-V SE la MMU admite el acceso desalineado y el backend
- * lo divide en fragmentos, traducidos todos antes del primer envío.
+ * Un bloque de varios elementos cabe en un paquete (la línea, o
+ * packetBytes) y una página: se traduce una vez y viaja en un paquete. Un
+ * bloque de un elemento puede cruzar esas fronteras; en RISC-V SE la MMU
+ * admite el acceso desalineado y el backend lo divide en fragmentos,
+ * traducidos todos antes del primer envío.
+ *
+ * Ráfagas (fase 4.0-B). Los bloques de una ráfaga (burstId) están en la
+ * misma página. El primero (burstFirst) se traduce con la MMU; los demás
+ * reciben su dirección física sumando su desplazamiento virtual, en orden
+ * y sin consumir la traducción del evento. Si el primero falla, los demás
+ * son más jóvenes y se cancelan como cualquier transacción posterior a un
+ * fault. Como mucho maxOutstandingBursts ráfagas tienen paquetes enviados
+ * y sin terminar; un paquete de una ráfaga nueva espera, los de una ya
+ * activa no. La VLSU planifica una tarea cada vez, así que sólo la última
+ * ráfaga recibida puede recibir bloques nuevos; las anteriores se olvidan
+ * en cuanto no queda ninguna transacción suya. Los bloques de un store
+ * reúnen sus datos del VRF en paralelo y uno posterior puede llegar antes
+ * que el primero de su ráfaga: entonces no se conoce su ráfaga y se
+ * traduce con la MMU (burstFallbackTranslations), como sin ráfagas.
+ *
  *
  * El propietario debe ordenar el offload respecto a la memoria escalar y
  * mantener vivos contexto, MMU y backend hasta isIdle(). Drain no cancela
@@ -262,6 +278,16 @@ class VectorMemoryBackend
                     ThreadContext *context, BaseMMU::Mode mode) override;
     };
 
+    // Traducción de una ráfaga (fase 4.0-B), compartida por sus bloques.
+    struct BurstTranslation
+    {
+        TaskKey taskKey;
+        BurstId burstId = InvalidBurstId;
+        Addr virtualBase = 0;
+        Addr physicalBase = 0;
+        bool translated = false;
+    };
+
     // Viaja en el paquete para recuperar transacción y fragmento al volver.
     // No apunta a una instrucción de CPU ni crea otro requestId lógico.
     struct ReturnState : public Packet::SenderState
@@ -293,6 +319,10 @@ class VectorMemoryBackend
     statistics::Scalar peakTransactions;
     statistics::Scalar orderWaits;
     statistics::Scalar orderWaitTicks;
+    statistics::Scalar sharedTranslations;
+    statistics::Scalar burstFallbackTranslations;
+    statistics::Scalar burstLimitWaits;
+    statistics::Scalar peakBurstsInFlight;
     statistics::Scalar probeRequests;
     statistics::Scalar probeTranslations;
     statistics::Scalar probeFaults;
@@ -307,6 +337,8 @@ class VectorMemoryBackend
     MemoryPort port;
     // En orden de aceptación, que es el orden de programa de los bloques.
     std::deque<std::unique_ptr<TransactionState>> transactions;
+    // Ráfagas recibidas aún necesarias, la última al final (fase 4.0-B).
+    std::deque<BurstTranslation> bursts;
     // Comprobaciones anticipadas, en orden de llegada (fase 4.0-A).
     std::deque<std::unique_ptr<ProbeState>> probes;
     // Paquetes enviados sin respuesta, entre todas las transacciones.
@@ -324,7 +356,20 @@ class VectorMemoryBackend
     void makeFragments(TransactionState &transaction);
     static BaseMMU::Mode translationMode(const TransactionState &transaction);
     // Transacción con un fragmento por traducir, si el orden lo permite.
+    // No devuelve un bloque que reutiliza la traducción de su ráfaga.
     TransactionState *nextToTranslate() const;
+    // Fase 4.0-B: ráfaga de la transacción, si se conoce.
+    BurstTranslation *burstOf(const TransactionState &transaction);
+    const BurstTranslation *
+    burstOf(const TransactionState &transaction) const;
+    // Bloque no primero de una ráfaga conocida: no pasa por la MMU.
+    bool sharesTranslation(const TransactionState &transaction) const;
+    // Traduce en orden, sin MMU, los bloques cuya ráfaga ya está traducida.
+    void applySharedTranslations();
+    // Ráfagas con paquetes enviados y sin terminar.
+    std::size_t activeBursts() const;
+    bool burstActive(const TransactionState &transaction) const;
+    void forgetBursts();
     // Transacción cuyo siguiente fragmento puede enviarse, en orden.
     TransactionState *nextToSend() const;
     // Siguiente fragmento de la transacción, traducido y sin paquete en

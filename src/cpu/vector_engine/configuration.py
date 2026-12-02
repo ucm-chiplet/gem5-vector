@@ -216,6 +216,11 @@ class VlsuConfiguration:
     temporización). early_address_check (fase 4.0-A) comprueba las páginas
     de un acceso unit-stride al aceptarlo y, si ninguna falla, da sus
     direcciones por comprobadas sin esperar a traducir cada bloque.
+    burst_max_bytes (fase 4.0-B) agrupa los bloques consecutivos de una
+    tarea en ráfagas de hasta ese tamaño dentro de una página, como el
+    addrgen de Ara (256 beats del ancho del puerto, cortadas en 4 KiB):
+    sólo el primer bloque se traduce con la MMU. Cero, sin ráfagas; si no
+    es cero, debe ser al menos max_block_bytes.
     """
 
     max_block_bytes: int = 64
@@ -226,6 +231,7 @@ class VlsuConfiguration:
     load_block_bytes: int = 0
     store_block_bytes: int = 0
     early_address_check: bool = False
+    burst_max_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -234,11 +240,19 @@ class MemoryBackendConfiguration:
 
     max_outstanding_packets son paquetes enviados a memoria sin respuesta,
     entre todos los bloques en vuelo (fase 3.4-A). El backend acepta tantos
-    bloques lógicos como vlsu.active_blocks.
+    bloques lógicos como vlsu.active_blocks. packet_bytes (fase 4.0-B) es
+    el corte de los paquetes: cero usa la línea; un múltiplo de la línea
+    hasta la página sólo vale si el camino de memoria de la VPU acepta
+    paquetes de varias líneas (no con una caché clásica).
+    max_outstanding_bursts limita las ráfagas (vlsu.burst_max_bytes) con
+    paquetes en vuelo; cero, sin límite. Por defecto 4, como MaxMstTrans
+    en ara_soc.
     """
 
     address_bits: int = 64
     max_outstanding_packets: int = 4
+    packet_bytes: int = 0
+    max_outstanding_bursts: int = 4
 
 
 @dataclass(frozen=True)
@@ -425,6 +439,9 @@ class VpuConfiguration:
             "memory_load_block_bytes": self.vlsu.load_block_bytes,
             "memory_store_block_bytes": self.vlsu.store_block_bytes,
             "memory_early_address_check": self.vlsu.early_address_check,
+            "memory_burst_max_bytes": self.vlsu.burst_max_bytes,
+            "memory_packet_bytes": self.memory.packet_bytes,
+            "memory_max_outstanding_bursts": self.memory.max_outstanding_bursts,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
             "memory_predicate_entries": self.vlsu.predicate_entries,

@@ -136,6 +136,21 @@ VectorMemoryBackend::VectorMemoryBackend(
       orderWaitTicks(&stats, "orderWaitTicks", statistics::units::Tick::get(),
                      "Ticks fragments waited for older overlapping "
                      "accesses, from the first evaluation that held them"),
+      sharedTranslations(&stats, "sharedTranslations",
+                         statistics::units::Count::get(),
+                         "Blocks that reused the translation of their burst "
+                         "(phase 4.0-B)"),
+      burstFallbackTranslations(&stats, "burstFallbackTranslations",
+                                statistics::units::Count::get(),
+                                "Burst blocks translated with the MMU "
+                                "because their burst was unknown"),
+      burstLimitWaits(&stats, "burstLimitWaits",
+                      statistics::units::Count::get(),
+                      "Evaluations whose next packet of a new burst waited "
+                      "for maxOutstandingBursts"),
+      peakBurstsInFlight(&stats, "peakBurstsInFlight",
+                         statistics::units::Count::get(),
+                         "Most bursts with packets in flight at once"),
       probeRequests(&stats, "probeRequests", statistics::units::Count::get(),
                     "Early address checks of whole tasks (phase 4.0-A)"),
       probeTranslations(&stats, "probeTranslations",
@@ -179,10 +194,13 @@ VectorMemoryBackend::~VectorMemoryBackend()
 MemoryBoundaries
 VectorMemoryBackend::contextBoundaries(ThreadContext &context) const
 {
-    const MemoryBoundaries result{context.getSystemPtr()->cacheLineSize(),
-                                  context.getProcessPtr()->pTable->pageSize()};
+    const Addr line = context.getSystemPtr()->cacheLineSize();
+    const MemoryBoundaries result{
+        line, context.getProcessPtr()->pTable->pageSize(),
+        parameters.packetBytes ? Addr{parameters.packetBytes} : line};
     fatal_if(!result.valid(),
-             "Vector memory requires power-of-two cache line and page sizes");
+             "Vector memory requires power-of-two cache line and page sizes "
+             "and a power-of-two packet size between the line and the page");
     return result;
 }
 
@@ -265,6 +283,15 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
                             ? request.storeData
                             : ByteBuffer(request.size, 0);
     makeFragments(*transaction);
+    if (request.burstId != InvalidBurstId) {
+        // Un bloque de ráfaga cabe en un paquete y una página.
+        panic_if(transaction->fragments.size() != 1,
+                 "A vector burst block needs more than one packet");
+        if (request.burstFirst) {
+            bursts.push_back({request.taskKey, request.burstId,
+                              request.virtualAddress, 0, false});
+        }
+    }
     transactions.push_back(std::move(transaction));
     if (transactions.size() > peakTransactions.value()) {
         peakTransactions = transactions.size();
@@ -308,7 +335,7 @@ VectorMemoryBackend::makeFragments(TransactionState &transaction)
 {
     const auto &logical = transaction.request;
     const auto limits = contextBoundaries(*transaction.context);
-    const Addr line_bytes = limits.lineBytes;
+    const Addr packet_bytes = limits.packetBytes;
     const Addr page_bytes = limits.pageBytes;
 
     // Crear todos los fragmentos antes de publicar callbacks a la MMU.
@@ -318,9 +345,10 @@ VectorMemoryBackend::makeFragments(TransactionState &transaction)
     while (offset < logical.size) {
         const Addr address = (logical.virtualAddress + offset) & addressMask;
         // Cortar por la frontera más cercana permite traducir cada página
-        // por separado y evita que un paquete atraviese una línea de caché.
+        // por separado y evita que un paquete atraviese su corte: la línea
+        // o, con paquetes de varias líneas (fase 4.0-B), packetBytes.
         const Addr size = std::min({Addr{logical.size - offset},
-                                    line_bytes - address % line_bytes,
+                                    packet_bytes - address % packet_bytes,
                                     page_bytes - address % page_bytes});
         auto request = std::make_shared<Request>(
             address, size, Request::Flags(0), logical.requestorId, logical.pc,
@@ -340,13 +368,14 @@ VectorMemoryBackend::makeFragments(TransactionState &transaction)
         ++fragmentsCreated;
         offset += size;
     }
-    // La VLSU sólo agrupa elementos que caben en una línea y una página. Si
+    // La VLSU sólo agrupa elementos que caben en un paquete y una página. Si
     // un bloque de varios elementos necesitara dividirse, un fallo en su
     // segundo fragmento dejaría escritos elementos del primero sin poder
     // asociarlos a firstElement: es un error del generador de bloques.
     panic_if(logical.elements.elementCount > 1 &&
                  transaction.fragments.size() != 1,
-             "A multi-element vector block crosses a line or page boundary");
+             "A multi-element vector block crosses a packet or page "
+             "boundary");
     if (transaction.fragments.size() > 1) {
         ++fragmentedRequests;
     }
@@ -373,10 +402,126 @@ VectorMemoryBackend::nextToTranslate() const
             return nullptr;
         }
         if (transaction->nextTranslation < transaction->fragments.size()) {
-            return transaction.get();
+            // Reutiliza la traducción de su ráfaga: applySharedTranslations
+            // la completa cuando el primer bloque esté traducido.
+            return sharesTranslation(*transaction) ? nullptr
+                                                   : transaction.get();
         }
     }
     return nullptr;
+}
+
+VectorMemoryBackend::BurstTranslation *
+VectorMemoryBackend::burstOf(const TransactionState &transaction)
+{
+    return const_cast<BurstTranslation *>(
+        std::as_const(*this).burstOf(transaction));
+}
+
+const VectorMemoryBackend::BurstTranslation *
+VectorMemoryBackend::burstOf(const TransactionState &transaction) const
+{
+    const auto &request = transaction.request;
+    if (request.burstId == InvalidBurstId) {
+        return nullptr;
+    }
+    for (const auto &burst : bursts) {
+        if (burst.taskKey == request.taskKey &&
+            burst.burstId == request.burstId) {
+            return &burst;
+        }
+    }
+    return nullptr;
+}
+
+bool
+VectorMemoryBackend::sharesTranslation(
+    const TransactionState &transaction) const
+{
+    return !transaction.request.burstFirst && burstOf(transaction);
+}
+
+void
+VectorMemoryBackend::applySharedTranslations()
+{
+    // Mismo orden que nextToTranslate, pero sin MMU: varios bloques pueden
+    // quedar traducidos en el mismo evento. Se detiene en el primer bloque
+    // que necesita la MMU o cuya ráfaga aún no está traducida.
+    for (const auto &transaction : transactions) {
+        if (transaction->fault || transaction->cancelled ||
+            transaction->pendingTranslations) {
+            return;
+        }
+        if (transaction->nextTranslation == transaction->fragments.size()) {
+            continue;
+        }
+        // Un bloque de una ráfaga desconocida lo traduce la MMU
+        // (startTranslation lo cuenta en burstFallbackTranslations).
+        const auto *burst = burstOf(*transaction);
+        if (!sharesTranslation(*transaction) || !burst->translated) {
+            return;
+        }
+        auto &fragment = *transaction->fragments.front();
+        const Addr offset =
+            (transaction->request.virtualAddress - burst->virtualBase) &
+            addressMask;
+        fragment.request->setPaddr(burst->physicalBase + offset);
+        fragment.phase = Phase::Ready;
+        transaction->nextTranslation = transaction->fragments.size();
+        ++sharedTranslations;
+        notifyTranslated(transaction->request.taskKey,
+                         transaction->request.requestId);
+    }
+}
+
+bool
+VectorMemoryBackend::burstActive(const TransactionState &transaction) const
+{
+    const auto &request = transaction.request;
+    return std::any_of(
+        transactions.begin(), transactions.end(), [&](const auto &other) {
+            return other->request.burstId == request.burstId &&
+                   other->request.taskKey == request.taskKey &&
+                   other->sentAny && !finished(*other);
+        });
+}
+
+std::size_t
+VectorMemoryBackend::activeBursts() const
+{
+    std::size_t count = 0;
+    for (auto it = transactions.begin(); it != transactions.end(); ++it) {
+        const auto &request = (*it)->request;
+        if (request.burstId == InvalidBurstId || !(*it)->sentAny ||
+            finished(**it)) {
+            continue;
+        }
+        // Contar cada ráfaga una vez: en su primera transacción activa.
+        const bool counted = std::any_of(
+            transactions.begin(), it, [&](const auto &other) {
+                return other->request.burstId == request.burstId &&
+                       other->request.taskKey == request.taskKey &&
+                       other->sentAny && !finished(*other);
+            });
+        count += !counted;
+    }
+    return count;
+}
+
+void
+VectorMemoryBackend::forgetBursts()
+{
+    // La última puede recibir bloques nuevos; las demás sólo hacen falta
+    // mientras alguna transacción suya siga aquí.
+    for (auto it = bursts.begin(); it != bursts.end();) {
+        const bool last = std::next(it) == bursts.end();
+        const bool used = std::any_of(
+            transactions.begin(), transactions.end(), [&](const auto &t) {
+                return t->request.burstId == it->burstId &&
+                       t->request.taskKey == it->taskKey;
+            });
+        it = last || used ? std::next(it) : bursts.erase(it);
+    }
 }
 
 VectorMemoryBackend::TransactionState *
@@ -417,6 +562,14 @@ VectorMemoryBackend::nextToSend() const
         }
         const auto *fragment = sendable(*transaction);
         if (fragment && !overlapsOlder(*transaction, *fragment)) {
+            // Fase 4.0-B: una ráfaga nueva espera si ya hay
+            // maxOutstandingBursts con paquetes en vuelo.
+            if (parameters.maxOutstandingBursts &&
+                transaction->request.burstId != InvalidBurstId &&
+                !burstActive(*transaction) &&
+                activeBursts() >= parameters.maxOutstandingBursts) {
+                continue;
+            }
             return transaction.get();
         }
     }
@@ -530,6 +683,20 @@ VectorMemoryBackend::hasReadyWork() const
             return true;
         }
     }
+    // Un bloque cuya ráfaga ya está traducida avanza sin MMU.
+    for (const auto &transaction : transactions) {
+        if (transaction->fault || transaction->cancelled ||
+            transaction->pendingTranslations) {
+            break;
+        }
+        if (transaction->nextTranslation < transaction->fragments.size()) {
+            const auto *burst = burstOf(*transaction);
+            if (sharesTranslation(*transaction) && burst->translated) {
+                return true;
+            }
+            break;
+        }
+    }
     return nextProbe() || nextToTranslate() || nextToSend();
 }
 
@@ -549,6 +716,8 @@ VectorMemoryBackend::evaluate()
     // el mismo evento, aunque la MMU responda al instante: con una sola
     // transacción se conserva el recorrido del hito 2.
     respondFinished();
+    forgetBursts();
+    applySharedTranslations();
     // Las pruebas terminadas ya avisaron; su llamada a la MMU ha retornado.
     probes.erase(std::remove_if(probes.begin(), probes.end(),
                                 [](const auto &probe) {
@@ -566,6 +735,9 @@ VectorMemoryBackend::evaluate()
     auto *sender = nextToSend();
     if (sender && sender != translated) {
         sendFragment(*sender, *sender->fragments[sender->nextFragment]);
+    } else if (!sender && parameters.maxOutstandingBursts &&
+               activeBursts() >= parameters.maxOutstandingBursts) {
+        ++burstLimitWaits;
     }
     recordOrderWaits();
     wakeup();
@@ -580,6 +752,10 @@ VectorMemoryBackend::startTranslation(TransactionState &transaction)
     auto &fragment = *transaction.fragments[transaction.nextTranslation];
     panic_if(fragment.phase != Phase::PendingTranslation,
              "Vector memory fragment translated more than once");
+    if (transaction.request.burstId != InvalidBurstId &&
+        !transaction.request.burstFirst) {
+        ++burstFallbackTranslations;
+    }
     // La traducción puede terminar dentro de translateTiming: registrar
     // fase y contador antes de llamar, sin sobrescribirlos al retornar.
     fragment.phase = Phase::Translating;
@@ -691,11 +867,20 @@ VectorMemoryBackend::finishTranslation(FragmentState &fragment,
     } else {
         panic_if(!request->hasPaddr() || request->isLocalAccess(),
                  "SE vector translation must produce a memory address");
-        const Addr line_bytes = context->getSystemPtr()->cacheLineSize();
+        const Addr packet_bytes = contextBoundaries(*context).packetBytes;
         panic_if(request->getSize() >
-                     line_bytes - request->getPaddr() % line_bytes,
-                 "Translated vector fragment crosses a physical cache line");
+                     packet_bytes - request->getPaddr() % packet_bytes,
+                 "Translated vector fragment crosses a physical packet "
+                 "boundary");
         fragment.phase = Phase::Ready;
+        // Primer bloque de una ráfaga (fase 4.0-B): los demás reutilizan
+        // su traducción, que empieza en su dirección virtual.
+        if (transaction.request.burstFirst) {
+            if (auto *burst = burstOf(transaction)) {
+                burst->physicalBase = request->getPaddr();
+                burst->translated = true;
+            }
+        }
         // Último fragmento traducido sin fault (los anteriores también lo
         // están, porque un fault detiene la traducción): el bloque ya no
         // puede fallar por traducción (fase 3.5-A).
@@ -758,6 +943,12 @@ VectorMemoryBackend::sendFragment(TransactionState &transaction,
         transaction.sentAny = true;
         if (packetsInFlight > peakPacketsInFlight.value()) {
             peakPacketsInFlight = packetsInFlight;
+        }
+        if (transaction.request.burstId != InvalidBurstId) {
+            const auto active = activeBursts();
+            if (active > peakBurstsInFlight.value()) {
+                peakBurstsInFlight = active;
+            }
         }
         if (fragment.phase == Phase::Sending) {
             fragment.phase = Phase::WaitResponse;

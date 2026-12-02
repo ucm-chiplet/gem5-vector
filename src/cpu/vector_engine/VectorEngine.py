@@ -206,6 +206,21 @@ class VectorEngine(ClockedObject):
     memory_store_block_bytes = Param.UInt32(
         0, "Optional smaller unit-stride store block (zero uses common limit)"
     )
+    memory_burst_max_bytes = Param.UInt32(
+        0,
+        "Bytes of a unit-stride burst sharing one translation within a page "
+        "(phase 4.0-B); zero disables bursts",
+    )
+    memory_packet_bytes = Param.UInt32(
+        0,
+        "Physical packet boundary, a power-of-two multiple of the cache line "
+        "up to the page (phase 4.0-B); zero uses the cache line",
+    )
+    memory_max_outstanding_bursts = Param.UInt32(
+        4,
+        "Bursts with packets in flight at once (phase 4.0-B); zero means "
+        "no limit",
+    )
     memory_early_address_check = Param.Bool(
         False,
         "Check the pages of a unit-stride access when the VLSU accepts it "

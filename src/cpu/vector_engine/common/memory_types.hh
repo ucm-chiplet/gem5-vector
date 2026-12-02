@@ -31,14 +31,24 @@ struct MemoryBoundaries
 {
     Addr lineBytes = 0;
     Addr pageBytes = 0;
+    // Fase 4.0-B: un paquete físico no cruza un múltiplo de packetBytes.
+    // Es la línea, o un múltiplo suyo hasta la página si el camino de
+    // memoria acepta paquetes de varias líneas.
+    Addr packetBytes = 0;
 
     bool
     valid() const
     {
         return lineBytes && !(lineBytes & (lineBytes - 1)) && pageBytes &&
-               !(pageBytes & (pageBytes - 1));
+               !(pageBytes & (pageBytes - 1)) && packetBytes &&
+               !(packetBytes & (packetBytes - 1)) &&
+               packetBytes >= lineBytes && packetBytes <= pageBytes;
     }
 };
+
+// Fase 4.0-B: identidad de una ráfaga dentro de su tarea.
+using BurstId = uint32_t;
+inline constexpr BurstId InvalidBurstId = std::numeric_limits<BurstId>::max();
 
 /**
  * Bloque de elementos consecutivos de una carga o store unit-stride.
@@ -79,6 +89,11 @@ struct VectorMemoryRequest
     // Metadatos originales de CPU; contextId viaja dentro de taskKey.
     Addr pc = 0;
     RequestorID requestorId = Request::invldRequestorId;
+    // Fase 4.0-B: ráfaga del bloque, o InvalidBurstId si no pertenece a
+    // ninguna. El primer bloque de la ráfaga se traduce con la MMU; los
+    // demás están en la misma página y reutilizan su traducción.
+    BurstId burstId = InvalidBurstId;
+    bool burstFirst = false;
 
     /**
      * Comprueba que el número de elementos coincide con los bytes pedidos
