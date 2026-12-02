@@ -20,7 +20,8 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  MemorySender send_memory, BoundaryQuery query_boundaries,
                  VrfWakeup wake_vrf, CompletionSender send_completion,
                  AddressCheckSender send_address_check,
-                 ProbeSender send_probe, AvailabilityDirectory &availability,
+                 ProbeSender send_probe, StoreDataSender send_store_data,
+                 AvailabilityDirectory &availability,
                  const LanePlacement &placement)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
@@ -50,6 +51,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                      "Logical block requests accepted by memory backend"),
       memoryRetries(&stats, "memoryRetries", statistics::units::Count::get(),
                     "Logical block attempts rejected by backend"),
+      earlyStoreRequests(&stats, "earlyStoreRequests",
+                         statistics::units::Count::get(),
+                         "Store blocks sent with their first beat, before "
+                         "their whole data (phase 4.0-D2)"),
       memoryTicks(&stats, "memoryTicks", statistics::units::Tick::get(),
                   "Ticks from ready block to terminal memory response"),
       vrfReadsGranted(&stats, "vrfReadsGranted",
@@ -123,6 +128,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       sendCompletion(std::move(send_completion)),
       sendAddressCheck(std::move(send_address_check)),
       sendProbe(std::move(send_probe)),
+      sendStoreData(std::move(send_store_data)),
       availability(availability),
       placement(placement),
       predicateInput(*this),
@@ -144,7 +150,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
     fatal_if(!sendMemory || !queryBoundaries || !wakeVrf || !sendCompletion ||
-                 !sendAddressCheck || !sendProbe,
+                 !sendAddressCheck || !sendProbe || !sendStoreData,
              "VLSU requires memory, boundary, VRF, completion, address "
              "check and probe endpoints");
 
@@ -970,7 +976,7 @@ AraVLSU::hasReadyWork() const
             }
             // Un acceso retenido por la disponibilidad se reevalúa cada
             // ciclo hasta que su palabra queda libre (fase 3.5-B).
-            if (hasHeldAccesses(block)) {
+            if (hasHeldAccesses(block) || earlySendReady(block)) {
                 return true;
             }
         }
@@ -1032,6 +1038,12 @@ AraVLSU::stepBlock(const TaskState &state, BlockState &block)
             if (hasHeldAccesses(block)) {
                 offerAccesses(state, block);
             }
+            // Fase 4.0-D2: enviar el store con su primer beat. Tras un
+            // Retry, los bloques posteriores esperan, como en SendMemory.
+            if (earlySendReady(block)) {
+                sendEarly(block);
+                return block.earlySent;
+            }
             return true;
         default:
             return true;
@@ -1063,7 +1075,9 @@ AraVLSU::evaluate()
                 it = state.blocks.erase(it);
                 continue;
             }
-            if (block.phase != Phase::SendMemory || send_allowed) {
+            const bool sends =
+                block.phase == Phase::SendMemory || earlySendReady(block);
+            if (!sends || send_allowed) {
                 send_allowed = stepBlock(state, block) && send_allowed;
             }
             ++it;
@@ -1150,8 +1164,12 @@ AraVLSU::recvTranslated(const TaskKey &task, RequestId request_id)
                                   return block.request.requestId == request_id;
                               });
     // El backend sólo avisa de un bloque aceptado, antes de su respuesta.
+    // Un store adelantado (fase 4.0-D2) puede traducirse mientras reúne.
     panic_if(found == state->blocks.end() ||
-                 found->phase != Phase::WaitMemory || found->translated,
+                 (found->phase != Phase::WaitMemory &&
+                  !(found->earlySent &&
+                    found->phase == Phase::GatherReads)) ||
+                 found->translated,
              "Translation notice with wrong identity or phase");
     found->translated = true;
     wakeup();
@@ -1178,8 +1196,17 @@ AraVLSU::recvVrfReadResponse(const ReadResponse &response)
         vrfGatherTicks += curTick() - block.phaseStart;
         block.phaseStart = curTick();
         // Buffer completo: el bloque puede enviarse a memoria, salvo que
-        // un fault anterior lo haya cancelado mientras reunía datos.
-        block.phase = block.cancelled ? Phase::Discard : Phase::SendMemory;
+        // un fault anterior lo haya cancelado mientras reunía datos. Un
+        // store ya enviado (fase 4.0-D2) entrega su dato y espera memoria.
+        if (block.earlySent) {
+            supplyEarlyData(block);
+        } else {
+            block.phase =
+                block.cancelled ? Phase::Discard : Phase::SendMemory;
+        }
+        wakeup();
+    } else if (parameters.storeBeatBytes) {
+        // El primer beat puede estar ya completo.
         wakeup();
     }
 }
@@ -1373,9 +1400,55 @@ AraVLSU::cancelBlock(BlockState &block)
             }
         }
         if (!block.pendingAccesses) {
-            block.phase = Phase::Discard;
+            if (block.earlySent) {
+                supplyEarlyData(block);
+            } else {
+                block.phase = Phase::Discard;
+            }
         }
     }
+}
+
+bool
+AraVLSU::earlySendReady(const BlockState &block) const
+{
+    if (!parameters.storeBeatBytes || block.earlySent || block.cancelled ||
+        block.phase != Phase::GatherReads ||
+        block.request.direction != MemoryDirection::Store) {
+        return false;
+    }
+    // Todas las palabras con bytes del primer beat, en orden de dirección,
+    // ya están reunidas.
+    const uint32_t beat =
+        std::min(parameters.storeBeatBytes, block.request.size);
+    return std::all_of(block.accesses.begin(), block.accesses.end(),
+                       [&](const BlockVrfAccess &access) {
+                           return access.bufferOffset >= beat ||
+                                  access.phase == AccessPhase::Done;
+                       });
+}
+
+void
+AraVLSU::sendEarly(BlockState &block)
+{
+    auto request = block.request;
+    request.storeData.clear();
+    request.deferredData = true;
+    if (sendMemory(request) == TransferResult::Accepted) {
+        block.earlySent = true;
+        ++memoryRequests;
+        ++earlyStoreRequests;
+    } else {
+        ++memoryRetries;
+    }
+}
+
+void
+AraVLSU::supplyEarlyData(BlockState &block)
+{
+    block.phase = Phase::WaitMemory;
+    sendStoreData(block.request.taskKey, block.request.requestId,
+                  block.request.storeData);
 }
 
 void

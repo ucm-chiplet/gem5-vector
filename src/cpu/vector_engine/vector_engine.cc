@@ -174,7 +174,8 @@ VectorEngine::makeConfiguration(const Params &params)
                    params.memory_task_entries, params.memory_load_block_bytes,
                    params.memory_store_block_bytes,
                    params.memory_early_address_check,
-                   params.memory_burst_max_bytes};
+                   params.memory_burst_max_bytes,
+                   params.memory_store_beat_bytes};
     // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
     // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
     // sus predicados a la vez. Cero se resuelve a ese mínimo.
@@ -191,6 +192,7 @@ VectorEngine::makeConfiguration(const Params &params)
     config.memory.packetBytes = params.memory_packet_bytes;
     config.memory.maxOutstandingBursts = params.memory_max_outstanding_bursts;
     config.memory.beatTiming = params.memory_beat_timing;
+    config.memory.storeBeatBytes = config.vlsu.storeBeatBytes;
     // La red se construye siempre; el modelo se elige aquí, una sola vez.
     fatal_if(params.interconnect_model != "crossbar",
              "Only the crossbar interconnect model is implemented");
@@ -511,6 +513,11 @@ VectorEngine::VectorEngine(const Params &params)
         // Comprobación anticipada de las páginas de una tarea (4.0-A).
         [this](const AddressProbe &probe) {
             memoryBackend->acceptProbe(probe);
+        },
+        // Dato de un store enviado con su primer beat (4.0-D2).
+        [this](const TaskKey &task, RequestId request_id,
+               const ByteBuffer &data) {
+            memoryBackend->supplyStoreData(task, request_id, data);
         },
         // Disponibilidad por palabras de cargas y stores (3.5-B).
         availability,

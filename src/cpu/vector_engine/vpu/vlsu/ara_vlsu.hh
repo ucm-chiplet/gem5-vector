@@ -90,6 +90,13 @@ namespace gem5::vector_engine
  * como un acceso retenido por disponibilidad, hasta que han llegado sus
  * bytes; así el chaining con la carga sigue al beat y no al paquete.
  *
+ * Stores por beats (fase 4.0-D2, storeBeatBytes). Un bloque de store se
+ * envía al backend, sin dato (deferredData), en cuanto tiene reunidos los
+ * bytes de su primer beat, y sigue reuniendo; al completarse entrega el
+ * dato (sendStoreData) y pasa a esperar memoria. Si se cancela mientras
+ * reúne, también entrega lo reunido: el backend no lo escribe, porque la
+ * transacción cancelada nunca llegó a enviarse.
+ *
  * Ráfagas (fase 4.0-B, burstMaxBytes). Los bloques consecutivos de una
  * tarea se agrupan en ráfagas, como las del addrgen de Ara: una empieza en
  * un bloque y abarca hasta burstMaxBytes sin pasar de su página; los
@@ -165,6 +172,9 @@ class AraVLSU
     using CompletionSender = std::function<void(const UnitCompletion &)>;
     using AddressCheckSender = std::function<void(CommandKey)>;
     using ProbeSender = std::function<void(const AddressProbe &)>;
+    // Fase 4.0-D2: dato de un store enviado con su primer beat.
+    using StoreDataSender = std::function<void(
+        const TaskKey &, RequestId, const ByteBuffer &)>;
 
     // availability puede no tener slices (sin riesgos por rangos); debe
     // sobrevivir a la VLSU, como placement, que sólo atribuye bytes del
@@ -174,6 +184,7 @@ class AraVLSU
             MemorySender send_memory, BoundaryQuery query_boundaries,
             VrfWakeup wake_vrf, CompletionSender send_completion,
             AddressCheckSender send_address_check, ProbeSender send_probe,
+            StoreDataSender send_store_data,
             AvailabilityDirectory &availability,
             const LanePlacement &placement);
     ~AraVLSU();
@@ -315,6 +326,9 @@ class AraVLSU
         bool cancelled = false;
         // El backend tradujo todos sus fragmentos sin fault (fase 3.5-A).
         bool translated = false;
+        // Fase 4.0-D2: store aceptado por el backend con su primer beat;
+        // su dato se entrega al completar la reunión.
+        bool earlySent = false;
     };
 
     struct TaskState
@@ -370,6 +384,7 @@ class AraVLSU
     statistics::Distribution blockVrfAccesses;
     statistics::Scalar memoryRequests;
     statistics::Scalar memoryRetries;
+    statistics::Scalar earlyStoreRequests;
     statistics::Scalar memoryTicks;
     statistics::Scalar vrfReadsGranted;
     statistics::Scalar vrfWritesGranted;
@@ -403,6 +418,7 @@ class AraVLSU
     CompletionSender sendCompletion;
     AddressCheckSender sendAddressCheck;
     ProbeSender sendProbe;
+    StoreDataSender sendStoreData;
     AvailabilityDirectory &availability;
     const LanePlacement &placement;
     // Tareas aceptadas, en orden de programa.
@@ -444,6 +460,11 @@ class AraVLSU
     bool accessAllowed(const TaskState &state,
                        const BlockVrfAccess &access) const;
     static bool hasHeldAccesses(const BlockState &block);
+    // Fase 4.0-D2: store que ya tiene su primer beat y aún no se envió.
+    bool earlySendReady(const BlockState &block) const;
+    void sendEarly(BlockState &block);
+    // Entrega el dato de un store adelantado y pasa a esperar memoria.
+    void supplyEarlyData(BlockState &block);
     // Libera en la disponibilidad los elementos [first, end) de la tarea,
     // que ningún bloque tocará (fase 3.5-B).
     void releaseElements(const TaskState &state, uint32_t first, uint32_t end);

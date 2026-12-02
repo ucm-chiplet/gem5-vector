@@ -6,6 +6,7 @@
 #include <limits>
 #include <utility>
 
+#include "base/intmath.hh"
 #include "base/logging.hh"
 #include "cpu/thread_context.hh"
 #include "cpu/vector_engine/common/vector_support.hh"
@@ -151,6 +152,18 @@ VectorMemoryBackend::VectorMemoryBackend(
       peakBurstsInFlight(&stats, "peakBurstsInFlight",
                          statistics::units::Count::get(),
                          "Most bursts with packets in flight at once"),
+      deferredStores(&stats, "deferredStores",
+                     statistics::units::Count::get(),
+                     "Store blocks accepted with their first beat, before "
+                     "their data (phase 4.0-D2)"),
+      deferredPackets(&stats, "deferredPackets",
+                      statistics::units::Count::get(),
+                      "Store packets sent without data, with all byte "
+                      "enables off (phase 4.0-D2)"),
+      storeBeatLagTicks(&stats, "storeBeatLagTicks",
+                        statistics::units::Tick::get(),
+                        "Ticks a deferred store's last beat came after the "
+                        "end of its reserved transfer (phase 4.0-D2)"),
       probeRequests(&stats, "probeRequests", statistics::units::Count::get(),
                     "Early address checks of whole tasks (phase 4.0-A)"),
       probeTranslations(&stats, "probeTranslations",
@@ -239,8 +252,13 @@ VectorMemoryBackend::validateRequest(const VectorMemoryRequest &request) const
                  !request.byteEnable.front() || !request.byteEnable.back(),
              "Invalid vector memory block descriptor");
     // Sólo un store trae datos de entrada; una carga los recibirá de memoria.
+    // Un store diferido (fase 4.0-D2) los entrega después.
+    panic_if(request.deferredData &&
+                 (request.direction != MemoryDirection::Store ||
+                  !parameters.storeBeatBytes),
+             "Deferred vector memory data outside a beat store");
     uint32_t store_bytes = 0;
-    if (request.direction == MemoryDirection::Store) {
+    if (request.direction == MemoryDirection::Store && !request.deferredData) {
         store_bytes = request.size;
     }
     panic_if(request.storeData.size() != store_bytes,
@@ -279,9 +297,14 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
     }
     stats.accept(request.elements.elementCount, request.size);
     transaction->context = context;
-    transaction->data = request.direction == MemoryDirection::Store
+    transaction->data = request.direction == MemoryDirection::Store &&
+                                !request.deferredData
                             ? request.storeData
                             : ByteBuffer(request.size, 0);
+    if (request.deferredData) {
+        transaction->awaitingData = true;
+        ++deferredStores;
+    }
     makeFragments(*transaction);
     if (request.burstId != InvalidBurstId) {
         // Un bloque de ráfaga cabe en un paquete y una página.
@@ -328,6 +351,83 @@ VectorMemoryBackend::acceptProbe(const AddressProbe &probe)
     ++probeRequests;
     probes.push_back(std::make_unique<ProbeState>(*this, probe, context));
     wakeup();
+}
+
+void
+VectorMemoryBackend::supplyStoreData(const TaskKey &task, RequestId request_id,
+                                     const ByteBuffer &data)
+{
+    const auto found =
+        std::find_if(transactions.begin(), transactions.end(),
+                     [&](const auto &transaction) {
+                         return transaction->request.taskKey == task &&
+                                transaction->request.requestId == request_id;
+                     });
+    panic_if(found == transactions.end() || !(*found)->awaitingData ||
+                 data.size() != (*found)->request.size,
+             "Store data for an unknown or complete vector store");
+    auto &transaction = **found;
+    transaction.data = data;
+    transaction.awaitingData = false;
+    transaction.dataAt = curTick();
+    // Los fragmentos que salieron sin dato lo reciben ahora; los demás
+    // saldrán con él.
+    for (auto &fragment : transaction.fragments) {
+        if (fragment->deferred) {
+            commitDeferred(transaction, *fragment);
+        }
+    }
+    wakeup();
+}
+
+void
+VectorMemoryBackend::commitDeferred(TransactionState &transaction,
+                                    FragmentState &fragment)
+{
+    // Un fragmento cancelado o con fault antes de enviarse no escribe.
+    if (transaction.cancelled || fragment.phase == Phase::Failed) {
+        return;
+    }
+    // Escritura funcional con la máscara original: atraviesa la caché
+    // write-through (que actualiza o invalida su copia) hasta memoria.
+    const auto size = fragment.request->getSize();
+    auto request = std::make_shared<Request>(
+        fragment.request->getPaddr(), size, fragment.request->getFlags(),
+        fragment.request->requestorId());
+    if (!fragment.savedEnable.empty()) {
+        request->setByteEnable(fragment.savedEnable);
+    }
+    Packet packet(request, MemCmd::WriteReq);
+    packet.dataStatic(transaction.data.data() + fragment.offset);
+    port.sendFunctional(&packet);
+    if (fragment.respondedAt) {
+        settleDeferred(transaction, fragment);
+    }
+}
+
+void
+VectorMemoryBackend::settleDeferred(TransactionState &transaction,
+                                    const FragmentState &fragment)
+{
+    // El último beat sale un ciclo después del dato; la transferencia
+    // reservada acabó tamaño / beat ciclos después del envío. Lo que el
+    // beat llegue tarde se suma a la respuesta.
+    const Tick period = owner.clockPeriod();
+    const Tick transfer =
+        divCeil(fragment.request->getSize(), parameters.storeBeatBytes) *
+        period;
+    const Tick last_beat = transaction.dataAt + period;
+    const Tick reserved_end = fragment.sentAt + transfer;
+    const Tick lag = last_beat > reserved_end ? last_beat - reserved_end : 0;
+    storeBeatLagTicks += lag;
+    transaction.completeAt =
+        std::max(transaction.completeAt, *fragment.respondedAt + lag);
+}
+
+bool
+VectorMemoryBackend::storePending(const TransactionState &transaction)
+{
+    return transaction.awaitingData || transaction.completeAt > curTick();
 }
 
 void
@@ -612,11 +712,14 @@ VectorMemoryBackend::overlapsOlder(const TransactionState &transaction,
         if (older->cancelled || older->fault || (!store && !older_store)) {
             continue;
         }
+        // Fase 4.0-D2: un store sin su dato escrito sigue pendiente aunque
+        // sus paquetes ya hayan respondido.
+        const bool pending_store = storePending(*older);
         // Pendiente es todo fragmento sin respuesta: listo, rechazado por
         // el puerto o en vuelo. Los anteriores ya están traducidos, porque
         // la traducción va en orden y éste lo está.
         for (const auto &other : older->fragments) {
-            if (other->phase == Phase::Complete) {
+            if (other->phase == Phase::Complete && !pending_store) {
                 continue;
             }
             panic_if(other->phase == Phase::PendingTranslation ||
@@ -661,6 +764,11 @@ VectorMemoryBackend::finished(const TransactionState &transaction)
     if (transaction.pendingTranslations || transaction.packetInFlight) {
         return false;
     }
+    // Fase 4.0-D2: la VLSU sólo recibe la respuesta de un store diferido
+    // (también un fault o una cancelación) cuando ya ha entregado el dato.
+    if (storePending(transaction)) {
+        return false;
+    }
     if (transaction.cancelled || transaction.fault) {
         return true;
     }
@@ -703,8 +811,30 @@ VectorMemoryBackend::hasReadyWork() const
 void
 VectorMemoryBackend::wakeup()
 {
-    if (hasReadyWork() && !progressEvent.scheduled()) {
-        owner.schedule(progressEvent, owner.clockEdge(Cycles(1)));
+    if (hasReadyWork()) {
+        if (!progressEvent.scheduled()) {
+            owner.schedule(progressEvent, owner.clockEdge(Cycles(1)));
+        }
+        return;
+    }
+    // Fase 4.0-D2: un store con dato termina en completeAt sin otro aviso.
+    std::optional<Tick> next;
+    for (const auto &transaction : transactions) {
+        if (!transaction->awaitingData &&
+            transaction->completeAt > curTick()) {
+            next = std::min(next.value_or(MaxTick), transaction->completeAt);
+        }
+    }
+    if (!next) {
+        return;
+    }
+    const Tick period = owner.clockPeriod();
+    const Tick when = owner.clockEdge(
+        Cycles(std::max<Tick>(1, divCeil(*next - curTick(), period))));
+    if (!progressEvent.scheduled()) {
+        owner.schedule(progressEvent, when);
+    } else if (progressEvent.when() > when) {
+        owner.reschedule(progressEvent, when);
     }
 }
 
@@ -910,6 +1040,15 @@ VectorMemoryBackend::sendFragment(TransactionState &transaction,
             packet->allocate();
         } else {
             const auto size = fragment.request->getSize();
+            if (transaction.awaitingData) {
+                // Fase 4.0-D2: sin dato aún, sale sin escribir nada; el
+                // dato se escribirá con su máscara original.
+                fragment.deferred = true;
+                fragment.savedEnable = fragment.request->getByteEnable();
+                fragment.request->setByteEnable(
+                    std::vector<bool>(size, false));
+                ++deferredPackets;
+            }
             auto *bytes = new uint8_t[size];
             std::copy_n(transaction.data.data() + fragment.offset, size,
                         bytes);
@@ -937,6 +1076,7 @@ VectorMemoryBackend::sendFragment(TransactionState &transaction,
     ++packetsInFlight;
     ++sendAttempts;
     const auto packet_size = fragment.request->getSize();
+    fragment.sentAt = curTick();
     if (port.sendTimingReq(packet)) {
         ++packetsSent;
         packetBytes += packet_size;
@@ -1045,6 +1185,11 @@ VectorMemoryBackend::recvTimingResp(PacketPtr packet)
             // carga parcial ni reinterpretar su orden según el host.
             std::copy_n(packet->getConstPtr<uint8_t>(), packet->getSize(),
                         transaction.data.data() + fragment.offset);
+        } else if (fragment.deferred) {
+            fragment.respondedAt = curTick();
+            if (!transaction.awaitingData) {
+                settleDeferred(transaction, fragment);
+            }
         }
         fragment.phase = Phase::Complete;
         ++transaction.nextFragment;

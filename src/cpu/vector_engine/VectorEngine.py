@@ -211,6 +211,11 @@ class VectorEngine(ClockedObject):
         "Bytes of a unit-stride burst sharing one translation within a page "
         "(phase 4.0-B); zero disables bursts",
     )
+    memory_store_beat_bytes = Param.UInt32(
+        0,
+        "Port beat bytes (phase 4.0-D2): a store block is sent with its "
+        "first beat and its data follows; zero waits for the whole block",
+    )
     memory_packet_bytes = Param.UInt32(
         0,
         "Physical packet boundary, a power-of-two multiple of the cache line "

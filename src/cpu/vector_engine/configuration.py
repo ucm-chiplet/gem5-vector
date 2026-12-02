@@ -220,7 +220,10 @@ class VlsuConfiguration:
     tarea en ráfagas de hasta ese tamaño dentro de una página, como el
     addrgen de Ara (256 beats del ancho del puerto, cortadas en 4 KiB):
     sólo el primer bloque se traduce con la MMU. Cero, sin ráfagas; si no
-    es cero, debe ser al menos max_block_bytes.
+    es cero, debe ser al menos max_block_bytes. store_beat_bytes (fase
+    4.0-D2) es el beat del puerto (4·N B en Ara): un bloque de store sale
+    a memoria con su primer beat y su dato le sigue, como los beats W de
+    AXI. Cero, el bloque espera a tener todo su dato.
     """
 
     max_block_bytes: int = 64
@@ -232,6 +235,7 @@ class VlsuConfiguration:
     store_block_bytes: int = 0
     early_address_check: bool = False
     burst_max_bytes: int = 0
+    store_beat_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -450,6 +454,7 @@ class VpuConfiguration:
             "memory_store_block_bytes": self.vlsu.store_block_bytes,
             "memory_early_address_check": self.vlsu.early_address_check,
             "memory_burst_max_bytes": self.vlsu.burst_max_bytes,
+            "memory_store_beat_bytes": self.vlsu.store_beat_bytes,
             "memory_packet_bytes": self.memory.packet_bytes,
             "memory_max_outstanding_bursts": self.memory.max_outstanding_bursts,
             "memory_beat_timing": self.memory.beat_timing,

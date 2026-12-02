@@ -89,6 +89,21 @@ namespace gem5::vector_engine
  * escribe cada palabra en el VRF cuando han llegado sus bytes. Sin él,
  * todo el dato está disponible al llegar la cabecera.
  *
+ * Stores por beats (fase 4.0-D2, storeBeatBytes). Un store aceptado con
+ * deferredData no trae dato: la VLSU lo envía con su primer beat. Sus
+ * paquetes salen igual, pero como escrituras con todos los byte enables a
+ * cero, que ocupan el bus y la memoria en su momento real sin escribir
+ * nada (Packet::writeData). Cuando supplyStoreData entrega el dato, el
+ * backend lo escribe con un acceso funcional por el mismo puerto, con la
+ * máscara original; si el fragmento aún no había salido, sale ya con su
+ * dato. El store no termina hasta tener respuesta y dato: termina tantos
+ * ticks después de su respuesta como su último beat (un ciclo después del
+ * dato) llegue tarde respecto al fin de la transferencia reservada
+ * (tamaño / storeBeatBytes ciclos desde el envío). Mientras tanto sigue
+ * pendiente para el orden de accesos (3.4-C), y una respuesta de fault o
+ * cancelación también espera al dato, porque la VLSU sólo las recibe con
+ * el bloque reunido.
+ *
  * Comprobación anticipada (fase 4.0-A). acceptProbe recibe las páginas de
  * una tarea entera y las traduce con la MMU, una por evento y en orden de
  * llegada, con prioridad sobre las traducciones de los bloques. No crea
@@ -159,6 +174,10 @@ class VectorMemoryBackend
 
     // Copia la prueba; siempre la acepta y emite un único notifyProbe.
     void acceptProbe(const AddressProbe &probe);
+
+    // Fase 4.0-D2: dato de un store aceptado con deferredData.
+    void supplyStoreData(const TaskKey &task, RequestId request_id,
+                         const ByteBuffer &data);
 
     // Línea de caché y página del contexto, para formar bloques en la VLSU.
     // No reserva recursos ni depende de una transacción activa.
@@ -236,6 +255,12 @@ class VectorMemoryBackend
         // Fase 4.0-C: llegada del primer y del último byte de la respuesta.
         Tick dataStart = 0;
         Tick dataEnd = 0;
+        // Fase 4.0-D2: salió sin dato (byte enables a cero); máscara
+        // original, envío y respuesta para calcular su fin.
+        bool deferred = false;
+        std::vector<bool> savedEnable;
+        Tick sentAt = 0;
+        std::optional<Tick> respondedAt;
 
         FragmentState(VectorMemoryBackend &backend, std::size_t index,
                       uint32_t offset, RequestPtr request);
@@ -265,6 +290,11 @@ class VectorMemoryBackend
         bool sentAny = false;
         // Paquete de esta transacción enviado y sin respuesta.
         bool packetInFlight = false;
+        // Fase 4.0-D2: dato aún no entregado, tick de la entrega y fin del
+        // store (respuesta más el retraso de su último beat).
+        bool awaitingData = false;
+        Tick dataAt = 0;
+        Tick completeAt = 0;
     };
 
     /**
@@ -334,6 +364,9 @@ class VectorMemoryBackend
     statistics::Scalar burstFallbackTranslations;
     statistics::Scalar burstLimitWaits;
     statistics::Scalar peakBurstsInFlight;
+    statistics::Scalar deferredStores;
+    statistics::Scalar deferredPackets;
+    statistics::Scalar storeBeatLagTicks;
     statistics::Scalar probeRequests;
     statistics::Scalar probeTranslations;
     statistics::Scalar probeFaults;
@@ -404,6 +437,13 @@ class VectorMemoryBackend
     bool hasReadyWork() const;
     void evaluate();
     void startTranslation(TransactionState &transaction);
+    // Fase 4.0-D2: escribe el dato de un fragmento enviado sin él y
+    // calcula el fin del store cuando tiene respuesta y dato.
+    void commitDeferred(TransactionState &transaction,
+                        FragmentState &fragment);
+    void settleDeferred(TransactionState &transaction,
+                        const FragmentState &fragment);
+    static bool storePending(const TransactionState &transaction);
     // Prueba con una página por traducir, si ninguna anterior traduce.
     ProbeState *nextProbe() const;
     void startProbe(ProbeState &probe);

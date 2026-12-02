@@ -108,6 +108,13 @@ parser.add_argument(
     "4 bytes per lane, Ara's 32·NrLanes-bit AXI)",
 )
 parser.add_argument(
+    "--vpu-bus-header-cycles",
+    type=int,
+    help="Header cycles of each packet on the shared bus with "
+    "--ara-memory-path (default: SystemXBar's 1). AXI carries addresses on "
+    "its own AR/AW channels, so Ara's data beats pay none (phase 4.0-D2)",
+)
+parser.add_argument(
     "--cpu-port-bytes",
     type=int,
     default=8,
@@ -640,8 +647,12 @@ if not args.no_offload:
         system.membus.width = port_bytes
         if args.mem_bandwidth is None:
             system.memory.bandwidth = f"{port_bytes * 10**9}B/s"
+        if args.vpu_bus_header_cycles is not None:
+            system.membus.header_latency = args.vpu_bus_header_cycles
     elif args.vpu_port_bytes is not None:
         parser.error("--vpu-port-bytes requires --ara-memory-path")
+    elif args.vpu_bus_header_cycles is not None:
+        parser.error("--vpu-bus-header-cycles requires --ara-memory-path")
     # Fase 4.0-B: una caché clásica no acepta paquetes de varias líneas;
     # con ella la VPU vuelve a paquetes de una línea.
     line_bytes = int(system.cache_line_size)

@@ -315,6 +315,10 @@ struct VlsuParameters
     // Fase 4.0-B: bytes como máximo de una ráfaga (tramo contiguo dentro de
     // una página que comparte traducción). Cero, sin ráfagas.
     uint32_t burstMaxBytes = 0;
+    // Fase 4.0-D2: bytes de un beat del puerto (Ara: 4·N). Si no es cero,
+    // un bloque de store se envía con su primer beat y su dato llega
+    // después, como los beats W de AXI. Cero, el store espera a su dato.
+    uint32_t storeBeatBytes = 0;
 };
 
 /**
@@ -336,6 +340,8 @@ struct MemoryBackendParameters
     // Fase 4.0-C: pagar el payloadDelay de cada respuesta de carga beat a
     // beat, en lugar de tener todo el dato al llegar la cabecera.
     bool beatTiming = false;
+    // Fase 4.0-D2: copia de VlsuParameters::storeBeatBytes.
+    uint32_t storeBeatBytes = 0;
 };
 
 /**

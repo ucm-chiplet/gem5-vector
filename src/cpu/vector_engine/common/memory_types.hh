@@ -94,6 +94,9 @@ struct VectorMemoryRequest
     // demás están en la misma página y reutilizan su traducción.
     BurstId burstId = InvalidBurstId;
     bool burstFirst = false;
+    // Fase 4.0-D2: store enviado con su primer beat, todavía sin dato
+    // (storeData vacío); el dato llega después con supplyStoreData.
+    bool deferredData = false;
 
     /**
      * Comprueba que el número de elementos coincide con los bytes pedidos
