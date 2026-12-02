@@ -41,12 +41,14 @@ AraWriteThroughDCache::AraWriteThroughDCache(
     : ClockedObject(params),
       cpuPort(name() + ".cpu_side", *this, true),
       vectorPort(name() + ".vector_side", *this, false),
-      memoryPort(name() + ".mem_side", *this),
+      memoryPort(name() + ".mem_side", *this, true),
+      vectorMemoryPort(name() + ".vector_mem_side", *this, false),
       maxEntries(params.entries), maxScalarWrites(params.write_buffer_entries),
       lookupLatency(params.lookup_latency),
       invalidateLatency(params.invalidate_latency),
       relaxedIssue(params.relaxed_issue),
       earlyInvalidation(params.early_invalidation),
+      vectorCutThrough(params.vector_cut_through),
       pumpEvent([this] { pump(); }, name()), stats(this)
 {
     fatal_if(!maxEntries || !maxScalarWrites || maxScalarWrites > maxEntries ||
@@ -60,6 +62,7 @@ AraWriteThroughDCache::init()
     ClockedObject::init();
     fatal_if(!cpuPort.isConnected() || !vectorPort.isConnected() ||
              !memoryPort.isConnected(), "%s has an unconnected port", name());
+    splitPorts = vectorMemoryPort.isConnected();
 }
 
 Port &
@@ -71,6 +74,8 @@ AraWriteThroughDCache::getPort(const std::string &port, PortID id)
         return vectorPort;
     if (port == "mem_side")
         return memoryPort;
+    if (port == "vector_mem_side")
+        return vectorMemoryPort;
     return ClockedObject::getPort(port, id);
 }
 
@@ -121,8 +126,8 @@ AraWriteThroughDCache::UpstreamPort::recvRespRetry()
 }
 
 AraWriteThroughDCache::MemoryPort::MemoryPort(
-        const std::string &name, AraWriteThroughDCache &owner)
-    : RequestPort(name), owner(owner)
+        const std::string &name, AraWriteThroughDCache &owner, bool snooping)
+    : RequestPort(name), owner(owner), snooping(snooping)
 {
 }
 
@@ -136,14 +141,17 @@ AraWriteThroughDCache::MemoryPort::recvTimingResp(PacketPtr pkt)
 void
 AraWriteThroughDCache::MemoryPort::recvReqRetry()
 {
-    assert(owner.waitingMemoryRetry);
-    owner.waitingMemoryRetry = false;
+    assert(waitingRetry);
+    waitingRetry = false;
     owner.wakeup(owner.nextCycle());
 }
 
 void
 AraWriteThroughDCache::MemoryPort::recvRangeChange()
 {
+    // Both upstream ports advertise the ranges of the shared path.
+    if (this != &owner.memoryPort)
+        return;
     owner.cpuPort.sendRangeChange();
     owner.vectorPort.sendRangeChange();
 }
@@ -185,13 +193,18 @@ AraWriteThroughDCache::accept(UpstreamPort &port, PacketPtr pkt)
         return false;
     }
 
-    const Tick ready = clockEdge(lookupLatency) +
-        pkt->headerDelay + pkt->payloadDelay;
+    // A cut-through vector access is ready when its header arrives; the
+    // rest of its data keeps arriving behind it (phase 4.0-C).
+    const bool cut = !port.scalar && vectorCutThrough;
+    const Tick header = clockEdge(lookupLatency) + pkt->headerDelay;
+    const Tick data_end = header + pkt->payloadDelay;
+    const Tick ready = cut ? header : data_end;
     pkt->headerDelay = pkt->payloadDelay = 0;
     const Addr first = pkt->getBlockAddr(LineBytes);
     const Addr last =
         (pkt->getAddr() + pkt->getSize() - 1) & ~Addr(LineBytes - 1);
     accesses.push_back({port, pkt, first, last, ready, write});
+    accesses.back().dataEnd = data_end;
     if (port.scalar && write)
         ++scalarWrites;
     wakeup(ready);
@@ -254,13 +267,18 @@ AraWriteThroughDCache::dispatch(Access &access)
         }
     }
     access.phase = Phase::InFlight;
-    if (!memoryPort.sendTimingReq(access.memoryPacket)) {
+    // A cut-through store still owes the beats that have not arrived.
+    if (cutThrough(access) && access.write)
+        access.memoryPacket->payloadDelay =
+            access.dataEnd > curTick() ? access.dataEnd - curTick() : 0;
+    auto &port = memoryPortFor(access);
+    if (!port.sendTimingReq(access.memoryPacket)) {
         access.phase = Phase::Queued;
-        waitingMemoryRetry = true;
-        retryAccess = &access;
+        port.waitingRetry = true;
+        port.retryAccess = &access;
         return;
     }
-    retryAccess = nullptr;
+    port.retryAccess = nullptr;
     (access.port.scalar ? stats.scalarIssueWait : stats.vectorIssueWait) +=
         curTick() - access.ready;
     if (earlyInvalidation && access.write && !access.port.scalar)
@@ -302,7 +320,12 @@ AraWriteThroughDCache::memoryResponse(PacketPtr pkt)
     panic_if(it == accesses.end(),
              "%s got an unknown memory response", name());
     auto &access = *it;
-    const Tick arrival = curTick() + pkt->headerDelay + pkt->payloadDelay;
+    Tick arrival = curTick() + pkt->headerDelay + pkt->payloadDelay;
+    if (cutThrough(access) && !access.write) {
+        // Return the load when its header arrives; the beats follow.
+        access.dataEnd = arrival;
+        arrival = curTick() + pkt->headerDelay;
+    }
     pkt->headerDelay = pkt->payloadDelay = 0;
     access.ready = std::max(nextCycle(), arrival);
     access.phase = Phase::Arriving;
@@ -438,6 +461,9 @@ AraWriteThroughDCache::pump()
             continue;
         }
         port.responseRetry = false;
+        if (cutThrough(access) && !access.write)
+            access.original->payloadDelay =
+                access.dataEnd > curTick() ? access.dataEnd - curTick() : 0;
         if (!port.sendTimingResp(access.original)) {
             port.blockedResponse = access.original;
             ++it;
@@ -449,7 +475,9 @@ AraWriteThroughDCache::pump()
         it = accesses.erase(it);
     }
 
-    issueNext();
+    issueNext(memoryPort);
+    if (splitPorts)
+        issueNext(vectorMemoryPort);
 
     if (accesses.size() < maxEntries) {
         if (cpuPort.requestRetry && scalarWrites < maxScalarWrites) {
@@ -466,18 +494,32 @@ AraWriteThroughDCache::pump()
         signalDrainDone();
 }
 
-void
-AraWriteThroughDCache::issueNext()
+AraWriteThroughDCache::MemoryPort &
+AraWriteThroughDCache::memoryPortFor(const Access &access)
 {
-    if (waitingMemoryRetry)
+    return splitPorts && !access.port.scalar ? vectorMemoryPort : memoryPort;
+}
+
+bool
+AraWriteThroughDCache::cutThrough(const Access &access) const
+{
+    return vectorCutThrough && !access.port.scalar;
+}
+
+void
+AraWriteThroughDCache::issueNext(MemoryPort &port)
+{
+    // With split ports each one issues its own accesses, one per cycle;
+    // conflicts are still checked against every older access.
+    if (port.waitingRetry)
         return;
     bool older_queued = false;
     for (auto next = accesses.begin(); next != accesses.end(); ++next) {
-        if (next->phase != Phase::Queued)
+        if (next->phase != Phase::Queued || &memoryPortFor(*next) != &port)
             continue;
         // Retry the exact downstream packet that was rejected, even if
         // another request has become eligible in the meantime.
-        if (retryAccess && retryAccess != &*next)
+        if (port.retryAccess && port.retryAccess != &*next)
             continue;
         const auto &candidate = *next;
         const auto conflicts = [this, &candidate](const Access &older) {
@@ -490,12 +532,12 @@ AraWriteThroughDCache::issueNext()
             wakeup(next->ready);
         } else if (std::none_of(accesses.begin(), next, conflicts)) {
             dispatch(*next);
-            if (older_queued && !waitingMemoryRetry)
+            if (older_queued && !port.waitingRetry)
                 ++stats.bypasses;
             wakeup(nextCycle());
             return;
         }
-        if (!relaxedIssue || retryAccess)
+        if (!relaxedIssue || port.retryAccess)
             return;
         older_queued = true;
     }

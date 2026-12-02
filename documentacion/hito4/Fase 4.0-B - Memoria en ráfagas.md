@@ -168,7 +168,7 @@ ROI de Pathfinder small con 4 lanes y `wt`: 268 348 → 267 682 / 282 296 /
 - **Tamaño de paquete por defecto.** Grande para el caudal (sin cabecera
   por beat), pequeño para no retener a la CPU en un camino compartido. Se
   decide con la 4.0-C, cuando la VPU tenga su propio puerto.
-- **`payloadDelay` en las respuestas.** El crossbar entrega la respuesta al
+- **`payloadDelay` en las respuestas** (resuelto en la [4.0-C][f40c]). El crossbar entrega la respuesta al
   llegar la cabecera y deja el tiempo de transferencia del dato
   (`payloadDelay`) para que lo pague el receptor, como hacen
   `SimpleMemory` y `AraWriteThroughDCache`. El backend de la VPU no lo
@@ -182,3 +182,4 @@ ROI de Pathfinder small con 4 lanes y `wt`: 268 348 → 267 682 / 282 296 /
   fase, con la campaña pareada y la regresión.
 
 [plan-40]: <../Plan de evolución - Hitos 2 a 5.md#fase-40-fidelidad-temporal-frente-a-ara>
+[f40c]: <Fase 4.0-C - Ruta de memoria y entrega por beats.md>

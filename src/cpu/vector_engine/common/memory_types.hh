@@ -163,6 +163,21 @@ struct VectorMemoryResponse
     MemoryResponseStatus status = MemoryResponseStatus::Fault;
     ByteBuffer data;
     std::optional<FaultInfo> fault;
+
+    /**
+     * Fase 4.0-B/C, entrega por beats (memory.beat_timing). Llegada del
+     * dato de cada paquete de una carga: los bytes [offset, offset + size)
+     * del bloque llegan repartidos uniformemente entre start (el primero)
+     * y end (el último). Vacío: todo el dato está disponible al responder.
+     */
+    struct DataArrival
+    {
+        uint32_t offset = 0;
+        uint32_t size = 0;
+        Tick start = 0;
+        Tick end = 0;
+    };
+    std::vector<DataArrival> arrivals;
 };
 
 /**

@@ -1034,6 +1034,13 @@ VectorMemoryBackend::recvTimingResp(PacketPtr packet)
                  "Vector memory response has the wrong direction");
         if (load) {
             panic_if(!packet->hasData(), "Vector load response has no data");
+            if (parameters.beatTiming) {
+                // Fase 4.0-C: el primer byte llega tras la cabecera
+                // pendiente y el último, tras el payload.
+                fragment.dataStart = curTick() + packet->headerDelay;
+                fragment.dataEnd = fragment.dataStart + packet->payloadDelay;
+                packet->headerDelay = packet->payloadDelay = 0;
+            }
             // Reunir bytes en su posición original, sin publicar todavía una
             // carga parcial ni reinterpretar su orden según el host.
             std::copy_n(packet->getConstPtr<uint8_t>(), packet->getSize(),
@@ -1219,6 +1226,14 @@ VectorMemoryBackend::respond(TransactionState &transaction)
     } else if (transaction.request.direction == MemoryDirection::Load) {
         response.status = MemoryResponseStatus::LoadData;
         response.data = transaction.data;
+        if (parameters.beatTiming) {
+            for (const auto &fragment : transaction.fragments) {
+                response.arrivals.push_back(
+                    {fragment->offset,
+                     static_cast<uint32_t>(fragment->request->getSize()),
+                     fragment->dataStart, fragment->dataEnd});
+            }
+        }
     } else {
         response.status = MemoryResponseStatus::StoreAck;
     }

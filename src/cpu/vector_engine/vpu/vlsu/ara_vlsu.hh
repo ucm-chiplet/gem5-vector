@@ -85,6 +85,11 @@ namespace gem5::vector_engine
  * vuelo, así que un bloque no puede fallar por traducción después de una
  * prueba limpia. Una tarea no termina con su prueba pendiente.
  *
+ * Entrega por beats (fase 4.0-C). Si la respuesta de una carga trae la
+ * llegada de su dato (arrivals), cada escritura de palabra se retiene,
+ * como un acceso retenido por disponibilidad, hasta que han llegado sus
+ * bytes; así el chaining con la carga sigue al beat y no al paquete.
+ *
  * Ráfagas (fase 4.0-B, burstMaxBytes). Los bloques consecutivos de una
  * tarea se agrupan en ráfagas, como las del addrgen de Ara: una empieza en
  * un bloque y abarca hasta burstMaxBytes sin pasar de su página; los
@@ -284,6 +289,9 @@ class AraVLSU
         std::optional<VrfRequest> request;
         Tick eligibleAt = 0;
         Tick publishedAt = 0;
+        // Fase 4.0-C: llegada del último byte de la palabra en una carga
+        // con entrega por beats; antes no se ofrece al LRF.
+        Tick dataReadyAt = 0;
     };
 
     struct BlockState
@@ -379,6 +387,7 @@ class AraVLSU
     statistics::Scalar cancelledTasks;
     statistics::Scalar peakTasks;
     statistics::Scalar rangeWaitCycles;
+    statistics::Scalar beatWaitCycles;
     statistics::Scalar bursts;
     statistics::Scalar burstBlocks;
     statistics::Scalar earlyAddressChecks;

@@ -44,6 +44,7 @@ from m5.objects import (
     AddrRange,
     AraWriteThroughDCache,
     Cache,
+    L2XBar,
     Process,
     RiscvISA,
     RiscvMinorCPU,
@@ -89,6 +90,29 @@ parser.add_argument(
     choices=("baseline", "relaxed-issue", "early-invalidation", "both"),
     default="baseline",
     help="Select timing experiments for --ara-wt-l1d",
+)
+# Ruta de memoria de Ara (fase 4.0-C): la CPU sale por un enlace estrecho
+# propio (el AXI de 64 bits de CVA6) y la VPU por el bus ancho de 4·N B,
+# que ambas comparten hasta la memoria, como el axi_mux de ara_system.
+parser.add_argument(
+    "--ara-memory-path",
+    action="store_true",
+    help="Give Minor its own narrow link (--cpu-port-bytes) into a shared "
+    "wide bus of --vpu-port-bytes, where the VPU connects directly; "
+    "memory bandwidth defaults to the wide port at the system clock",
+)
+parser.add_argument(
+    "--vpu-port-bytes",
+    type=int,
+    help="Width of the shared bus with --ara-memory-path (default: "
+    "4 bytes per lane, Ara's 32·NrLanes-bit AXI)",
+)
+parser.add_argument(
+    "--cpu-port-bytes",
+    type=int,
+    default=8,
+    help="Width of Minor's own link with --ara-memory-path (default: 8, "
+    "CVA6's 64-bit AXI)",
 )
 # Perfil de valores por defecto (fase 3.8 del hito 3). "ara" usa los de
 # VpuConfiguration y BaseMinorCPU, que siguen a Ara y CVA6; "hito2"
@@ -407,6 +431,13 @@ if profile_args.profile == "hito2":
 args = parser.parse_args()
 if args.ara_wt_timing != "baseline" and not args.ara_wt_l1d:
     parser.error("--ara-wt-timing requires --ara-wt-l1d")
+if args.ara_memory_path and args.no_offload:
+    parser.error("--ara-memory-path requires VPU offload")
+# Dos crossbars coherentes encadenados sin una caché entre ellos no
+# propagan los snoops de las cachés clásicas (CoherentXBar exige snoops
+# exprés en su lado de memoria).
+if args.ara_memory_path and args.coherent_l1d:
+    parser.error("--ara-memory-path does not support --coherent-l1d")
 if args.ara_wt_l1d and args.no_offload:
     parser.error("--ara-wt-l1d requires VPU offload")
 if args.profile == "hito2":
@@ -497,6 +528,12 @@ if args.minor_vector_mixed_window is not None:
 if args.minor_vector_retired is not None:
     system.cpu.maxRetiredVectorOffloads = args.minor_vector_retired
 system.membus = SystemXBar()
+# Con --ara-memory-path, la CPU llega al bus ancho por su propio enlace.
+cpu_bus = system.membus
+if args.ara_memory_path:
+    system.cpu_xbar = L2XBar(width=args.cpu_port_bytes)
+    system.cpu_xbar.mem_side_ports = system.membus.cpu_side_ports
+    cpu_bus = system.cpu_xbar
 if args.cpu_l1i:
     system.cpu.icache = Cache(
         size="4KiB",
@@ -509,9 +546,9 @@ if args.cpu_l1i:
         is_read_only=True,
     )
     system.cpu.icache_port = system.cpu.icache.cpu_side
-    system.cpu.icache.mem_side = system.membus.cpu_side_ports
+    system.cpu.icache.mem_side = cpu_bus.cpu_side_ports
 else:
-    system.cpu.icache_port = system.membus.cpu_side_ports
+    system.cpu.icache_port = cpu_bus.cpu_side_ports
 if args.ara_wt_l1d:
     system.cpu.dcache = AraWriteThroughDCache(
         relaxed_issue=args.ara_wt_timing in ("relaxed-issue", "both"),
@@ -519,7 +556,7 @@ if args.ara_wt_l1d:
         in ("early-invalidation", "both"),
     )
     system.cpu.dcache_port = system.cpu.dcache.cpu_side
-    system.cpu.dcache.mem_side = system.membus.cpu_side_ports
+    system.cpu.dcache.mem_side = cpu_bus.cpu_side_ports
 elif args.coherent_l1d:
     system.cpu.dcache = Cache(
         size="8KiB",
@@ -531,9 +568,9 @@ elif args.coherent_l1d:
         tgts_per_mshr=8,
     )
     system.cpu.dcache_port = system.cpu.dcache.cpu_side
-    system.cpu.dcache.mem_side = system.membus.cpu_side_ports
+    system.cpu.dcache.mem_side = cpu_bus.cpu_side_ports
 else:
-    system.cpu.dcache_port = system.membus.cpu_side_ports
+    system.cpu.dcache_port = cpu_bus.cpu_side_ports
 system.system_port = system.membus.cpu_side_ports
 system.memory = SimpleMemory(range=system.mem_ranges[0])
 if args.mem_latency is not None:
@@ -596,6 +633,15 @@ if not args.no_offload:
         range_war_release=args.vpu_range_war_release,
     )
     vpu_config = apply_overrides(vpu_config, args.vpu_set)
+    if args.ara_memory_path:
+        # Fase 4.0-C: el bus ancho y, si no se da otro, el ancho de banda
+        # de memoria son los del puerto de la VPU.
+        port_bytes = args.vpu_port_bytes or 4 * vpu_config.vrf.num_lanes
+        system.membus.width = port_bytes
+        if args.mem_bandwidth is None:
+            system.memory.bandwidth = f"{port_bytes * 10**9}B/s"
+    elif args.vpu_port_bytes is not None:
+        parser.error("--vpu-port-bytes requires --ara-memory-path")
     # Fase 4.0-B: una caché clásica no acepta paquetes de varias líneas;
     # con ella la VPU vuelve a paquetes de una línea.
     line_bytes = int(system.cache_line_size)
@@ -609,6 +655,11 @@ if not args.no_offload:
     system.cpu.vectorEngine = VectorEngine.from_configuration(vpu_config)
     if args.ara_wt_l1d:
         system.cpu.vectorEngine.mem_side = system.cpu.dcache.vector_side
+        # Fase 4.0-C: el dato vectorial pasa sin esperar al paquete entero
+        # cuando la VPU paga los beats, y sale por el bus ancho propio.
+        system.cpu.dcache.vector_cut_through = vpu_config.memory.beat_timing
+        if args.ara_memory_path:
+            system.cpu.dcache.vector_mem_side = system.membus.cpu_side_ports
     elif args.coherent_l1d:
         # The vector cache obtains ownership and merges partial stores.
         # Unlike Ara, this control also caches vector data.

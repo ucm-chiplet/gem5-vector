@@ -23,6 +23,14 @@ struct AraWriteThroughDCacheParams;
  * allocate; scalar writes update a resident line and always go to memory.
  * Vector accesses do not allocate. Vector stores invalidate every way in
  * each index they touch. The response waits for both effects.
+ *
+ * Phase 4.0-C. With vector_mem_side connected, vector accesses reach
+ * memory through their own port, as Ara's AXI does, while scalar ones use
+ * mem_side; conflicts between both are still checked before issue, and
+ * each port keeps its own retry. With vector_cut_through, vector data is
+ * not stored and forwarded: a store leaves when its header arrives and a
+ * load response is returned when its header arrives, both carrying the
+ * remaining payloadDelay, so the receiver sees the beats arrive.
  */
 class AraWriteThroughDCache : public ClockedObject
 {
@@ -59,11 +67,17 @@ class AraWriteThroughDCache : public ClockedObject
         AraWriteThroughDCache &owner;
     };
 
+    struct Access;
+
     class MemoryPort : public RequestPort
     {
       public:
-        MemoryPort(const std::string &name, AraWriteThroughDCache &owner);
-        bool isSnooping() const override { return true; }
+        MemoryPort(const std::string &name, AraWriteThroughDCache &owner,
+                   bool snooping);
+        bool isSnooping() const override { return snooping; }
+        // Each port waits for its own retry and resends the same access.
+        bool waitingRetry = false;
+        Access *retryAccess = nullptr;
 
       protected:
         bool recvTimingResp(PacketPtr pkt) override;
@@ -75,6 +89,7 @@ class AraWriteThroughDCache : public ClockedObject
 
       private:
         AraWriteThroughDCache &owner;
+        const bool snooping;
     };
 
     struct Line
@@ -100,11 +115,15 @@ class AraWriteThroughDCache : public ClockedObject
         bool refill = false;
         bool allowFill = true;
         Tick invalidateAt = 0;
+        // Cut-through vector data: arrival of its last byte.
+        Tick dataEnd = 0;
     };
 
     bool accept(UpstreamPort &port, PacketPtr pkt);
     void dispatch(Access &access);
-    void issueNext();
+    void issueNext(MemoryPort &port);
+    MemoryPort &memoryPortFor(const Access &access);
+    bool cutThrough(const Access &access) const;
     void memoryResponse(PacketPtr pkt);
     void completeMemory(Access &access);
     void pump();
@@ -119,6 +138,8 @@ class AraWriteThroughDCache : public ClockedObject
     UpstreamPort cpuPort;
     UpstreamPort vectorPort;
     MemoryPort memoryPort;
+    MemoryPort vectorMemoryPort;
+    bool splitPorts = false;
     std::array<std::array<Line, Ways>, Sets> lines{};
     std::list<Access> accesses;
     const unsigned maxEntries;
@@ -127,11 +148,10 @@ class AraWriteThroughDCache : public ClockedObject
     const Cycles invalidateLatency;
     const bool relaxedIssue;
     const bool earlyInvalidation;
+    const bool vectorCutThrough;
     EventFunctionWrapper pumpEvent;
     uint64_t useSequence = 0;
     unsigned scalarWrites = 0;
-    bool waitingMemoryRetry = false;
-    Access *retryAccess = nullptr;
     Tick nextInvalidation = 0;
 
     struct Stats : public statistics::Group

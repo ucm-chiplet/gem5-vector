@@ -246,13 +246,16 @@ class MemoryBackendConfiguration:
     paquetes de varias líneas (no con una caché clásica).
     max_outstanding_bursts limita las ráfagas (vlsu.burst_max_bytes) con
     paquetes en vuelo; cero, sin límite. Por defecto 4, como MaxMstTrans
-    en ara_soc.
+    en ara_soc. beat_timing (fase 4.0-C) reparte la llegada del dato de
+    cada respuesta de carga a lo largo de su payloadDelay, como los beats
+    de AXI: cada palabra se escribe en el VRF cuando han llegado sus bytes.
     """
 
     address_bits: int = 64
     max_outstanding_packets: int = 4
     packet_bytes: int = 0
     max_outstanding_bursts: int = 4
+    beat_timing: bool = False
 
 
 @dataclass(frozen=True)
@@ -442,6 +445,7 @@ class VpuConfiguration:
             "memory_burst_max_bytes": self.vlsu.burst_max_bytes,
             "memory_packet_bytes": self.memory.packet_bytes,
             "memory_max_outstanding_bursts": self.memory.max_outstanding_bursts,
+            "memory_beat_timing": self.memory.beat_timing,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
             "memory_predicate_entries": self.vlsu.predicate_entries,

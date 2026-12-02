@@ -15,6 +15,10 @@ class AraWriteThroughDCache(ClockedObject):
     cpu_side = ResponsePort("Scalar data requests")
     vector_side = ResponsePort("Translated vector data requests")
     mem_side = RequestPort("Shared memory")
+    vector_mem_side = RequestPort(
+        "Optional own memory path for vector accesses (phase 4.0-C); "
+        "unconnected, they share mem_side"
+    )
 
     entries = Param.Unsigned(16, "Total outstanding accesses")
     write_buffer_entries = Param.Unsigned(8, "Outstanding scalar writes")
@@ -24,3 +28,8 @@ class AraWriteThroughDCache(ClockedObject):
         False, "Overlap reads and bypass blocked accesses"
     )
     early_invalidation = Param.Bool(False, "Invalidate once a store is sent")
+    vector_cut_through = Param.Bool(
+        False,
+        "Forward vector data without waiting for the whole packet: the "
+        "remaining payloadDelay travels with it (phase 4.0-C)",
+    )

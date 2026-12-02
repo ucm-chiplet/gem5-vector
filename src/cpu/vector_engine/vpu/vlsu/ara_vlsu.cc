@@ -8,6 +8,7 @@
 #include <utility>
 #include <variant>
 
+#include "base/intmath.hh"
 #include "base/logging.hh"
 #include "cpu/vector_engine/common/vector_support.hh"
 
@@ -98,6 +99,9 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
              "Unit-stride bursts started (phase 4.0-B)"),
       burstBlocks(&stats, "burstBlocks", statistics::units::Count::get(),
                   "Blocks that belong to a burst"),
+      beatWaitCycles(&stats, "beatWaitCycles", statistics::units::Cycle::get(),
+                     "Evaluations with a load word write held until its "
+                     "bytes arrive (phase 4.0-C)"),
       earlyAddressChecks(&stats, "earlyAddressChecks",
                          statistics::units::Count::get(),
                          "Tasks whose pages passed the early address check "
@@ -705,6 +709,11 @@ bool
 AraVLSU::accessAllowed(const TaskState &state,
                        const BlockVrfAccess &access) const
 {
+    // Entrega por beats (fase 4.0-C): los bytes de la palabra aún no han
+    // llegado de memoria.
+    if (access.dataReadyAt > curTick()) {
+        return false;
+    }
     if (!state.task.checkAvailability) {
         return true;
     }
@@ -1066,7 +1075,27 @@ AraVLSU::evaluate()
             return std::any_of(state.blocks.begin(), state.blocks.end(),
                                hasHeldAccesses);
         });
-    if (held) {
+    // Fase 4.0-C: retenidos sólo porque sus bytes aún no han llegado.
+    const bool beat_held =
+        std::any_of(tasks.begin(), tasks.end(), [](const TaskState &state) {
+            return std::any_of(
+                state.blocks.begin(), state.blocks.end(),
+                [](const BlockState &block) {
+                    return hasHeldAccesses(block) &&
+                           std::any_of(block.accesses.begin(),
+                                       block.accesses.end(),
+                                       [](const BlockVrfAccess &access) {
+                                           return access.phase ==
+                                                      AccessPhase::Idle &&
+                                                  access.dataReadyAt >
+                                                      curTick();
+                                       });
+                });
+        });
+    if (beat_held) {
+        ++beatWaitCycles;
+    }
+    if (held && !beat_held) {
         ++rangeWaitCycles;
     }
 
@@ -1204,6 +1233,23 @@ AraVLSU::recvMemoryResponse(const VectorMemoryResponse &response)
                                   request.registerRef,  request.elements,
                                   request.elementBytes, request.dataRange,
                                   response.data};
+            // Entrega por beats (fase 4.0-C): cada palabra está disponible
+            // cuando llega su último byte, repartiendo cada tramo de forma
+            // uniforme entre la llegada del primero y la del último.
+            for (auto &access : block.accesses) {
+                const uint64_t last =
+                    access.bufferOffset + access.access.range.size;
+                for (const auto &arrival : response.arrivals) {
+                    if (last <= arrival.offset ||
+                        last > uint64_t{arrival.offset} + arrival.size) {
+                        continue;
+                    }
+                    const uint64_t span = arrival.end - arrival.start;
+                    access.dataReadyAt =
+                        arrival.start +
+                        divCeil(span * (last - arrival.offset), arrival.size);
+                }
+            }
             block.phase = Phase::PublishWrites;
             break;
         case MemoryResponseStatus::StoreAck:

@@ -333,6 +333,9 @@ struct MemoryBackendParameters
     // ráfagas con paquetes en vuelo a la vez (cero, sin límite).
     uint32_t packetBytes = 0;
     uint32_t maxOutstandingBursts = 0;
+    // Fase 4.0-C: pagar el payloadDelay de cada respuesta de carga beat a
+    // beat, en lugar de tener todo el dato al llegar la cabecera.
+    bool beatTiming = false;
 };
 
 /**

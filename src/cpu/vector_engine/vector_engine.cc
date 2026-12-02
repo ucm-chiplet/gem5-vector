@@ -190,6 +190,7 @@ VectorEngine::makeConfiguration(const Params &params)
                      params.memory_max_outstanding_packets};
     config.memory.packetBytes = params.memory_packet_bytes;
     config.memory.maxOutstandingBursts = params.memory_max_outstanding_bursts;
+    config.memory.beatTiming = params.memory_beat_timing;
     // La red se construye siempre; el modelo se elige aquí, una sola vez.
     fatal_if(params.interconnect_model != "crossbar",
              "Only the crossbar interconnect model is implemented");

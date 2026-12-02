@@ -221,6 +221,11 @@ class VectorEngine(ClockedObject):
         "Bursts with packets in flight at once (phase 4.0-B); zero means "
         "no limit",
     )
+    memory_beat_timing = Param.Bool(
+        False,
+        "Make load bytes available beat by beat over the response "
+        "payloadDelay instead of all at the header (phase 4.0-C)",
+    )
     memory_early_address_check = Param.Bool(
         False,
         "Check the pages of a unit-stride access when the VLSU accepts it "

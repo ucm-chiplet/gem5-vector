@@ -81,6 +81,14 @@ namespace gem5::vector_engine
  * cancelada no avisa. El aviso se emite dentro de la respuesta de la MMU:
  * el receptor sólo registra el estado y programa su progreso.
  *
+ * Entrega por beats (fase 4.0-C, beatTiming). El crossbar entrega una
+ * respuesta al llegar la cabecera y deja al receptor el tiempo de
+ * transferencia del dato (payloadDelay), como pagan SimpleMemory y las
+ * cachés. Con beatTiming el backend lo registra por fragmento y la
+ * respuesta de carga lleva la llegada de cada tramo (arrivals); la VLSU
+ * escribe cada palabra en el VRF cuando han llegado sus bytes. Sin él,
+ * todo el dato está disponible al llegar la cabecera.
+ *
  * Comprobación anticipada (fase 4.0-A). acceptProbe recibe las páginas de
  * una tarea entera y las traduce con la MMU, una por evento y en orden de
  * llegada, con prioridad sobre las traducciones de los bloques. No crea
@@ -225,6 +233,9 @@ class VectorMemoryBackend
         // orderWaitSince marca el inicio de la espera aún sin enviar.
         bool orderWaited = false;
         std::optional<Tick> orderWaitSince;
+        // Fase 4.0-C: llegada del primer y del último byte de la respuesta.
+        Tick dataStart = 0;
+        Tick dataEnd = 0;
 
         FragmentState(VectorMemoryBackend &backend, std::size_t index,
                       uint32_t offset, RequestPtr request);
