@@ -7,7 +7,7 @@ fase según avance.
 
 | Fase | Contenido | Estado |
 | --- | --- | --- |
-| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | En curso: [4.0-A][f40a] a [4.0-D][f40d] y [4.0-D2][f40d2] hechas; queda la 4.0-E (latencias y valores por defecto) |
+| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | En curso: [4.0-A][f40a] a [4.0-D2][f40d2] y [4.0-E][f40e] hechas; `--profile=ara` las activa. El criterio se cumple en lanes y VLEN para AXPY y Pathfinder small, pero no en el eje de latencia; queda una 4.0-F (interfaz CVA6–Ara y latencia de memoria) |
 | 4.1 | Casos, perfil RAVE por ROI y formatos (incluidos los de IME) | Sin empezar |
 | 4.2 | Geometría por operando genérica (factor 2 y 4) | Sin empezar |
 | 4.3 | Perfil FP64/FP32 usado por las cargas | Sin empezar |
@@ -187,3 +187,4 @@ nueva las usa):
 [f40c]: <Fase 4.0-C - Ruta de memoria y entrega por beats.md>
 [f40d]: <Fase 4.0-D - SlideUnit al ritmo de Ara.md>
 [f40d2]: <Fase 4.0-D2 - Stores por beats.md>
+[f40e]: <Fase 4.0-E - Latencias y cierre.md>
