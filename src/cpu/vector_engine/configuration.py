@@ -218,6 +218,8 @@ class VlsuConfiguration:
     vrf_inputs_per_lane: int = 1
     predicate_entries: int = 0
     task_entries: int = 4
+    load_block_bytes: int = 0
+    store_block_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -414,6 +416,8 @@ class VpuConfiguration:
             "integer_multiply_unit": self.lane.integer_multiply_unit,
             "lane_predicate_entries": self.lane.predicate_entries,
             "memory_max_block_bytes": self.vlsu.max_block_bytes,
+            "memory_load_block_bytes": self.vlsu.load_block_bytes,
+            "memory_store_block_bytes": self.vlsu.store_block_bytes,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
             "memory_predicate_entries": self.vlsu.predicate_entries,

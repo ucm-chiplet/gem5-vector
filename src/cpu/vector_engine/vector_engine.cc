@@ -171,7 +171,8 @@ VectorEngine::makeConfiguration(const Params &params)
     config.vlsu = {params.memory_max_block_bytes, params.memory_active_blocks,
                    params.memory_vrf_inputs_per_lane,
                    params.memory_predicate_entries,
-                   params.memory_task_entries};
+                   params.memory_task_entries, params.memory_load_block_bytes,
+                   params.memory_store_block_bytes};
     // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
     // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
     // sus predicados a la vez. Cero se resuelve a ese mínimo.

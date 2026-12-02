@@ -306,6 +306,9 @@ struct VlsuParameters
     // 3.4-B y 3.4-C). Sus bloques se planifican en orden de programa y
     // comparten activeBlocks.
     uint32_t taskEntries = 1;
+    // Optional, smaller unit-stride blocks for timing experiments.
+    uint32_t loadBlockBytes = 0;
+    uint32_t storeBlockBytes = 0;
 };
 
 /**

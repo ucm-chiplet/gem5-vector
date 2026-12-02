@@ -112,6 +112,12 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  !parameters.vrfInputsPerLane || !parameters.predicateEntries,
              "VLSU requires positive block, byte, VRF input and predicate "
              "limits");
+    for (const auto bytes : {parameters.loadBlockBytes,
+                             parameters.storeBlockBytes}) {
+        fatal_if(bytes && (bytes > parameters.maxBlockBytes || bytes % 8),
+                 "Directional VLSU block limits must be multiples of 8 "
+                 "within the common limit");
+    }
     fatal_if(address_bits != 32 && address_bits != 64,
              "VLSU requires a 32-bit or 64-bit target address width");
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
@@ -221,7 +227,11 @@ AraVLSU::acceptTask(const MemoryTask &task)
     }
     auto &state = tasks.back();
     state.task = task;
-    state.limits = {parameters.maxBlockBytes, boundaries, addressMask};
+    const auto direction_limit = task.memory.direction == MemoryDirection::Load
+        ? parameters.loadBlockBytes : parameters.storeBlockBytes;
+    state.limits = {direction_limit ? direction_limit
+                                    : parameters.maxBlockBytes,
+                    boundaries, addressMask};
     state.elementBytes =
         VectorSupport::elementBytes(task.memory.elementWidthBits);
     if (task.memory.direction == MemoryDirection::Load) {

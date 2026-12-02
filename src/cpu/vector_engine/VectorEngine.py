@@ -200,6 +200,12 @@ class VectorEngine(ClockedObject):
     memory_max_block_bytes = Param.UInt32(
         64, "Maximum bytes per unit-stride block and block buffer"
     )
+    memory_load_block_bytes = Param.UInt32(
+        0, "Optional smaller unit-stride load block (zero uses common limit)"
+    )
+    memory_store_block_bytes = Param.UInt32(
+        0, "Optional smaller unit-stride store block (zero uses common limit)"
+    )
     memory_active_blocks = Param.UInt32(
         4, "VLSU blocks in flight per task, from planning to close"
     )
