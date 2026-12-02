@@ -8,7 +8,8 @@ La integración funcional de MinorCPU y VPU del hito 1 está cerrada. El hito 2
 incorpora concurrencia aritmética, coma flotante de 32 bits (FP32) y recursos
 con capacidad y tiempos explícitos. El 3 permite solapar trabajo escalar,
 memoria y cálculo vectorial, utilizando resultados parciales (chaining).
-El 4 añade precisión mixta y evaluación de clústeres. El 5 completa el
+El 4 valida la fidelidad temporal frente a Ara y añade precisión mixta
+para GEMM y evaluación de clústeres. El 5 completa el
 repertorio vectorial necesario para ejecutar micro-kernels, álgebra lineal
 de BLIS y los bloques de atención seleccionados.
 
@@ -23,7 +24,7 @@ específicas y criterios de comparación, sin ampliar por ello el hito 2.
 | --- | --- | --- |
 | 2. Concurrencia aritmética, FP32 y recursos temporizados | Anchos, recursos finitos, concurrencia independiente, FPU, memoria por bloques y red modular. | Dependencias por instrucción completa; memoria serializada; sin predicación. |
 | 3. Solapamiento escalar-vectorial, chaining y memoria concurrente | Predicación, resultados tipados, chaining, memoria concurrente, progreso escalar con comandos vectoriales pendientes, colectivos y preparación para clústeres. | Precisión mixta, nuevos formatos y repertorio ampliado en 4--5. |
-| 4. Precisión mixta y evaluación de clústeres | FP16, BF16, FP32/FP64, conversiones, acumulación, segmentados, compactación, familia strided y evaluación temporal y de clústeres. | Completar cobertura de kernels e instrucciones habituales en el 5. |
+| 4. Fidelidad temporal, precisión mixta y evaluación de clústeres | Sensibilidad pareada con Ara, perfil FP64/FP32 usado por las cargas, BF16 con acumulador FP32, retorno escalar, familia strided, registros completos y primer experimento de clústeres. | Completar cobertura de kernels e instrucciones habituales en el 5; IME en hitos posteriores. |
 | 5. Repertorio RVV y ejecución de kernels BLIS y atención | Enteras, máscaras, reducciones, permutaciones, memoria irregular e integración de bibliotecas. | No implica completar RVV ni ejecutar cualquier aplicación. |
 
 El repertorio de instrucciones de los hitos 2--5 parte de un análisis
@@ -50,7 +51,7 @@ Recorrido del documento:
 
 - [Hito 2: Concurrencia aritmética, FP32 y recursos temporizados](#hito-2-concurrencia-aritmética-fp32-y-recursos-temporizados).
 - [Hito 3: Solapamiento escalar-vectorial, chaining y memoria concurrente](#hito-3-solapamiento-escalar-vectorial-chaining-y-memoria-concurrente).
-- [Hito 4: Precisión mixta y evaluación de clústeres](#hito-4-precisión-mixta-y-evaluación-de-clústeres).
+- [Hito 4: Fidelidad temporal, precisión mixta y evaluación de clústeres](#hito-4-fidelidad-temporal-precisión-mixta-y-evaluación-de-clústeres).
 - [Hito 5: Repertorio RVV y ejecución de kernels BLIS y atención](#hito-5-repertorio-rvv-y-ejecución-de-kernels-blis-y-atención).
 - [Dependencias y entregas](#dependencias-y-entregas-entre-hitos).
 
@@ -69,7 +70,7 @@ El [plan de benchmarks][benchmarks] concreta la campaña acordada y sus fichas.
 | --- | --- | --- |
 | 2 | Recursos finitos y métricas para explicar servicio del VRF, FUs, memoria y red. | O2, O6. |
 | 3 | Chaining, memoria concurrente, progreso escalar observable y fronteras de clústeres y colectivos reutilizables para futuros caminos IME. | O2, O3, O6. |
-| 4 | Formatos/precisión mixta y primer experimento parametrizable de clústeres, con perfiles numéricos y temporales. | O1, O2, O3, O6. |
+| 4 | Modelo temporal que sigue en magnitud los cambios de Ara, perfil por ROI de las cargas, precisión mixta para GEMM y primer experimento parametrizable de clústeres. | O1, O2, O3, O6. |
 | 5 | Cargas y repertorio RVV seleccionados, con ROI y demanda medida para preparar ports y comparar candidatos. | O1, O2, O6. |
 | Líneas coordinadas | Especificación/ports IME, candidatos T1/T3 y estudio de modo T2, calibración y DSE planar/3D. | O1--O6. |
 
@@ -136,7 +137,7 @@ autoriza accesos de memoria o excepciones de elementos desactivados.
 | 1 cerrado | Captura de `vta/vma` y conservación fuera del rango escrito; offload sin predicación y configuración de referencia `m1`. No acredita todas las variantes. |
 | 2 | Respetar `tu/ta` y capturar `mu/ma` sin predicación. Fijar la matriz SEW×LMUL en 2.1 y ejecutar suma y memoria con grupos enteros y fraccionales del perfil al cerrar 2.2. Mantener y extender ese soporte en las fases posteriores. |
 | 3 | Fase 3.2: integrar `mu/ma`, escrituras parciales y memoria predicada, conservando las garantías de tail y el perfil LMUL heredado. |
-| 4 | Ampliar la geometría a EEW/EMUL distintos en conversiones y acumulación; mantener las políticas y cerrar las combinaciones que requieren sus casos. |
+| 4 | Ampliar la geometría a EEW/EMUL distintos por operando (widening BF16, registros completos y strided), diseñada para factor 2 y 4; mantener las políticas y cerrar las combinaciones que requieren sus casos. |
 | 5 | Completar la campaña acordada de LMUL y tail para el repertorio y los kernels seleccionados, con evidencia por combinación. No aplaza el soporte comprometido en 2--4. |
 
 Los factores `m1/m2/m4/m8` y `mf2/mf4/mf8` son **objetivos acordados de
@@ -208,8 +209,9 @@ registran aparte, sin confundir la FMA vectorial con una operación de tile.
   ejecución especulativa. Cualquier necesidad de esos mecanismos requiere
   una propuesta específica; no se activa lógica en `future/` por anticipado.
 - Se trabaja en modo SE. La fidelidad temporal respecto a RTL Ara requiere
-  una referencia concreta; el 4 incluye comprobación y ajuste de perfiles,
-  sin atribuir equivalencia de ciclos por el nombre Ara-like.
+  una referencia concreta. El 4 empieza con una fase (4.0) que exige que
+  gem5 siga en magnitud los cambios de hardware de Ara (sensibilidad
+  pareada); no se atribuye equivalencia de ciclos por el nombre Ara-like.
 
 ## Hito 2: Concurrencia aritmética, FP32 y recursos temporizados
 
@@ -1154,85 +1156,143 @@ baseline; no se presupone una instrucción de comparación o carga especial
 de máscaras adicional. La máscara usa un bit por elemento, no una palabra
 por elemento, aunque aquí el buffer se sobredimensiona para esa carga.
 
-## Hito 4: Precisión mixta y evaluación de clústeres
+## Hito 4: Fidelidad temporal, precisión mixta y evaluación de clústeres
 
 ### Objetivo y alcance
 
-Ejecutar casos de cálculo científico y aprendizaje automático que almacenan
-datos y calculan con distintas precisiones, incluidas acumulaciones en un
-formato de mayor precisión que las entradas. Medir error numérico y tiempos
-de ejecución, y comparar una organización plana de lanes con un primer
-reparto acotado de esas lanes en dos clústeres: grupos con recursos locales
-e interfaces de comunicación.
+Revisión aprobada por el usuario el 2 de diciembre de 2026, a partir de
+la [propuesta de actualización del hito 4][propuesta-h4]. Sustituye al
+alcance anterior, que daba prioridad a FP16/BF16 y a una evaluación
+temporal al final del hito.
 
-Dar prioridad a FP16 y BF16, las conversiones entre precisiones y la
-acumulación en un formato más amplio. Mantener FP32 y ampliar el subconjunto
-FP64 de AXPY del hito 3 para cálculo científico. Incorporar accesos
-segmentados y compactación de datos sobre los mecanismos del hito 3.
+Conseguir que el modelo **reproduzca en magnitud** los cambios de
+hardware de Ara en lanes, VLEN y tamaño de carga. Sobre esa base:
+
+- ejecutar el repertorio FP64/FP32 y de movimientos que domina las cargas
+  caracterizadas;
+- incorporar la precisión mixta que usan los casos ML y el futuro GEMM con
+  IME: entradas BF16 con acumulador FP32;
+- comparar una organización plana con un primer reparto de las lanes en
+  dos clústeres, con un modelo temporal validado.
+
+Atiende O1 (perfil por ROI), O2 (temporización validada), O3 (plana
+frente a dos clústeres) y O6 (criterio pareado reproducible).
+
+La revisión se apoya en tres evidencias:
+
+| Evidencia | Qué muestra | Consecuencia para el hito |
+| --- | --- | --- |
+| Perfil dinámico de RiVEC con RAVE Extended (equipo de RAVE, 1-dic-2026) | Unit-stride, FP64/FP32 con FMA y movimientos/reducciones reparten el trabajo a partes iguales; `vle64.v`, `vmv1r.v`, `vfmacc.vv` y `vmv.v.i` aparecen en 8 de 12 aplicaciones; no hay FP16, BF16 ni widening FP | El perfil FP64/FP32 y los movimientos van primero |
+| Cobertura estática de RiVEC, BLIS y CSA/HCA (24-nov-2026) | Los huecos son instrucciones FP sencillas, movimientos y el retorno escalar; varias instrucciones del alcance anterior no las usa ninguna carga | Se cierra la lista de instrucciones por uso real o por IME |
+| Sensibilidad pareada Ara RTL frente a gem5 (2-dic-2026) | El signo y el orden de los cambios coinciden; la magnitud no: AXPY ve el 7--30 % del efecto de las lanes y Pathfinder tiny lo exagera 1,4--2,9 veces | La calibración pasa al principio (4.0) y condiciona 4.7 |
+
+Las cifras de RAVE se midieron sobre la ejecución completa, con
+VLEN = 16384 y sin la sección de dependencias. La fase 4.1 las repite por
+ROI antes de usarlas para cerrar el perfil.
+
+**IME.** IME no se implementa en este hito y su revisión aún no está
+fijada (véanse los [objetivos][objetivos]). Pero el hito conserva lo que
+reutilizará el GEMM con IME aunque hoy no tenga otro usuario:
+
+- geometría por operando genérica, para un acumulador más ancho que las
+  entradas y que ocupa varios registros;
+- familia strided en los cuatro EEW, base de una carga de tile 2D;
+- registros completos de 1, 2, 4 y 8;
+- acumulación widening BF16;
+- un micro-kernel GEMM RVV de referencia en el formato de IME.
 
 El cierre incorpora MatMul con `vfmacc.vv`, `vfredosum.vs`, `vlse64.v`,
-`vmv.v.i` y `vmv1r.v`, además de memoria/configuración heredadas. La
-familia strided se completa en este hito, junto a 4.2 y 4.5; los
-movimientos se adelantan como dependencias concretas de MatMul, no como
-incorporación completa del repertorio del 5. Indexed permanece en el 5.
-
-La selección cubre todas las operaciones que usen los casos acordados,
-incluidos movimiento, configuración, formas escalares y auxiliares. No se
-limita a añadir una multiplicación FP16 aislada. Tampoco se exige completar
-todo el repertorio FP ni ejecutar un framework ML completo en este hito.
-
-Los trabajos de [precisión mixta][mixed-precision] y [BF16][bf16-ml]
-justifican dar peso a almacenar con menos bits y calcular/acumular con más
-precisión. El [estudio de FP8][fp8] motiva evaluar ese formato. Son
-referencias para seleccionar casos; no definen instrucciones RISC-V.
+`vmv.v.i` y `vmv1r.v`, además de la memoria y configuración heredadas. La
+familia strided se completa en este hito. Indexed permanece en el 5.
 
 | Perfil | Objetivo funcional del hito 4 | Referencia y límite |
 | --- | --- | --- |
-| FP32 y FP64 | Aritmética, FMA, comparación, reducción y conversiones del perfil seleccionado. | RVV; soporte por operación y forma, sin prometer todo FP. |
-| FP16 / binary16 | Movimiento, conversión con FP32, aritmética habitual y acumulación FP32. | Semántica de Zvfh/Zvfhmin; revisar dependencias escalares y formas `.vf`. |
-| BF16 | Conversión con FP32 y multiplicación-acumulación con destino FP32. | Zvfbfmin/Zvfbfwma; no interpretar BF16 como FP16 ni inventar todas las operaciones BF16. |
-| FP8 E4M3/E5M2 | Evaluación obligatoria de representación, error, conversión y vía de ejecución para un caso ML. | Perfil experimental separado; fijar codificación y ruta software o extensión antes de anunciar offload. |
-| FP4 de la ruta CSA seleccionada | Revisar representación, escalas, empaquetado y vía de cálculo del indexador. | Dependencia del benchmark, con ruta explícita; no implica instrucciones FP4 nativas ni ejecutar MoE. |
+| FP64 y FP32 | Lista cerrada de 4.3 y reducciones de 4.4, en las formas que usan las cargas. | RVV 1.0; no promete todo FP. |
+| BF16 | Conversión con FP32 y multiplicación-acumulación con destino FP32, formas `.vv` y `.vf`. | Zvfbfmin, Zvfbfwma y Zfbfmin; no se interpreta BF16 como FP16 ni se suponen operaciones BF16 genéricas. |
+| FP16 | Sólo el subconjunto widening (`vfwmacc`, `vfwcvt.f.f.v`, `vfncvt.f.f.w` con FP32) y sólo si la propuesta IME admite FP16. | Zvfh; la aritmética FP16 no widening sale del hito. |
+| FP8 E4M3/E5M2 | Evaluación numérica reproducible para un caso ML y como candidato de formato IME. | Ruta por software; no habilita opcodes nativos. |
+| FP4 de la ruta CSA seleccionada | Representación, escalas, empaquetado y coste de adaptación del indexador. | No implica instrucciones FP4 ni ejecutar MoE. |
 
-FP16 y BF16 ocupan 16 bits pero no son intercambiables. El descriptor de
-operación debe distinguir el formato; SEW=16 por sí solo no lo identifica.
-Para FP8 u otro formato solicitado por un caso, la fase 4.1 decide una ruta
-reproducible. Una conversión hecha por software no se contabiliza como una
-instrucción vectorial nativa de ese formato ni habilita opcodes nuevos.
+FP16 y BF16 ocupan 16 bits pero no son intercambiables: el descriptor de
+operación distingue el formato y SEW=16 por sí solo no lo identifica. Una
+conversión hecha por software no cuenta como instrucción vectorial nativa.
 
-### Fase 4.1. Cerrar casos ML/HPC, formatos y dependencias
+### Fase 4.0. Fidelidad temporal frente a Ara
 
-Incluir MatMul en los casos ejecutables del hito y fijar los 9 tipos RVV
-de su kernel, incluidos `vsetivli`, strided, movimientos y reducción
-ordenada. Mantener escalares la preparación y la verificación con las
-opciones del plan de benchmarks; sus auxiliares RVV exteriores no se
-añaden al perfil. El inventario comunicado está en ese plan.
+Aplicar, en este orden, los cambios del [informe de sensibilidad
+pareada][pareado], §8:
 
-Concretar los micro-kernels de widening, geometría y formatos y una primera
-selección de kernels densos de BLIS compatibles con el hito. Para CSA/HCA
-de DeepSeek V4 Flash, identificar operandos, formatos y etapas aislables
-para referencias numéricas y experimentos de precisión. La ejecución de
-los bloques de atención seleccionados corresponde al 5.
+1. **Comprobación de direcciones al inicio** de cada acceso unit-stride,
+   antes de emitir sus bloques, conservando faults precisos. Hoy la
+   comprobación progresiva serializa cargas consecutivas e impide encadenar
+   la carga con la FPU.
+2. **Transporte de memoria de la VPU en ráfagas:** una petición por tramo
+   contiguo, beats del ancho del puerto y concurrencia suficiente para
+   cubrir la latencia. Como paso previo puede usarse un perfil con más
+   paquetes en vuelo.
+3. **Ruta de memoria de la VPU propia**, con ancho 4·lanes B/ciclo y
+   separada de la de Minor.
+4. **SlideUnit con la ley de Ara:** unos 7 ciclos fijos y 2 por palabra.
+5. Calibración de la **latencia fija** de la ruta de memoria.
+
+Cada cambio entra como perfil opcional. El valor por defecto sólo cambia
+cuando el perfil supera la campaña pareada y la regresión. La campaña del
+informe (`campaign.py`, `campaign_axpy.py`) es la prueba de aceptación.
+
+Añadir en Ara un eje de **latencia de memoria** (por ejemplo, un retardo
+AXI delante de la L2 de `ara_soc`) y repetir el contraste con MatMul y con
+el caso de vectores cortos de 4.1 en cuanto Ara los ejecute con la misma
+geometría.
+
+Incluir también los pendientes del hito 3: casos con máscara y WAW con
+memoria y slides en la regresión, y el micro-kernel de progreso escalar
+intercalado frente a consecutivo.
+
+**Criterio de la fase:**
+- mismo signo que Ara en todos los ejes;
+- razón Δgem5/ΔAra entre 0,8 y 1,25 al variar las lanes entre 2 y 16 en
+  Pathfinder (tiny y small) y AXPY;
+- la misma razón con VLEN en régimen de caudal y en al menos dos tamaños
+  de carga.
+
+Si los cambios 1 y 2 se alargan, el equipo puede limitar el criterio a las
+lanes en AXPY y Pathfinder small sin bloquear 4.1--4.6. La fase 4.7 sí
+exige el criterio en las lanes.
+
+### Fase 4.1. Casos, perfil y formatos
+
+Fijar los casos ejecutables del hito:
+
+- **MatMul**, con sus 9 tipos RVV.
+- **Un caso de vectores cortos de RiVEC.** Streamcluster (FP32, 11 tipos,
+  ocupación del 34 % en RAVE). Jacobi-2D (FP64 con `vfslide1*.vf`) queda
+  como alternativa si el equipo prefiere un caso FP64.
+- **Un micro-kernel GEMM BF16 → FP32 en RVV**, adaptado de la estructura de
+  los kernels `rviv`/`sifive_rvv` porque BLIS no tiene ruta BF16. Se
+  declara como adaptación y es la referencia del futuro port IME.
+- **Primeros kernels GEMM reales de BLIS**, eligiendo la ruta: `rviv`
+  necesita adelantar `vxor.vv`; `sifive_rvv` usa strided, `vfmv.v.f` y
+  `m4`. Decidir también si entran los complejos.
+- **Etapas CSA/HCA aislables**, con referencias numéricas por etapa.
 
 Para cada caso registrar formato almacenado, formato de cálculo,
 acumulador, salida, redondeo, rango de entradas, tolerancia y todas sus
-instrucciones. Cerrar el subconjunto de widening/narrowing y operaciones
-FP necesario; ninguna dependencia de los casos declarados ejecutables en
-el 4 se aplaza al 5. Las referencias o etapas de CSA/HCA que necesiten un
-repertorio más amplio se identifican como preparación para su integración
-en el 5, no como bloques completos ejecutados en este hito.
+instrucciones. Obtener su **perfil RAVE por ROI con VLEN = 4096**: sin
+glibc, sin inicialización ni verificación. Ese perfil cierra la lista de
+instrucciones.
 
-Inventariar soporte de decoder, estado escalar, adaptadores numéricos y
-toolchain para FP16/BF16. Seleccionar también un experimento FP8 y concretar
-su representación y ejecución. Si precisa una extensión ajena al perfil
-existente, su propuesta debe definirla y aprobarse antes de implementarla;
-la evaluación numérica sigue siendo una entrega aunque no haya offload.
-La revisión de formatos incluye FP4 cuando corresponda a la ruta de CSA
-elegida. El [informe de DeepSeek][deepseek], secciones 2.3.4 y 5.2.1,
-describe BF16/FP8 en KV y FP4 en su indexador. Se verificará la etapa
-concreta; no se deducen sus operandos de la precisión global del checkpoint.
+Fijar de forma provisional los **formatos de entrada de IME** (BF16, FP16,
+FP8, int8). Esa decisión determina si entra el subconjunto widening FP16
+de 4.6 y si la geometría de 4.2 se activa con factor 4. Si una
+representación FP8/FP4 requiere una extensión ajena al perfil, su
+propuesta debe aprobarse antes de implementarla. La evaluación numérica
+sigue siendo una entrega aunque no haya offload.
 
-### Fase 4.2. Geometría y ejecución con anchos distintos
+Para CSA/HCA, consultar las secciones 2.3.4 y 5.2.1 del [informe de
+DeepSeek][deepseek] y verificar la etapa concreta; no se deducen sus
+operandos de la precisión global del checkpoint.
+
+### Fase 4.2. Geometría por operando
 
 Ampliar descriptores y validación de EEW/EMUL por operando, acceso al VRF,
 fragmentación y dependencias por rangos. Una instrucción puede leer
@@ -1240,116 +1300,145 @@ elementos de un ancho y escribir otro; no basta reutilizar SEW para todas
 sus fuentes y destinos. Mantener el layout por bytes del proyecto y
 documentar restricciones de grupos y solapamiento.
 
-Incorporar las extensiones enteras y operaciones widening/narrowing que
-exijan los casos elegidos, junto con conversiones FP16--FP32 y FP32--FP64
-en ambos sentidos. El cierre conserva predicación, chaining, capacidad
-finita y publicación arquitectónica segura con geometrías diferentes.
-No requiere añadir todas las variantes widening/narrowing de RVV.
+La geometría se diseña **genérica** en el factor entre anchos (2 y 4),
+porque el acumulador de IME tiene la misma forma. En este hito sólo se
+activa el factor 2, con las instrucciones widening/narrowing de 4.6.
+Cubre también los registros completos, con `evl` y EMUL fijos por la
+instrucción y no por `vtype`, y los accesos strided con EEW distinto de SEW.
 
-La matriz de esta fase amplía el perfil LMUL heredado del 2 para los casos
-de precisión mixta. Incluye EMUL por fuente/destino y su límite de ocho
-registros, partes no utilizadas del registro fraccionario y `tu/ta/mu/ma`
-según la operación. Una ampliación de geometría no activa por sí sola
-todas las combinaciones SEW×LMUL. La geometría por operando cubre también
-los accesos strided de 4.5 cuyo EEW difiere de SEW.
+La matriz amplía el perfil LMUL heredado del 2. Incluye EMUL por fuente y
+destino y su límite de ocho registros, las partes no utilizadas de un
+registro fraccionario y `tu/ta/mu/ma` según la operación. No se activan
+todas las combinaciones SEW×LMUL. No entran instrucciones enteras
+widening/narrowing ni `vzext`/`vsext`.
 
-### Fase 4.3. FPU con varios formatos y conversiones
+### Fase 4.3. FPU: perfil FP64/FP32 usado por las cargas
 
-Reutilizar las formas FP64 de AXPY del 3 y ampliar su matriz; no se exige
-reimplementar sus contratos de escalar FP, acumulador o flags.
+Reutilizar las formas FP64 de AXPY del 3 y ampliar su matriz con la lista
+cerrada siguiente, que es la que usan RiVEC, BLIS y CSA/HCA:
 
-Registrar FP16, FP32 y FP64 como perfiles explícitos, y BF16 para sus
-operaciones especificadas. La CPU captura el escalar en su formato correcto;
-el backend no identifica tipos sólo por tamaño. Completar movimiento y
-conversión, incluidas las rutas escalares necesarias para las formas `.vf`.
+| Grupo | Instrucciones y formas |
+| --- | --- |
+| Aritmética | `vfadd`, `vfsub`, `vfmul`, `vfdiv`, en `.vv` y `.vf` |
+| Mínimo y máximo | `vfmin.vf`, `vfmax.vv`, `vfmax.vf` |
+| Raíz | `vfsqrt.v` |
+| FMA | `vfmacc.vv/.vf`, `vfmadd.vv/.vf`, `vfmsub.vf`, `vfmsac.vf`, `vfnmsac.vf` |
+| Inyección de signo | `vfsgnjn.vv` (`vfneg.v`) y `vfsgnjx.vv` (`vfabs.v`) |
+| Movimiento | `vfmv.v.f` |
 
-Como base del perfil, incluir suma, resta, multiplicación, división,
-mínimo/máximo, comparación y FMA para los formatos IEEE seleccionados.
-La raíz y las estimaciones de recíproco/raíz recíproca se incluyen en las
-formas que necesiten los casos. Para BF16, usar las conversiones
-`vfwcvtbf16.f.f.v` y `vfncvtbf16.f.f.w` y la acumulación de su extensión;
-no dar por existentes suma o división BF16 genéricas en RVV base.
+Las comparaciones FP (`vmflt`, `vmfle`) necesitan destino de máscara. Sólo
+entran si el caso elegido en 4.1 las usa; si no, quedan en el 5.
 
-El cierre deja una matriz por formato, operación y forma. Flags, casos
-especiales y redondeo siguen la instrucción concreta. Los auxiliares de
-gem5 que ya calculan un formato no acreditan soporte desde CPU.
+La CPU captura el escalar en su formato correcto y el backend no
+identifica tipos sólo por tamaño. Flags, casos especiales y redondeo
+siguen la instrucción concreta. Los auxiliares de gem5 que ya calculan un
+formato no acreditan soporte desde CPU. El cierre deja una matriz por
+formato, operación y forma.
 
-### Fase 4.4. Acumulación y reducciones de precisión mixta
+Quedan fuera, porque ninguna carga las usa:
+- `vfnmacc`, `vfnmadd`, `vfnmsub` y las formas sin usuario de
+  `vfmsub`/`vfmsac`/`vfnmsac`;
+- `vfsgnj` y las formas `.vf` de la inyección de signo;
+- `vfrec7.v` y `vfrsqrt7.v`;
+- las conversiones FP32↔FP64.
 
-Incorporar FMA con lectura del destino y acumulador de mayor precisión:
-FP16 a FP32 y BF16 a FP32; añadir FP32 a FP64 para el perfil científico.
-Usar las operaciones definidas por las extensiones correspondientes, como
-`vfwmacc` y `vfwmaccbf16`, junto con FMA del mismo ancho `vfmacc`.
-El adaptador debe respetar la fusión y el redondeo que indique cada una.
+### Fase 4.4. Reducciones y retorno escalar
 
-Para MatMul, cerrar `vfmacc.vv` FP64 y la reducción `vfredosum.vs` FP64.
-Esta última usa los recursos colectivos de 3.6, con semilla y resultado en
-el elemento 0 de sus registros y orden de suma según RVV; no sustituir
-la reducción ordenada por un árbol arbitrario. Al activarla, la fase local
-de la 3.6-C pasa a las FU de la lane y el paso entre lanes ocupa el recurso
-de slides, como en Ara (compromiso de la
-[3.6-C](<hito3/Fase 3.6-C - Trabajo colectivo.md>)).
+Para MatMul, cerrar `vfredosum.vs` FP64. Usa los recursos colectivos de
+3.6, con semilla y resultado en el elemento 0 de sus registros y orden de
+suma según RVV; no se sustituye la reducción ordenada por un árbol
+arbitrario. Al activarla, la fase local de la 3.6-C pasa a las FU de la
+lane y el paso entre lanes ocupa el recurso de slides, como en Ara
+(compromiso de la [3.6-C](<hito3/Fase 3.6-C - Trabajo colectivo.md>)).
 
-Integrar reducciones de suma ordenada/no ordenada y mínimo/máximo del
-perfil, y las widening que se necesiten para precisión mixta. Definir
-tratamiento de máscara, inicialización, resultado y combinación de
-contribuciones sin asumir un árbol válido para todas las operaciones.
+Añadir `vfredusum.vs` (BLIS `dotv`, normalización de CSA/HCA) y
+`vfredmax.vs` (BLIS `amaxv`, softmax). Definir máscara, inicialización,
+resultado y combinación de contribuciones sin suponer un árbol válido para
+todas las operaciones. Quedan fuera `vfredmin.vs` y las reducciones
+widening, que no tienen usuario.
+
+Activar el **retorno escalar a Minor** (N4 del contrato 3.2-D) con
+`vfmv.f.s` como primera productora, y `vfmv.s.f`. Lo necesitan
+Streamcluster, la mayor parte de BLIS y las reducciones cuyo resultado
+consume la CPU.
+
+### Fase 4.5. Memoria y movimientos
+
+Incorporar las dependencias auxiliares de MatMul: `vlse64.v`, `vmv.v.i` y
+`vmv1r.v`. La CPU captura base, stride e inmediato; VLSU y VRF ejecutan el
+acceso o movimiento con los contratos de dependencias, orden, faults y
+drain existentes.
+
+Ampliación aprobada el 3 de noviembre de 2026 y mantenida el 2 de
+diciembre:
+- completar la familia strided, cargas `vlse8/16/32/64.v` y stores
+  `vsse8/16/32/64.v`, en los anchos y perfiles EEW/EMUL que fije 4.2;
+- añadir strides negativos y nulos, y faults por elemento según la sección
+  *Vector Strided Instructions* del manual RVV 1.0;
+- respetar la predicación, el orden y la memoria concurrente del hito 3.
+
+Las cargas usan 32 y 64 bits; los de 8 y 16 se conservan para las tiles de
+baja precisión de IME. Los bloques de 2.4 sólo se reutilizan si los
+elementos son contiguos; el resto de casos define su propia agrupación o
+accede por elemento.
+
+Incorporar los **registros completos** `vl<n>re<eew>.v`, `vs<n>r.v` y
+`vmv<n>r.v` con n = 1, 2, 4 y 8. Los de un registro los usan los spills de
+las cargas; los de varios, el acumulador de IME. Comparten mecanismo y sólo
+difieren en el número de registros.
+
+Los **segmentados** quedan condicionados a una decisión de 4.1:
+- los unit-stride de dos campos, si se eligen los GEMM complejos de BLIS;
+- los strided de 2--8 campos, si se elige el `packm` de `sifive_rvv` o el
+  empaquetado de paneles para IME los necesita.
+
+Si entran, cerrar grupos de destino, máscara por segmento, reanudación y
+faults; no aplicar sin revisión el contrato de una carga con un solo
+destino.
+
+`vcompress.vm` sale del hito: no lo usan RiVEC ni BLIS, el top-k de
+CSA/HCA puede resolverse en escalar y pertenece al 5, e IME no lo
+necesita. Indexed y las formas de movimiento restantes siguen en el 5.
+
+### Fase 4.6. Precisión mixta para GEMM y calidad numérica
+
+Incorporar BF16 según el [capítulo BF16 del manual][manual-bf16]:
+
+| Instrucción | Sección | Semántica que se conserva |
+| --- | --- | --- |
+| `vfwcvtbf16.f.f.v` | Zvfbfmin - Vector BF16 Converts | BF16 → FP32 exacta; SEW distinto de 16 reservado |
+| `vfncvtbf16.f.f.w` | Zvfbfmin - Vector BF16 Converts | FP32 → BF16 con redondeo según `frm` |
+| `vfwmaccbf16.vv`, `vfwmaccbf16.vf` | Zvfbfwma - Vector BF16 widening mul-add | Producto sin redondear sumado al acumulador FP32, un único redondeo según `frm` |
+| `flh`, `fsh`, `fcvt.s.bf16`, `fcvt.bf16.s` | Zfbfmin - Scalar BF16 Converts | Dependencia escalar de la forma `.vf` |
+
+Si 4.1 fija FP16 como formato de IME, añadir sólo el subconjunto
+widening: `vfwmacc` FP16→FP32 en `.vv` y `.vf`, `vfwcvt.f.f.v` y
+`vfncvt.f.f.w` entre FP16 y FP32, con la captura escalar de Zfhmin. La
+aritmética FP16 no widening no entra en el hito.
+
+El adaptador debe respetar la fusión y el redondeo de cada instrucción.
 El cierre permite recorrer carga--cálculo--acumulación--conversión--store
 con chaining y gestionar correctamente sus dependencias y flags.
 
-### Fase 4.5. Datos intercalados y compactación
-
-Incorporar también las dependencias auxiliares de MatMul: `vlse64.v`,
-`vmv.v.i` y `vmv1r.v`. CPU captura base, stride e inmediato; VLSU y VRF
-ejecutan el acceso o movimiento con los contratos de dependencias, orden,
-faults y drain existentes.
-
-Ampliación aprobada el 3 de noviembre de 2026: completar en este hito la
-familia strided, cargas `vlse8/16/32/64.v` y stores `vsse8/16/32/64.v`,
-para los anchos y perfiles EEW/EMUL que fije 4.2. Sobre la generación de
-direcciones de `vlse64.v`, incorporar stores strided, strides negativos y
-nulos, y faults por elemento según la sección *Vector Strided
-Instructions* del manual RVV 1.0. Respetar la predicación, el orden y la
-memoria concurrente del hito 3. Los bloques de 2.4 sólo se reutilizan si
-los elementos son contiguos; el resto de casos define su propia agrupación
-o accede por elemento. Indexed y las formas de movimiento restantes siguen
-en el hito 5.
-
-Incorporar al menos cargas/stores unit-stride de dos campos para los anchos
-seleccionados, útiles para pares o datos complejos intercalados. Cerrar
-grupos de destino, máscara por segmento, reanudación y faults; no aplicar
-sin revisión el contrato de una carga con un solo destino.
-
-Añadir `vcompress.vm` para el caso de filtrado/compactación acordado,
-reutilizando máscaras y transporte entre lanes. Especificar rangos,
-solapamiento, tail y restricciones de `vstart`. Otros números de campos y
-segmentados strided/indexed entran sólo si los casos de 4.1 los requieren.
-
-### Fase 4.6. Calidad numérica y operadores ML
-
-Acordar con el equipo evidencia para error, redondeo, subnormales,
+Acordar con el equipo la evidencia para error, redondeo, subnormales,
 overflow/underflow, NaN y flags de las operaciones seleccionadas. Registrar
-por separado error del formato, algoritmo y aproximaciones de biblioteca.
-Para FP8, fijar variante exacta, escalado, saturación/conversión y acumulador
-antes de comparar resultados o costes.
+por separado el error del formato, del algoritmo y de las aproximaciones
+de biblioteca. Para FP8, fijar variante exacta, escalado,
+saturación/conversión y acumulador, y registrar también lo que necesitaría
+IME. En FP4 se documentan además empaquetado, escalas y coste de
+conversión del indexador elegido.
 
-Las etapas de CSA/HCA se describen por las operaciones que requieren.
-Normalización y funciones de biblioteca, como la exponencial usada en
-softmax, necesitan una ruta y un criterio de error explícitos, no un opcode
-RVV supuesto. Su integración va en el 5 cuando dependa de selección,
-indexación, enteras, máscaras o permutaciones aún no admitidas. En FP4 se
-documentan además empaquetado, escalas y coste de conversión del indexador
-elegido. El cierre distingue kernel ejecutable, referencia y experimento
-de formato; no los anuncia como un mismo nivel de soporte.
+Normalización y funciones de biblioteca, como la exponencial de softmax,
+necesitan una ruta y un criterio de error explícitos, no un opcode RVV
+supuesto. Su integración va en el 5 cuando dependa de selección,
+indexación, enteras, máscaras o permutaciones aún no admitidas. El cierre
+distingue kernel ejecutable, referencia y experimento de formato.
 
-### Fase 4.7. Evaluación temporal y primer experimento con clústeres
+### Fase 4.7. Primer experimento con clústeres
 
-Comprobar perfiles por formato: latencia, intervalo de iniciación,
-ocupación, ancho de transferencia y presión sobre VRF, memoria y red.
-Contrastar tendencias de cargas de cómputo y memoria con una referencia
-identificada o límites analíticos. Registrar supuestos y ajustar perfiles
-cuando haya evidencia; no dejar la interpretación de rendimiento para
-después de medir los kernels del 5.
+**Condición de entrada:** el criterio de 4.0 se cumple al variar las
+lanes. Una comparación de organizaciones es un cambio de hardware, y sin
+esa condición su magnitud no es interpretable.
 
 Concretar un primer modelo de dos clústeres de lanes detrás de las
 interfaces del 3, con recursos y enlaces finitos y reglas de progreso.
@@ -1357,6 +1446,13 @@ Compararlo con la organización plana manteniendo constantes lanes totales,
 VLEN, repertorio y recursos cuya influencia no se quiera estudiar. La
 propuesta fijará qué es local y qué se comparte; no implica duplicar
 automáticamente VLSU o frontend.
+
+Cargas:
+- **AXPY:** limitada por caudal.
+- **MatMul:** cálculo y reducción.
+- **El caso de vectores cortos:** latencias fijas e interfaz CPU--VPU.
+- **El GEMM BF16 de referencia:** ancho de banda de paneles y reducción
+  entre lanes, que reutilizará T1 con IME.
 
 Dos clústeres es el punto inicial para comprobar esas fronteras, no una
 constante arquitectónica ni una partición física final. La configuración
@@ -1366,58 +1462,79 @@ Clústeres, puertos de memoria y red se combinan desde la configuración con
 las interfaces preparadas en los hitos 2 y 3; no se exige implementar una
 topología adicional.
 
-El cierre exige equivalencia funcional y métricas comparables de tráfico
-local/remoto, espera y ocupación. Una configuración con dos etiquetas sobre
-el mismo crossbar sin fronteras de recursos no demuestra clusterización.
-No se compromete una familia completa de topologías ni equivalencia exacta
-de ciclos con Ara.
-El control plano/jerárquico de esta fase compara organización lógica. No
-se denomina comparación planar/3D hasta incorporar una partición tecnológica
-y costes calibrados o escenarios de sensibilidad explícitos.
+El cierre exige:
+- equivalencia funcional;
+- métricas comparables de tráfico local/remoto, espera y ocupación;
+- el tráfico colectivo (reducciones, multicast) separado del resto.
+
+Una configuración con dos etiquetas sobre el mismo crossbar sin fronteras
+de recursos no demuestra clusterización. No se compromete una familia
+completa de topologías ni equivalencia exacta de ciclos con Ara. El
+control plano/jerárquico compara organización lógica; no se denomina
+comparación planar/3D hasta incorporar una partición tecnológica y costes
+calibrados o escenarios de sensibilidad explícitos.
 
 ### Fase 4.8. Consolidación y entrega al hito 5
 
-Cerrar matrices de formato--operación--forma--ancho y kernel--dependencias,
-con evidencia acordada y perfiles temporales. Incluir configuración de
-clústeres, límites de precisión mixta y rutas reales de FP8/FP4. Documentar
-cómo añadir una operación a una FPU existente sin duplicar protocolos globales.
+Cerrar las matrices de formato--operación--forma--ancho y
+kernel--dependencias, con evidencia acordada y perfiles temporales.
+Incluir:
+- la configuración de clústeres y los perfiles temporales aceptados en 4.0;
+- los límites de la precisión mixta y las rutas reales de FP8/FP4;
+- una **tabla de cobertura dinámica**: fracción de las instrucciones de la
+  ROI de RiVEC (perfil RAVE) que admite el modelo.
 
-Reunir la ejecución y evidencia de MatMul, con todas sus dependencias
-resueltas en el 4. Mantener AXPY y Pathfinder dentro del soporte heredado.
+Documentar cómo añadir una operación a una FPU existente sin duplicar
+protocolos globales.
 
-El hito 5 recibe una base numérica y de transporte implementada, no sólo
-una lista de formatos posibles. Sus nuevas instrucciones reutilizan
-conversión, máscaras, chaining, ejecución colectiva, retiro y transporte.
-Las dependencias pendientes de bibliotecas se registran con su fase del 5.
+Reunir la ejecución y evidencia de MatMul, del caso de vectores cortos y
+del GEMM BF16, con todas sus dependencias resueltas en el 4. Mantener AXPY
+y Pathfinder dentro del soporte heredado. Registrar para la línea IME qué
+piezas del hito reutilizará: geometría, strided, registros completos,
+acumulación widening y GEMM de referencia.
+
+El hito 5 recibe una base numérica, de transporte y temporal implementada,
+no sólo una lista de formatos posibles.
 
 ### Criterios de cierre del hito 4
 
-- MatMul ejecuta los 9 tipos RVV del kernel con preparación y verificación
-  escalares y resultado contrastado, incluida su reducción ordenada FP64,
-  carga strided y movimientos auxiliares.
-- La familia strided `vlse*`/`vsse*` tiene recorrido completo en los anchos
-  y perfiles aprobados, con predicación, faults y drain.
-- FP16, BF16, FP32 y FP64 tienen perfiles explícitos y recorridos completos
-  para las operaciones acordadas, incluidas sus dependencias escalares.
-- Funcionan conversiones y acumulaciones de precisión mixta con sus reglas
-  de grupos, redondeo, flags, predicación y chaining.
-- Los casos acordados de ML/HPC, segmentados y compactación tienen todas
-  sus instrucciones necesarias dentro del perfil ejecutable.
-- FP8 tiene una evaluación reproducible y una ruta de ejecución declarada;
-  se distingue el experimento numérico del soporte de instrucciones nativas.
-- Los formatos de las etapas CSA/HCA seleccionadas, incluido FP4 cuando
-  corresponda, tienen representación y coste de adaptación declarados.
-- La organización plana y la de dos clústeres conservan resultados y ofrecen
-  métricas comparables, con recursos temporizados y capacidades finitas.
-- La evidencia numérica y temporal identifica supuestos, límites y las
-  dependencias de bibliotecas que completará el 5.
+- **Fidelidad temporal:** el criterio pareado de 4.0 se cumple en
+  Pathfinder y AXPY; los cambios aceptados son el perfil por defecto.
+- **MatMul:** ejecuta los 9 tipos RVV del kernel con preparación y
+  verificación escalares y resultado contrastado, incluida su reducción
+  ordenada FP64, la carga strided y los movimientos auxiliares.
+- **Caso de vectores cortos y GEMM BF16:** se ejecutan con verificación
+  escalar, y su perfil RAVE por ROI coincide con los tipos ejecutados en
+  gem5.
+- **Strided:** la familia `vlse*`/`vsse*` tiene recorrido completo en los
+  cuatro EEW y en los perfiles aprobados, con predicación, faults y drain.
+- **Registros completos** de 1, 2, 4 y 8 con su geometría fija.
+- **FP64/FP32:** tienen la matriz de 4.3 completa.
+- **BF16:** tiene conversiones y acumulación widening con sus reglas de
+  grupos, redondeo, flags, predicación y chaining, incluida la dependencia
+  escalar de `.vf`.
+- **FP16:** sólo es criterio si 4.1 lo eligió como formato de IME, y sólo
+  en su subconjunto widening.
+- **Retorno escalar:** está activo con `vfmv.f.s` y una reducción cuyo
+  resultado consume la CPU.
+- **Segmentados:** sólo son criterio si 4.1 los incluyó.
+- **FP8:** tiene una evaluación reproducible y una ruta declarada; se
+  distingue el experimento numérico del soporte de instrucciones nativas.
+- **CSA/HCA:** los formatos de las etapas seleccionadas, incluido FP4
+  cuando corresponda, tienen representación y coste de adaptación
+  declarados.
+- **Clústeres:** la organización plana y la de dos clústeres conservan
+  resultados y ofrecen métricas comparables, con el perfil temporal de
+  4.0.
+- **Supuestos y límites:** la evidencia numérica y temporal identifica
+  supuestos, límites y las dependencias de bibliotecas que completará el 5.
 
-### Ejemplo al cierre: FP16 con acumulador FP32 y salida FP16
+### Ejemplo al cierre: BF16 con acumulador FP32 y salida BF16
 
-Entradas: `a0=N>0`, `a1=A16`, `a2=B16`, `a3=C32` y
-`a4=D16`. A16/B16 son IEEE binary16 y C32 contiene el acumulador FP32
-inicial. El bloque actualiza C32 mediante una multiplicación-acumulación
-fusionada y convierte su resultado a FP16 en D16.
+Entradas: `a0=N>0`, `a1=A16`, `a2=B16`, `a3=C32` y `a4=D16`. A16 y B16
+son BF16 y C32 contiene el acumulador FP32 inicial. El bloque actualiza
+C32 mediante una multiplicación-acumulación fusionada y convierte su
+resultado a BF16 en D16.
 
 ```asm
 vsetvli t0, a0, e16, m1, tu, mu
@@ -1426,27 +1543,31 @@ vle16.v v2, (a2)
 vsetvli zero, t0, e32, m2, tu, mu
 vle32.v v8, (a3)
 vsetvli zero, t0, e16, m1, tu, mu
-vfwmacc.vv v8, v1, v2
+vfwmaccbf16.vv v8, v1, v2
 vsetvli zero, t0, e32, m2, tu, mu
 vse32.v v8, (a3)
 vsetvli zero, t0, e16, m1, tu, mu
-vfncvt.f.f.w v4, v8
+vfncvtbf16.f.f.w v4, v8
 vse16.v v4, (a4)
 ```
 
-`v8--v9` forman el grupo FP32; `v1`, `v2` y `v4` no se solapan
-con él. Las configuraciones e16/m1 y e32/m2 tienen el mismo VLMAX y
-conservan el número de elementos de este bloque. `vfwmacc` redondea la
-operación fusionada en FP32; la conversión posterior redondea a FP16.
-
-Para un bloque de tres elementos, A16=[1,2,3], B16=[0.5,1.5,2]
-y C32 inicial=[10,20,30] producen C32=D16=[10.5,23,36]. Estos valores
-concretos son representables exactamente en ambos formatos.
-
-Requiere el perfil FP16 con estas operaciones de Zvfh y grupos de dos
-registros habilitados. No representa BF16 ni instrucciones FP8/FP4. El
-mismo código sirve para comparar organización plana y dos clústeres:
-cambian los recursos y el transporte, no las instrucciones ni el resultado.
+- **Registros:** `v8--v9` forman el grupo FP32; `v1`, `v2` y `v4` no se
+  solapan con él.
+- **Configuración:** las configuraciones e16/m1 y e32/m2 tienen el mismo
+  VLMAX y conservan el número de elementos del bloque. Las dos
+  instrucciones BF16 exigen SEW=16.
+- **Redondeo:** `vfwmaccbf16` suma el producto sin redondear al acumulador
+  y redondea una vez en FP32. La conversión posterior redondea a BF16
+  según `frm`.
+- **Valores:** para un bloque de tres elementos, A16=[1,2,3],
+  B16=[0.5,1.5,2] y C32 inicial=[10,20,30] producen
+  C32=D16=[10.5,23,36]. Estos valores son representables exactamente en
+  ambos formatos: tienen como mucho 5 bits significativos y BF16 tiene 8.
+- **Lo que requiere:** el perfil BF16 de 4.6 y grupos de dos registros. No
+  representa FP16 ni instrucciones FP8/FP4.
+- **Uso en 4.7:** el mismo código sirve para comparar la organización
+  plana y la de dos clústeres. Cambian los recursos y el transporte, no las
+  instrucciones ni el resultado.
 
 ## Hito 5: Repertorio RVV y ejecución de kernels BLIS y atención
 
@@ -1460,6 +1581,8 @@ sobre los mecanismos y formatos de los hitos 2--4.
 La campaña de [micro-kernels, BLIS y CSA/HCA][benchmarks] determina la
 selección. [RiVEC][rivec] y [TSVC][tsvc] quedan como bibliografía de apoyo,
 sin convertirse en suites acordadas ni en un ranking universal de opcodes.
+Las excepciones son Pathfinder, AXPY y MatMul y el caso de vectores cortos
+del 4; el perfil RAVE de RiVEC orienta la selección, no la sustituye.
 El conjunto siguiente se cerrará según las dependencias reales de esas
 cargas, con compilador, opciones, entradas y ROI fijados.
 
@@ -1473,9 +1596,9 @@ exactos. Añadir una familia no autoriza automáticamente todas sus variantes.
 | Comparación y selección | `vmseq`, `vmsne`, `vmslt[u]`, `vmsle[u]`, `vmerge`; movimientos `vmv`. | Máscaras, escrituras parciales y retorno escalar. |
 | Operaciones de máscara | `vmand.mm`, `vmor.mm`, `vmxor.mm`, `vmnand.mm`, `vcpop.m`, `vfirst.m`. | Máscaras empaquetadas y ejecución colectiva. |
 | Reducciones enteras | `vredsum.vs`, `vredmin[u].vs`, `vredmax[u].vs`. | Contribuciones entre lanes y resultado final. |
-| FP habitual | `vfsub`, `vfmin`, `vfmax`, `vfmacc`, `vfsqrt.v`; formas `.vf` pertinentes. | FPU y formatos del 4; completar las formas que falten. |
+| FP habitual | Formas de `vfsub`, `vfmin`, `vfmax`, `vfsqrt.v` y FMA que no entraron en la lista de 4.3. | FPU y formatos del 4; completar las formas que falten. |
 | Comparación y conversión FP | `vmfeq`, `vmfne`, `vmflt`, `vmfle`; `vfcvt.x.f.v`, `vfcvt.xu.f.v`, `vfcvt.f.x.v`, `vfcvt.f.xu.v`. | Perfiles del 4, máscaras, redondeo y flags. |
-| Reducciones FP | `vfredosum.vs`, `vfredusum.vs`, `vfredmin.vs`, `vfredmax.vs`. | Perfil numérico del 4 y ejecución colectiva del 3. |
+| Reducciones FP | `vfredmin.vs` y las formas de `vfredosum`/`vfredusum`/`vfredmax` que falten respecto al 4. | Perfil numérico del 4 y ejecución colectiva del 3. |
 | Permutaciones | `vslideup`, `vslidedown`, `vrgather`. | Ejecución entre lanes y red modular. |
 | Memoria irregular | `vluxei*`, `vsuxei*`, para los anchos de datos/índices aprobados; reutiliza `vlse*`/`vsse*` del 4. | VLSU concurrente, direccionamiento y faults. |
 
@@ -1484,7 +1607,8 @@ ancho codificado de memoria. La tabla no afirma que todo nombre tenga
 formas `.vv`, `.vx` y `.vi`; sólo se admitirán las definidas por el manual.
 El perfil entero conservará los cuatro anchos. Las filas FP incluyen soporte
 que ya entrega el 4: se reutiliza y sólo se completan las formas adicionales
-que exijan los kernels del 5. FP16/BF16 y FP64 no vuelven a aplazarse.
+que exijan los kernels del 5. FP64, FP32 y BF16 no vuelven a aplazarse.
+La aritmética FP16 sólo entra si una carga del 5 la usa.
 
 ### Fase 5.1. Cerrar el perfil y los kernels de referencia
 
@@ -1530,8 +1654,8 @@ máscara, tail, solapamientos y restricciones de
 `vstart`; no se hereda sin revisión el recorrido de una suma elemento a
 elemento. La red y el estado colectivo se reutilizan desde 3.6.
 
-Reutilizar las sumas FP ordenadas/no ordenadas y mínimo/máximo del perfil
-del 4, ampliando sólo formas necesarias. El cierre incluye redondeo, flags
+Reutilizar las sumas FP ordenadas/no ordenadas y el máximo del perfil del
+4, ampliando sólo formas necesarias. El cierre incluye redondeo, flags
 y recursos finitos, con evidencia específica para el orden de combinación.
 
 ### Fase 5.4. Integración FP y funciones de biblioteca
@@ -1562,8 +1686,9 @@ Extender la generación de direcciones con índices, manteniendo
 por separado ancho del dato y ancho del índice. No se promete cualquier
 combinación EEW/EMUL por compartir nombre de familia. El cierre exige que
 el nuevo direccionamiento respete predicación, orden, faults y control de
-capacidad ya resueltos en el hito 3. Los segmentados y la compactación del
-4 se reutilizan, sin redefinir su control para el nuevo direccionamiento.
+capacidad ya resueltos en el hito 3. Los segmentados del 4, si entraron,
+se reutilizan sin redefinir su control para el nuevo direccionamiento.
+`vcompress.vm` entra con `vrgather` sólo si una carga del 5 lo usa.
 
 ### Fase 5.6. Validación del repertorio y evaluación de kernels
 
@@ -1636,7 +1761,7 @@ vse32.v v8, (a2)
 ```
 
 Actualiza `C[i,j] += A[i,k] * B[k,j]` con FMA. Esta operación numérica
-ya pertenece al perfil del hito 4 cuando se admite esa forma; en el 5 se
+ya pertenece al perfil del hito 4 (fase 4.3); en el 5 se
 integra con el resto de instrucciones y bibliotecas de las cargas elegidas.
 Es un paso ilustrativo de cálculo denso, no un kernel BLIS completo ni
 un bloque de atención. La integración real debe identificar packing,
@@ -1648,7 +1773,8 @@ Las fases son un orden de integración, no un permiso para habilitar
 comportamientos inseguros temporalmente. 3.1 precede a máscaras y resultados
 nuevos; 3.3 y 3.4 convergen en 3.5. La ejecución colectiva depende de los
 contratos tipados y de la red modular. El 4 empieza con la arquitectura
-del 3 cerrada; 4.2--4.4 coordinan geometría, formatos y acumulación.
+del 3 cerrada y con la fidelidad temporal (4.0), que condiciona 4.7;
+4.2--4.6 coordinan geometría, formatos y acumulación.
 El 5 amplía el repertorio y las bibliotecas sobre esa base; los casos
 ejecutables comprometidos en el 4 no dependen de una implementación del 5.
 La preparación para clústeres se considera desde 3.1 al diseñar identidad
@@ -1662,7 +1788,7 @@ habilitan efectos jóvenes sin resolver las garantías del comando anterior.
 | --- | --- | --- |
 | Cierre del 2 | Repertorio del hito y Pathfinder, recursos y perfiles, identidad, propiedad, límites y observabilidad. | Contratos a ampliar para rangos, predicación, escalares, colectivos y memoria concurrente. |
 | Cierre del 3 | AXPY con el subconjunto FP64/FMA, chaining, memoria concurrente, progreso escalar, predicación, colectivos, publicación segura y fronteras para clústeres. | Ampliación de perfiles numéricos del 4, repertorio del 5 y experimento de clústeres. |
-| Cierre del 4 | MatMul con strided y movimientos auxiliares, familia strided completa, perfiles FP, precisión mixta, calidad numérica y evaluación temporal/de clústeres. | Formas adicionales, integración BLIS y CSA/HCA del 5; alcance real de los experimentos FP8/FP4. |
+| Cierre del 4 | Criterio pareado con Ara; MatMul, caso de vectores cortos y GEMM BF16; familia strided y registros completos; perfil FP64/FP32; BF16 con acumulador FP32; retorno escalar; calidad numérica y experimento de clústeres. | Formas adicionales, integración BLIS y CSA/HCA del 5; alcance real de FP8/FP4; formatos y geometría que use IME. |
 | Cierre del 5 | Repertorio y kernels acordados con evidencia por forma, formato y ancho. | Instrucciones no cubiertas, restricciones y experimentos posteriores. |
 
 ## Fuera del compromiso de estos hitos
@@ -1672,11 +1798,15 @@ RVV requieren otra priorización. También quedan fuera renombramiento/ROB
 por defecto, una familia completa de redes/clústeres y equivalencia exacta
 de ciclos con una implementación Ara concreta.
 
-Los subconjuntos de widening/narrowing, FP16/BF16, segmentados y compresión
-descritos sí pertenecen al 4, junto con evaluación numérica y temporal y el
-primer experimento con clústeres. Otros formatos de ML se seleccionan por
-los casos de 4.1, con su semántica y vía de ejecución explícitas. Estas
-exclusiones no aplazan requisitos de las variantes anunciadas como soporte.
+El widening BF16, la familia strided, los registros completos y el
+retorno escalar sí pertenecen al 4, junto con la fidelidad temporal, la
+evaluación numérica y el primer experimento con clústeres. La revisión del
+2 de diciembre de 2026 sacó del 4 lo que no usa ninguna carga ni IME:
+aritmética FP16 no widening, conversiones FP32↔FP64, reducciones widening,
+`vfredmin`, `vfrec7`/`vfrsqrt7` y `vcompress`. Vuelven si una carga los
+usa. Otros formatos de ML se seleccionan por los casos de 4.1, con su
+semántica y vía de ejecución explícitas. Estas exclusiones no aplazan
+requisitos de las variantes anunciadas como soporte.
 
 ## Continuidad de investigación y líneas paralelas
 
@@ -1753,3 +1883,5 @@ de modificar código. No se reabre el baseline cerrado como fase preliminar.
 [flash]: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash
 [deepseek]: https://arxiv.org/html/2606.19348
 [objetivos]: <Objetivos a medio y largo plazo.md>
+[propuesta-h4]: <hito4/README.md#revisión-del-alcance-2-de-diciembre-de-2026>
+[pareado]: <hito4/README.md#sensibilidad-pareada-con-ara>

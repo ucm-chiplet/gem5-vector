@@ -101,10 +101,16 @@ Antes de implementar o ejecutar, fijar:
   como adaptación de BLIS y conserva una referencia RVV comparable.
 
 El hito 4 utiliza kernels BLIS que quepan en su perfil para estudiar FMA,
-precisión, geometría y recursos. El 5 completa la selección de operaciones,
-formas y dependencias de biblioteca. Admitir FP16 o BF16 en la VPU no prueba
-que la versión elegida de BLIS ofrezca esas rutas: deben identificarse o
-proponerse como adaptaciones explícitas.
+precisión, geometría y recursos. Su fase 4.1 elige la ruta: `rviv`
+necesita adelantar `vxor.vv`; `sifive_rvv` usa strided, `vfmv.v.f` y
+`m4`, y su `packm` usa stores segmentados strided. El 5 completa la
+selección de operaciones, formas y dependencias de biblioteca.
+
+BLIS `a8037cf` no tiene rutas RISC-V FP16 ni BF16. El hito 4 incorpora
+un **micro-kernel GEMM BF16 → FP32** adaptado de la estructura de sus
+kernels RVV, declarado como adaptación. Sirve como caso de precisión mixta
+y como referencia RVV del futuro port IME, con la misma función, entradas
+y formato.
 
 ## 3. LLM: CSA y HCA de DeepSeek V4 Flash
 
@@ -179,6 +185,18 @@ o trazas, fijar versión, formato, captura de instrucciones/valores/rangos y
 lo que realmente representa cada evento. Esta documentación no certifica
 que esas herramientas o ports estén implementados en este repositorio.
 
+**Estado a 2 de diciembre de 2026.** El equipo de RAVE ha perfilado los 12
+benchmarks de RiVEC en cuatro tamaños con RAVE Extended (repositorio
+`rvv-profiler/Profiling`). Ese perfil orientó la [revisión del hito
+4][hito4]. Tiene tres limitaciones:
+- usa una sola región global, que incluye glibc, inicialización y
+  verificación;
+- mide con VLEN = 16384;
+- aún no tiene las distribuciones de dependencias.
+
+Para las cargas del 4 se pide un perfil por ROI con VLEN = 4096, la
+geometría por defecto del modelo.
+
 Registrar instrucciones y formas, distribución de `vl`, SEW/LMUL,
 reutilización de operandos y C, patrones de acceso y tamaño de los datos.
 Relacionar esos perfiles con demanda de bancos, FUs, memoria y red. La
@@ -207,7 +225,7 @@ hardware real necesita una correspondencia de configuración explícita.
 | --- | --- |
 | 2 | Micro-kernels del soporte de este hito y Pathfinder: unit-stride, anchos, ALU/FP32, slide1 y mínimo entero de 32 bits. Pathfinder exige sólo los 7 tipos RVV de su kernel. No exige repetir el baseline cerrado. |
 | 3 | Predicación, chaining y memoria concurrente; AXPY con el subconjunto FP64/FMA anticipado; infraestructura colectiva y fronteras preparadas para clústeres. |
-| 4 | Precisión mixta/widening y reducciones FP; MatMul con strided y movimientos auxiliares; primeros kernels BLIS; referencias por etapas CSA/HCA; comparación plana/dos clústeres. |
+| 4 | Sensibilidad pareada con Ara RTL (Pathfinder, AXPY y, cuando Ara los ejecute, MatMul y el caso de vectores cortos); MatMul con strided y movimientos auxiliares; Streamcluster como caso de vectores cortos (Jacobi-2D como alternativa); micro-kernel GEMM BF16 → FP32 de referencia para IME; primeros kernels BLIS; referencias por etapas CSA/HCA; comparación plana/dos clústeres. |
 | 5 | Completar micro-kernels del perfil, integración BLIS e integración de CSA/HCA con las dependencias de cada ROI resueltas. |
 | Líneas coordinadas | Caracterización, ports RVV/IME, plantillas candidatas y sus perfiles; calibración y DSE posteriores con comparaciones equivalentes. |
 
@@ -304,7 +322,8 @@ la tabla del kernel. No se atribuye esa comprobación a esta revisión.
   contexto; FPU/VRF reservan operandos y resultado; los flags vuelven en la
   finalización y Minor los aplica al retirar. No se adelanta todo FP64,
   precisión mixta ni otras formas FMA del 4.
-- **Hito 4:** 4.1 fija el perfil de MatMul; 4.3--4.4 integran
+- **Hito 4:** 4.0 usa Pathfinder y AXPY como prueba de aceptación de la
+  fidelidad temporal. 4.1 fija el perfil de MatMul; 4.3--4.4 integran
   `vfmacc.vv` y `vfredosum.vs` FP64 con el transporte colectivo de 3.6.
   La 4.5 incorpora `vlse64.v`, `vmv.v.i` y `vmv1r.v` como dependencias
   del kernel. Independientemente del perfil mínimo de MatMul, se conserva
@@ -362,11 +381,15 @@ Cada benchmark tendrá una ficha antes de su implementación, con:
 9. Objetivo O1--O6, plantilla y escenario: control planar o partición 3D,
    costes tecnológicos usados y fuente de calibración, cuando correspondan.
    Separar recursos lógicos constantes y recursos aumentados bajo presupuesto.
+10. Perfil RAVE de la ROI (instrucciones, VL/VLMAX, memoria) y, si hay
+    referencia RTL, la sensibilidad pareada: el mismo parámetro variado en
+    Ara y en gem5 y la razón Δgem5/ΔAra por eje.
 
 Los tamaños y el método de ejecución en gem5 se acordarán para que cada ROI
 sea manejable y representativa del mecanismo estudiado. RiVEC y TSVC siguen
-siendo referencias bibliográficas para priorizar instrucciones; no forman
-parte de la campaña confirmada ni sus frecuencias sustituyen medirla.
+siendo referencias bibliográficas para priorizar instrucciones, salvo los
+casos adelantados (Pathfinder, AXPY y MatMul) y el caso de vectores cortos
+del 4. Sus frecuencias no sustituyen medir la ROI de cada carga.
 
 La semántica de instrucciones sigue el manual oficial. Las bibliotecas y
 artículos definen las cargas; no alteran las reglas RVV. Esta revisión sólo
@@ -380,3 +403,4 @@ actualiza documentación: no crea pruebas, scripts ni adaptaciones de código.
 [rvv]: https://riscv.github.io/riscv-unified-db/manual/html/isa/isa_20240411/chapters/v-st-ext.html
 [objetivos]: <Objetivos a medio y largo plazo.md>
 [rivec]: https://github.com/RALC88/riscv-vectorized-benchmark-suite
+[hito4]: <hito4/README.md>

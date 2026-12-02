@@ -23,7 +23,7 @@ acredita una implementación.
 | [Hito 1: Integración funcional de MinorCPU y VPU](hito1/README.md) | Configuración, cargas, sumas y stores vectoriales de 32 bits, con una instrucción activa. Baseline cerrado. |
 | [Hito 2: Concurrencia aritmética, FP32 y recursos temporizados](hito2/README.md) | Solapar aritmética independiente con enteros de 8/16/32/64 bits y coma flotante de 32 bits; modelar capacidad, tiempos y esperas de los recursos. |
 | [Hito 3: Solapamiento escalar-vectorial, chaining y memoria concurrente](<Plan de evolución - Hitos 2 a 5.md#hito-3-solapamiento-escalar-vectorial-chaining-y-memoria-concurrente>) | Solapar CPU, memoria y cálculo vectorial, consumir resultados parciales, aplicar máscaras y preparar clústeres con excepciones precisas. Documentos de las fases en [hito3](hito3/README.md). |
-| [Hito 4: Precisión mixta y evaluación de clústeres](<Plan de evolución - Hitos 2 a 5.md#hito-4-precisión-mixta-y-evaluación-de-clústeres>) | Ejecutar casos científicos y de aprendizaje automático con distintos formatos; medir error numérico y tiempos, y comparar organización plana y dos clústeres. |
+| [Hito 4: Fidelidad temporal, precisión mixta y evaluación de clústeres](<Plan de evolución - Hitos 2 a 5.md#hito-4-fidelidad-temporal-precisión-mixta-y-evaluación-de-clústeres>) | Que gem5 siga en magnitud los cambios de hardware de Ara; perfil FP64/FP32 usado por las cargas, BF16 con acumulador FP32 y lo que reutilizará IME; comparar organización plana y dos clústeres. Revisión del alcance y estado en [hito4](hito4/README.md). |
 | [Hito 5: Repertorio RVV y ejecución de kernels BLIS y atención](<Plan de evolución - Hitos 2 a 5.md#hito-5-repertorio-rvv-y-ejecución-de-kernels-blis-y-atención>) | Completar las instrucciones vectoriales RISC-V necesarias para ejecutar micro-kernels, álgebra lineal de BLIS y los bloques de atención CSA/HCA seleccionados. |
 
 La campaña de [benchmarks acordados][benchmarks] reúne micro-kernels RVV,
@@ -61,7 +61,8 @@ incluye una interconexión modular, inicialmente crossbar, y `vslide1up.vx`
 y `vslide1down.vx` sin máscara en los cuatro anchos. Las topologías se podrán
 comparar más adelante. Su README contiene la matriz de operaciones y
 anchos, ejemplos de cálculo y los pendientes posteriores. Widening y
-narrowing quedan fuera del 2 y se incorporan como subconjunto en el 4.
+narrowing quedan fuera del 2; el 4 incorpora el widening BF16 (y FP16
+sólo si lo usa IME).
 El primer experimento de clústeres es un punto parametrizable; no fija el
 número de grupos, memorias o FUs de las plantillas futuras. IME, las
 plantillas elegidas y la DSE tecnológica tienen propuestas propias.

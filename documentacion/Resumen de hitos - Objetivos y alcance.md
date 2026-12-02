@@ -22,7 +22,7 @@ y distribución; las antiguas listas genéricas de kernels quedan sustituidas.
 | 1. Integración funcional de MinorCPU y VPU | Ejecutar desde MinorCPU configuración, cargas, sumas y stores vectoriales de 32 bits con una instrucción activa. | Base funcional comprobada por el equipo en modo de emulación de procesos (SE). |
 | 2. Concurrencia aritmética, FP32 y recursos temporizados | Solapar aritmética vectorial independiente con enteros de 8/16/32/64 bits y coma flotante de 32 bits, y medir esperas por recursos finitos. | Unidades de cálculo, bancos y colas con tiempos explícitos; memoria por bloques y red modular. |
 | 3. Solapamiento escalar-vectorial, chaining y memoria concurrente | Mantener CPU, memoria y cálculo vectorial en progreso, usando resultados parciales y varias instrucciones de memoria en vuelo sin perder precisión de excepciones. | Predicación, progreso escalar con comandos pendientes, resultados por rangos y preparación para clústeres. |
-| 4. Precisión mixta y evaluación de clústeres | Ejecutar casos científicos y de aprendizaje automático con distintas precisiones y comparar su error numérico y tiempos en organizaciones planas y agrupadas. | FP16/BF16/FP32/FP64, conversiones, acumulación en mayor precisión y primer experimento acotado de dos clústeres. |
+| 4. Fidelidad temporal, precisión mixta y evaluación de clústeres | Que gem5 siga en magnitud los cambios de hardware de Ara; ejecutar los casos FP64/FP32 y BF16 que usan las cargas y comparar organizaciones planas y agrupadas. | Criterio pareado con Ara, perfil FP64/FP32, BF16 con acumulador FP32, strided y registros completos, retorno escalar y primer experimento acotado de dos clústeres. |
 | 5. Repertorio RVV y ejecución de kernels BLIS y atención | Cubrir las instrucciones vectoriales RISC-V que necesitan los micro-kernels, el álgebra lineal de BLIS y los bloques de atención seleccionados, y ejecutar esas cargas. | Resultados numéricos y temporales de los kernels acordados, con instrucciones, formatos y límites identificados. |
 
 **Adelanto equilibrado aprobado:** Pathfinder al finalizar el **hito 2**,
@@ -71,7 +71,7 @@ todos los casos FP; sus garantías siguen siendo requisitos del hito.
 | Hito 1 | Vector Single-Width Integer Add and Subtract. |
 | Hito 2 | Vector Single-Width Integer Multiply Instructions; Vector Single-Width Floating-Point Add/Subtract Instructions; Vector Single-Width Floating-Point Multiply/Divide Instructions; Vector Slide1down Instruction. |
 | Hito 3 | Vector Single-Width Integer Add and Subtract; Mask Register Layout. |
-| Hito 4 | Vector Widening Floating-Point Fused Multiply-Add Instructions; Narrowing Floating-Point/Integer Type-Convert Instructions; Zvfh: Vector Extension for Half-Precision Floating-Point. |
+| Hito 4 | Del [capítulo BF16, edición 20260120][manual-bf16]: Zvfbfmin - Vector BF16 Converts; Zvfbfwma - Vector BF16 widening mul-add. |
 | Hito 5 | Vector Indexed Instructions; Vector Integer Shift Instructions; Vector Integer Compare Instructions; Vector Integer Move Instructions; Vector Single-Width Integer Reduction Instructions; Integer Scalar Move Instructions; Vector Single-Width Floating-Point Fused Multiply-Add Instructions. |
 
 ### Políticas undisturbed/agnostic y LMUL
@@ -92,7 +92,7 @@ no soporte ya implementado. El baseline de referencia sigue usando `m1`.
 
 Las fases posteriores del 2 conservan ese soporte y lo extienden a las
 operaciones incorporadas según su formato. El 4 amplía la geometría para
-precisión mixta y el 5 cierra la campaña conjunta. Los ejemplos `m1/m2`
+precisión mixta e IME (factor 2 y 4) y el 5 cierra la campaña conjunta. Los ejemplos `m1/m2`
 no limitan el perfil.
 
 El [plan detallado](<Plan de evolución - Hitos 2 a 5.md#políticas-tailmáscara-y-perfiles-lmul-por-hito>)
@@ -243,51 +243,76 @@ pero eso no demuestra progreso escalar, memoria concurrente ni chaining.
 
 El [plan detallado][plan] desarrolla el bucle y la predicación con máscara.
 
-## Hito 4: Precisión mixta y evaluación de clústeres
+## Hito 4: Fidelidad temporal, precisión mixta y evaluación de clústeres
 
-**Objetivo:** ejecutar casos de cálculo científico y aprendizaje automático
-que almacenan datos y calculan con distintas precisiones, incluidas
-acumulaciones en un formato de mayor precisión que las entradas. Medir
-error numérico y tiempos de ejecución, y comparar una organización plana
-de lanes con un primer reparto acotado de esas lanes en dos clústeres,
-es decir, grupos con recursos locales e interfaces de comunicación.
+Alcance revisado el 2 de diciembre de 2026 con el perfil RAVE de RiVEC, la
+cobertura de RiVEC/BLIS/CSA-HCA y la comparación pareada con Ara RTL
+([detalle][hito4]).
 
-**Alcance:** FP16 y BF16 junto a FP32/FP64; conversiones widening/narrowing,
-FMA, acumulación en mayor precisión, comparación y reducciones del perfil.
-Por ejemplo, datos FP16/BF16 con acumulador FP32. Añade segmentados de dos
-campos, compactación y los auxiliares necesarios para sus casos ejecutables.
-La geometría amplía las combinaciones LMUL/EMUL del perfil anterior para
-estos casos, respetando políticas y límites de grupos.
+**Objetivo:** que el modelo reproduzca en magnitud los cambios de hardware
+de Ara (lanes, VLEN, tamaño de carga). Sobre esa base:
+- ejecutar el repertorio FP64/FP32 y de movimientos que domina las cargas
+  caracterizadas;
+- incorporar la precisión mixta de los casos ML y del futuro GEMM con IME,
+  BF16 con acumulador FP32;
+- comparar una organización plana con un primer reparto de las lanes en
+  dos clústeres.
 
-Evalúa FP8 y revisa FP4 del indexador CSA con representación y ruta explícitas.
-Incluye calidad numérica, perfiles temporales y comparación de una
-organización plana con un primer modelo acotado de dos clústeres. El
+**Alcance:**
+- **Fidelidad temporal (4.0):** comprobación de direcciones al inicio,
+  memoria de la VPU en ráfagas y con ruta propia, y SlideUnit a la ley de
+  Ara. Criterio: razón Δgem5/ΔAra entre 0,8 y 1,25 con mismo signo.
+- **Perfil FP64/FP32 cerrado por uso:** aritmética, mínimo/máximo, raíz,
+  variantes FMA, `vfneg`/`vfabs` y `vfmv.*`.
+- **Reducciones:** `vfredosum`, `vfredusum` y `vfredmax`, con retorno
+  escalar a Minor.
+- **Memoria y movimientos:** familia strided en los cuatro EEW y
+  registros completos de 1, 2, 4 y 8.
+- **BF16:** conversiones y `vfwmaccbf16`. FP16, sólo su subconjunto
+  widening y sólo si IME lo usa.
+
+La geometría por operando es genérica (factor 2 y 4) porque el acumulador
+de IME la necesitará. Evalúa FP8 y revisa FP4 del indexador CSA con
+representación y ruta explícitas. Los segmentados dependen de la ruta
+BLIS elegida en 4.1.
+
+El experimento de dos clústeres exige el criterio temporal de 4.0. El
 número de clústeres, los puertos de memoria y la red se combinan desde la
-configuración, sin exigir una topología adicional.
-Ese control estudia organización lógica; la comparación planar/3D requiere
-además particiones y costes tecnológicos explícitos.
+configuración, sin exigir una topología adicional. Ese control estudia
+organización lógica; la comparación planar/3D requiere además particiones
+y costes tecnológicos explícitos.
 
-**Límite de cierre:** micro-kernels de precisión/geometría, kernels BLIS
-compatibles y referencias por etapas de CSA/HCA. La integración de los
-bloques de atención corresponde al 5. Los experimentos FP8/FP4 y el soporte
-de instrucciones nativas se declaran por separado; no se exige todo FP.
+**Fuera del 4**, porque no lo usa ninguna carga ni IME:
+- aritmética FP16 no widening;
+- conversiones FP32↔FP64;
+- reducciones widening;
+- `vfredmin`;
+- `vfrec7`/`vfrsqrt7`;
+- `vcompress`.
+
+**Límite de cierre:**
+- MatMul, un caso de vectores cortos de RiVEC (Streamcluster) y un
+  micro-kernel GEMM BF16 de referencia para IME, ejecutados;
+- primeros kernels GEMM de BLIS;
+- referencias por etapas de CSA/HCA, cuya integración corresponde al 5.
+
+Los experimentos FP8/FP4 y el soporte de instrucciones nativas se declaran
+por separado. IME no se implementa en este hito.
 
 **Benchmark de cierre:** MatMul. Reutiliza el subconjunto FP64 de AXPY y
 añade `vfmacc.vv`, `vfredosum.vs`, `vlse64.v`, `vmv.v.i` y `vmv1r.v`,
-con configuración en CPU, incluido `vsetivli`. La familia strided
-`vlse*`/`vsse*` se completa en el 4, junto a 4.2 y 4.5; los movimientos
-se adelantan del 5 para cerrar este caso y el resto del repertorio,
-incluido indexed, permanece en su hito. MatMul exige los 9 tipos RVV del
-kernel, con preparación y verificación escalares; la familia strided
-completa es una ampliación independiente de ese mínimo. La fase 4.8 reúne
-su evidencia funcional y temporal.
+con configuración en CPU, incluido `vsetivli`. MatMul exige los 9 tipos
+RVV del kernel, con preparación y verificación escalares. La familia
+strided completa es una ampliación independiente de ese mínimo. La fase
+4.8 reúne su evidencia funcional y temporal junto a la del caso de
+vectores cortos y el GEMM BF16.
 
-### Ejemplo al cierre: FP16 con acumulador FP32 y salida FP16
+### Ejemplo al cierre: BF16 con acumulador FP32 y salida BF16
 
-Entradas: `a0=N>0`, `a1=A16`, `a2=B16`, `a3=C32` y
-`a4=D16`. A16/B16 son IEEE binary16 y C32 contiene el acumulador FP32
-inicial. El bloque actualiza C32 mediante una multiplicación-acumulación
-fusionada y convierte su resultado a FP16 en D16.
+Entradas: `a0=N>0`, `a1=A16`, `a2=B16`, `a3=C32` y `a4=D16`. A16 y B16
+son BF16 y C32 contiene el acumulador FP32 inicial. El bloque actualiza
+C32 mediante una multiplicación-acumulación fusionada y convierte su
+resultado a BF16 en D16.
 
 ```asm
 vsetvli t0, a0, e16, m1, tu, mu
@@ -296,27 +321,30 @@ vle16.v v2, (a2)
 vsetvli zero, t0, e32, m2, tu, mu
 vle32.v v8, (a3)
 vsetvli zero, t0, e16, m1, tu, mu
-vfwmacc.vv v8, v1, v2
+vfwmaccbf16.vv v8, v1, v2
 vsetvli zero, t0, e32, m2, tu, mu
 vse32.v v8, (a3)
 vsetvli zero, t0, e16, m1, tu, mu
-vfncvt.f.f.w v4, v8
+vfncvtbf16.f.f.w v4, v8
 vse16.v v4, (a4)
 ```
 
-`v8--v9` forman el grupo FP32; `v1`, `v2` y `v4` no se solapan
-con él. Las configuraciones e16/m1 y e32/m2 tienen el mismo VLMAX y
-conservan el número de elementos de este bloque. `vfwmacc` redondea la
-operación fusionada en FP32; la conversión posterior redondea a FP16.
-
-Para un bloque de tres elementos, A16=[1,2,3], B16=[0.5,1.5,2]
-y C32 inicial=[10,20,30] producen C32=D16=[10.5,23,36]. Estos valores
-concretos son representables exactamente en ambos formatos.
-
-Requiere el perfil FP16 con estas operaciones de Zvfh y grupos de dos
-registros habilitados. No representa BF16 ni instrucciones FP8/FP4. El
-mismo código sirve para comparar organización plana y dos clústeres:
-cambian los recursos y el transporte, no las instrucciones ni el resultado.
+- **Registros:** `v8--v9` forman el grupo FP32; `v1`, `v2` y `v4` no se
+  solapan con él.
+- **Configuración:** las configuraciones e16/m1 y e32/m2 tienen el mismo
+  VLMAX y conservan el número de elementos del bloque. Las dos
+  instrucciones BF16 exigen SEW=16.
+- **Redondeo:** `vfwmaccbf16` suma el producto sin redondear al acumulador
+  y redondea una vez en FP32. La conversión posterior redondea a BF16.
+- **Valores:** para un bloque de tres elementos, A16=[1,2,3],
+  B16=[0.5,1.5,2] y C32 inicial=[10,20,30] producen
+  C32=D16=[10.5,23,36]. Estos valores se representan exactamente en ambos
+  formatos.
+- **Lo que requiere:** el perfil BF16 de Zvfbfmin/Zvfbfwma y grupos de dos
+  registros. No representa FP16 ni instrucciones FP8/FP4.
+- **Uso en 4.7:** el mismo código sirve para comparar la organización
+  plana y la de dos clústeres. Cambian los recursos y el transporte, no las
+  instrucciones ni el resultado.
 
 ## Hito 5: Repertorio RVV y ejecución de kernels BLIS y atención
 
@@ -388,3 +416,5 @@ IME se prepara en los hitos 2--4.
 [plan]: <Plan de evolución - Hitos 2 a 5.md>
 [benchmarks]: <Plan de benchmarks.md>
 [objetivos]: <Objetivos a medio y largo plazo.md>
+[hito4]: <hito4/README.md>
+[manual-bf16]: https://docs.riscv.org/reference/isa/v20260120/unpriv/bfloat16.html

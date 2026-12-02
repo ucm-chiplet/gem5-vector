@@ -57,6 +57,13 @@ triple.
 
 ## 4. Campaña sugerida para el hito 4
 
+> **Actualización (2 de diciembre de 2026).** El contraste con Ara RTL
+> propuesto abajo ya se hizo: Pathfinder y AXPY, 2–16 lanes y VLEN
+> 2048/4096. Sus resultados motivaron la [revisión del hito 4][h4]. La
+> campaña pasa a ser la fase 4.0, con criterio de cierre pareado. `vcompress`
+> y los indexed/segmentados de la tabla de la sección 2 ya no son familias
+> del 4, salvo los segmentados que elija 4.1.
+
 Se proponen, sin crearlas, para acordarlas con el equipo:
 
 - **Contraste con Ara RTL** de Pathfinder y AXPY con la geometría por
@@ -87,3 +94,4 @@ Se proponen, sin crearlas, para acordarlas con el equipo:
 [valores]: <Valores por defecto - de hito 2 a Ara.md>
 [31d]: <Fase 3.1-D - Esquema de contratos.md>
 [revision-37]: <Fase 3.7 - Revisión de las fronteras de clúster.md>
+[h4]: <../hito4/README.md#revisión-del-alcance-2-de-diciembre-de-2026>
