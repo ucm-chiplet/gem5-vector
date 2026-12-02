@@ -70,6 +70,21 @@ namespace gem5::vector_engine
  * no lo retrasa. Un store traduce después de reunir sus datos del VRF, así
  * que su comprobación llega más tarde que la de una carga del mismo tamaño.
  *
+ * Comprobación anticipada (fase 4.0-A, earlyAddressCheck). Al aceptar una
+ * tarea unit-stride con elementos, no cancelada, la VLSU envía al backend
+ * las páginas de todo su rango [vstart, vl) con sendProbe. Si ninguna
+ * falla, la tarea informa enseguida con sendAddressCheck, aunque le falten
+ * bloques por planificar: como el addrgen de Ara, que comprueba las
+ * páginas antes de generar ráfagas. Así la aritmética posterior puede
+ * empezar y encadenarse por palabras con la carga (fase 3.5-B). Si alguna
+ * falla, el resultado se descarta y la tarea sigue el camino anterior,
+ * que encuentra el fault en el elemento exacto; con predicación la prueba
+ * incluye páginas de elementos inactivos y, si alguna falla, también se
+ * vuelve al camino anterior. La prueba nunca crea un fault ni cambia
+ * vstart. En SE la tabla de páginas sólo crece mientras la tarea está en
+ * vuelo, así que un bloque no puede fallar por traducción después de una
+ * prueba limpia. Una tarea no termina con su prueba pendiente.
+ *
  * Disponibilidad por palabras (fase 3.5-B). Si la tarea llega con
  * checkAvailability, su comando está registrado en WordAvailability y la
  * VLSU ofrece cada acceso al VRF sólo cuando su palabra lo permite: un
@@ -134,6 +149,7 @@ class AraVLSU
     using VrfWakeup = std::function<void(LaneId)>;
     using CompletionSender = std::function<void(const UnitCompletion &)>;
     using AddressCheckSender = std::function<void(CommandKey)>;
+    using ProbeSender = std::function<void(const AddressProbe &)>;
 
     // availability puede no tener slices (sin riesgos por rangos); debe
     // sobrevivir a la VLSU, como placement, que sólo atribuye bytes del
@@ -142,7 +158,7 @@ class AraVLSU
             const VlsuParameters &parameters, unsigned address_bits,
             MemorySender send_memory, BoundaryQuery query_boundaries,
             VrfWakeup wake_vrf, CompletionSender send_completion,
-            AddressCheckSender send_address_check,
+            AddressCheckSender send_address_check, ProbeSender send_probe,
             AvailabilityDirectory &availability,
             const LanePlacement &placement);
     ~AraVLSU();
@@ -166,6 +182,8 @@ class AraVLSU
     // Aviso del backend: el bloque requestId ya no puede fallar por
     // traducción (fase 3.5-A). Sólo registra el estado y programa progreso.
     void recvTranslated(const TaskKey &task, RequestId request_id);
+    // Resultado de la comprobación anticipada de la tarea (fase 4.0-A).
+    void recvProbe(const TaskKey &task, bool clean);
     void recvVrfReadResponse(const ReadResponse &response);
     void recvVrfWriteAck(const WriteAck &ack);
     void wakeup();
@@ -304,6 +322,11 @@ class AraVLSU
         std::deque<StoredPredicate> predicates;
         // Ya se informó al sequencer de que sus direcciones no fallan.
         bool addressesReported = false;
+        // Comprobación anticipada (fase 4.0-A): pendiente y, al terminar,
+        // si ninguna página falló.
+        bool probePending = false;
+        bool probeClean = false;
+        Tick probeSince = 0;
     };
 
     ModuleStats stats;
@@ -336,6 +359,9 @@ class AraVLSU
     statistics::Scalar cancelledTasks;
     statistics::Scalar peakTasks;
     statistics::Scalar rangeWaitCycles;
+    statistics::Scalar earlyAddressChecks;
+    statistics::Scalar earlyAddressCheckFallbacks;
+    statistics::Scalar earlyAddressCheckTicks;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const VlsuParameters &parameters;
@@ -345,6 +371,7 @@ class AraVLSU
     VrfWakeup wakeVrf;
     CompletionSender sendCompletion;
     AddressCheckSender sendAddressCheck;
+    ProbeSender sendProbe;
     AvailabilityDirectory &availability;
     const LanePlacement &placement;
     // Tareas aceptadas, en orden de programa.
@@ -359,6 +386,8 @@ class AraVLSU
                                AccessPhase phase);
     void recvVrfGrant(const VrfAccessKey &key);
     void validateTask(const MemoryTask &task) const;
+    // Páginas de todo el rango activo de una tarea unit-stride.
+    AddressProbe makeProbe(const TaskState &state) const;
     TaskState *findTask(CommandKey command);
     std::size_t blocksInFlight() const;
     std::size_t predicatesInUse() const;
@@ -390,8 +419,8 @@ class AraVLSU
     bool hasReadyWork() const;
     bool canPlan() const;
     bool canFinish(const TaskState &state) const;
-    // Todas las direcciones de la tarea están traducidas sin fault y aún no
-    // se ha informado al sequencer.
+    // Todas las direcciones de la tarea están traducidas sin fault, o su
+    // comprobación anticipada pasó, y aún no se ha informado al sequencer.
     static bool addressesReady(const TaskState &state);
     void evaluate();
     void handleMemoryTransfer(BlockState &block, TransferResult result);

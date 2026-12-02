@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 #include "cpu/vector_engine/common/vrf_types.hh"
 #include "cpu/vector_engine/interface/vector_completion.hh"
@@ -95,6 +96,32 @@ struct VectorMemoryRequest
                uint64_t{elements.firstElement} * elementBytes ==
                    dataRange.offset;
     }
+};
+
+/**
+ * Comprobación anticipada de las direcciones de una tarea (fase 4.0-A).
+ * La VLSU la envía al aceptar una carga o un store unit-stride, como el
+ * addrgen de Ara, que comprueba las páginas de la instrucción antes de
+ * generar sus ráfagas. pages contiene un tramo virtual por página tocada,
+ * en orden de elementos; ninguno cruza una página. La prueba traduce cada
+ * tramo con la MMU, sin crear paquetes, y sólo informa de si todos
+ * pasaron: no produce faults ni efectos. Un fault que la prueba detecte se
+ * descarta; la tarea lo encontrará después en su bloque, en el elemento
+ * exacto.
+ */
+struct AddressProbe
+{
+    TaskKey taskKey;
+    MemoryDirection direction = MemoryDirection::Invalid;
+    Addr pc = 0;
+    RequestorID requestorId = Request::invldRequestorId;
+
+    struct Page
+    {
+        Addr address = 0;
+        uint32_t bytes = 0;
+    };
+    std::vector<Page> pages;
 };
 
 enum class MemoryResponseStatus : uint8_t

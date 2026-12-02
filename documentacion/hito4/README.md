@@ -1,13 +1,13 @@
 # Hito 4: fidelidad temporal, precisión mixta y evaluación de clústeres
 
-Estado: **planificado, sin empezar.** El alcance, las fases y los criterios
+Estado: **en curso: fase 4.0.** El alcance, las fases y los criterios
 de cierre están en el [plan de evolución][plan-h4]. Aquí se guardan la
 revisión del alcance, la evidencia que la justifica y el estado de cada
 fase según avance.
 
 | Fase | Contenido | Estado |
 | --- | --- | --- |
-| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | Sin empezar |
+| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | En curso: [4.0-A][f40a] hecha; sigue 4.0-B (ráfagas) |
 | 4.1 | Casos, perfil RAVE por ROI y formatos (incluidos los de IME) | Sin empezar |
 | 4.2 | Geometría por operando genérica (factor 2 y 4) | Sin empezar |
 | 4.3 | Perfil FP64/FP32 usado por las cargas | Sin empezar |
@@ -182,3 +182,4 @@ nueva las usa):
 
 [plan-h4]: <../Plan de evolución - Hitos 2 a 5.md#hito-4-fidelidad-temporal-precisión-mixta-y-evaluación-de-clústeres>
 [entrega]: <../hito3/Entrega al hito 4 - Contratos y campaña.md>
+[f40a]: <Fase 4.0-A - Comprobación de direcciones al inicio.md>

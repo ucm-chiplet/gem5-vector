@@ -62,10 +62,32 @@ VectorMemoryBackend::FragmentState::finish(const Fault &fault,
     backend.finishTranslation(*this, fault, request, context, mode);
 }
 
+VectorMemoryBackend::ProbeState::ProbeState(VectorMemoryBackend &backend,
+                                            const AddressProbe &probe,
+                                            ThreadContext *context)
+    : backend(backend), probe(probe), context(context)
+{}
+
+void
+VectorMemoryBackend::ProbeState::markDelayed()
+{
+    panic_if(!translating, "Delayed translation without a pending probe");
+}
+
+void
+VectorMemoryBackend::ProbeState::finish(const Fault &fault,
+                                        const RequestPtr &request,
+                                        ThreadContext *context,
+                                        BaseMMU::Mode mode)
+{
+    backend.finishProbe(*this, fault, request, context, mode);
+}
+
 VectorMemoryBackend::VectorMemoryBackend(
     ClockedObject &owner, const MemoryBackendParameters &parameters,
     ContextResolver resolve_context, AccessFaultFactory access_fault,
-    ResponseSender send_response, TranslationNotifier notify_translated)
+    ResponseSender send_response, TranslationNotifier notify_translated,
+    ProbeNotifier notify_probe)
     : stats(&owner, "memory", "logical memory requests"),
       loads(&stats, "loads", statistics::units::Count::get(),
             "Accepted logical load requests"),
@@ -114,12 +136,21 @@ VectorMemoryBackend::VectorMemoryBackend(
       orderWaitTicks(&stats, "orderWaitTicks", statistics::units::Tick::get(),
                      "Ticks fragments waited for older overlapping "
                      "accesses, from the first evaluation that held them"),
+      probeRequests(&stats, "probeRequests", statistics::units::Count::get(),
+                    "Early address checks of whole tasks (phase 4.0-A)"),
+      probeTranslations(&stats, "probeTranslations",
+                        statistics::units::Count::get(),
+                        "Page translations started by early address checks"),
+      probeFaults(&stats, "probeFaults", statistics::units::Count::get(),
+                  "Early address checks that found a translation fault; "
+                  "the task falls back to per-block checks"),
       owner(owner),
       parameters(parameters),
       resolveContext(std::move(resolve_context)),
       accessFault(std::move(access_fault)),
       sendResponse(std::move(send_response)),
       notifyTranslated(std::move(notify_translated)),
+      notifyProbe(std::move(notify_probe)),
       port(*this, owner.name() + ".vector_memory"),
       progressEvent([this] { evaluate(); }, owner.name() + ".vector_memory")
 {
@@ -133,9 +164,9 @@ VectorMemoryBackend::VectorMemoryBackend(
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
     fatal_if(!resolveContext || !accessFault || !sendResponse ||
-                 !notifyTranslated,
-             "Vector memory requires context, fault, response and "
-             "translation callbacks");
+                 !notifyTranslated || !notifyProbe,
+             "Vector memory requires context, fault, response, "
+             "translation and probe callbacks");
 }
 
 VectorMemoryBackend::~VectorMemoryBackend()
@@ -240,6 +271,36 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
     }
     wakeup();
     return TransferResult::Accepted;
+}
+
+void
+VectorMemoryBackend::acceptProbe(const AddressProbe &probe)
+{
+    panic_if(!probe.taskKey.valid() ||
+                 probe.requestorId == Request::invldRequestorId ||
+                 (probe.direction != MemoryDirection::Load &&
+                  probe.direction != MemoryDirection::Store) ||
+                 probe.pages.empty(),
+             "Invalid early address check");
+    for (const auto &other : probes) {
+        panic_if(other->probe.taskKey == probe.taskKey,
+                 "Duplicate early address check");
+    }
+    auto *context = resolveContext(probe.taskKey.command.contextId);
+    panic_if(!context ||
+                 context->contextId() != probe.taskKey.command.contextId ||
+                 !context->getMMUPtr() || !context->getProcessPtr() ||
+                 !context->getSystemPtr(),
+             "Early address check has no matching SE context");
+    const Addr page_bytes = contextBoundaries(*context).pageBytes;
+    for (const auto &page : probe.pages) {
+        panic_if(!page.bytes || page.address > addressMask ||
+                     page.address % page_bytes + page.bytes > page_bytes,
+                 "Early address check range crosses a page");
+    }
+    ++probeRequests;
+    probes.push_back(std::make_unique<ProbeState>(*this, probe, context));
+    wakeup();
 }
 
 void
@@ -464,7 +525,12 @@ VectorMemoryBackend::hasReadyWork() const
             return true;
         }
     }
-    return nextToTranslate() || nextToSend();
+    for (const auto &probe : probes) {
+        if (probe->done && !probe->translating) {
+            return true;
+        }
+    }
+    return nextProbe() || nextToTranslate() || nextToSend();
 }
 
 void
@@ -483,8 +549,18 @@ VectorMemoryBackend::evaluate()
     // el mismo evento, aunque la MMU responda al instante: con una sola
     // transacción se conserva el recorrido del hito 2.
     respondFinished();
-    TransactionState *translated = nextToTranslate();
-    if (translated) {
+    // Las pruebas terminadas ya avisaron; su llamada a la MMU ha retornado.
+    probes.erase(std::remove_if(probes.begin(), probes.end(),
+                                [](const auto &probe) {
+                                    return probe->done && !probe->translating;
+                                }),
+                 probes.end());
+    // La comprobación anticipada (fase 4.0-A) usa la misma traducción por
+    // evento y tiene prioridad: adelanta la de toda una tarea.
+    TransactionState *translated = nullptr;
+    if (auto *probe = nextProbe()) {
+        startProbe(*probe);
+    } else if ((translated = nextToTranslate())) {
         startTranslation(*translated);
     }
     auto *sender = nextToSend();
@@ -513,6 +589,63 @@ VectorMemoryBackend::startTranslation(TransactionState &transaction)
         fragment.request, transaction.context, &fragment,
         translationMode(transaction));
     // finishTranslation programa progreso incluso si responde al instante.
+}
+
+VectorMemoryBackend::ProbeState *
+VectorMemoryBackend::nextProbe() const
+{
+    // Una traducción de prueba cada vez, en orden de llegada.
+    for (const auto &probe : probes) {
+        if (probe->translating) {
+            return nullptr;
+        }
+        if (!probe->done) {
+            return probe.get();
+        }
+    }
+    return nullptr;
+}
+
+void
+VectorMemoryBackend::startProbe(ProbeState &probe)
+{
+    const auto &page = probe.probe.pages[probe.nextPage];
+    probe.request = std::make_shared<Request>(
+        page.address, page.bytes, Request::Flags(0), probe.probe.requestorId,
+        probe.probe.pc, probe.probe.taskKey.command.contextId);
+    // Como en startTranslation: la MMU puede responder dentro de la llamada.
+    probe.translating = true;
+    ++probeTranslations;
+    probe.context->getMMUPtr()->translateTiming(
+        probe.request, probe.context, &probe,
+        probe.probe.direction == MemoryDirection::Load ? BaseMMU::Read
+                                                       : BaseMMU::Write);
+}
+
+void
+VectorMemoryBackend::finishProbe(ProbeState &probe, const Fault &fault,
+                                 const RequestPtr &request,
+                                 ThreadContext *context, BaseMMU::Mode mode)
+{
+    const auto expected = probe.probe.direction == MemoryDirection::Load
+                              ? BaseMMU::Read
+                              : BaseMMU::Write;
+    panic_if(!probe.translating || probe.done || probe.request != request ||
+                 probe.context != context || mode != expected,
+             "Unexpected early address check completion");
+    probe.translating = false;
+    // El fault no se registra ni se devuelve: la tarea lo encontrará al
+    // traducir su bloque. El aviso, como notifyTranslated, sale dentro de
+    // la respuesta de la MMU; la VLSU sólo registra el resultado.
+    if (fault != NoFault) {
+        ++probeFaults;
+        probe.done = true;
+        notifyProbe(probe.probe.taskKey, false);
+    } else if (++probe.nextPage == probe.probe.pages.size()) {
+        probe.done = true;
+        notifyProbe(probe.probe.taskKey, true);
+    }
+    wakeup();
 }
 
 VectorMemoryBackend::TransactionState &

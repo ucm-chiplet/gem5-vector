@@ -206,6 +206,11 @@ class VectorEngine(ClockedObject):
     memory_store_block_bytes = Param.UInt32(
         0, "Optional smaller unit-stride store block (zero uses common limit)"
     )
+    memory_early_address_check = Param.Bool(
+        False,
+        "Check the pages of a unit-stride access when the VLSU accepts it "
+        "and report its addresses as checked if none faults (phase 4.0-A)",
+    )
     memory_active_blocks = Param.UInt32(
         4, "VLSU blocks in flight per task, from planning to close"
     )

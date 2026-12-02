@@ -19,7 +19,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  MemorySender send_memory, BoundaryQuery query_boundaries,
                  VrfWakeup wake_vrf, CompletionSender send_completion,
                  AddressCheckSender send_address_check,
-                 AvailabilityDirectory &availability,
+                 ProbeSender send_probe, AvailabilityDirectory &availability,
                  const LanePlacement &placement)
     : stats(&owner, "vlsu", "memory tasks"),
       loadTasks(&stats, "loadTasks", statistics::units::Count::get(),
@@ -94,6 +94,18 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                       statistics::units::Cycle::get(),
                       "Evaluations with a VRF word access held by word "
                       "availability (phase 3.5-B)"),
+      earlyAddressChecks(&stats, "earlyAddressChecks",
+                         statistics::units::Count::get(),
+                         "Tasks whose pages passed the early address check "
+                         "(phase 4.0-A)"),
+      earlyAddressCheckFallbacks(&stats, "earlyAddressCheckFallbacks",
+                                 statistics::units::Count::get(),
+                                 "Tasks whose early address check found a "
+                                 "fault and fell back to per-block checks"),
+      earlyAddressCheckTicks(&stats, "earlyAddressCheckTicks",
+                             statistics::units::Tick::get(),
+                             "Ticks from task acceptance to a clean early "
+                             "address check, summed over earlyAddressChecks"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -102,6 +114,7 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       wakeVrf(std::move(wake_vrf)),
       sendCompletion(std::move(send_completion)),
       sendAddressCheck(std::move(send_address_check)),
+      sendProbe(std::move(send_probe)),
       availability(availability),
       placement(placement),
       predicateInput(*this),
@@ -123,9 +136,9 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
     fatal_if(!sendMemory || !queryBoundaries || !wakeVrf || !sendCompletion ||
-                 !sendAddressCheck,
-             "VLSU requires memory, boundary, VRF, completion and address "
-             "check endpoints");
+                 !sendAddressCheck || !sendProbe,
+             "VLSU requires memory, boundary, VRF, completion, address "
+             "check and probe endpoints");
 
     // Atribución por grupo (fase 3.7-C): la VLSU sigue siendo global y
     // llega al LRF de cada lane por su grupo; aquí sólo se cuenta cuántos
@@ -257,8 +270,65 @@ AraVLSU::acceptTask(const MemoryTask &task)
     if (task.cancelled || older_fault) {
         state.cancelled = true;
     }
+    // Fase 4.0-A: comprobar ya todas las páginas del acceso. Una tarea
+    // cancelada no accede a memoria y no la necesita.
+    if (parameters.earlyAddressCheck && !state.cancelled &&
+        std::holds_alternative<UnitStrideAddress>(task.memory.addressing)) {
+        state.probePending = true;
+        state.probeSince = curTick();
+        sendProbe(makeProbe(state));
+    }
     wakeup();
     return TransferResult::Accepted;
+}
+
+AddressProbe
+AraVLSU::makeProbe(const TaskState &state) const
+{
+    const auto &task = state.task;
+    AddressProbe probe;
+    probe.taskKey = task.task.key;
+    probe.direction = task.memory.direction;
+    probe.pc = task.pc;
+    probe.requestorId = task.requestorId;
+    // Mismas direcciones que planMemoryBlock: base + índice * tamaño, con
+    // el ancho del objetivo y sin desplazar la base por vstart. Un tramo
+    // termina en la frontera de página o al final del espacio.
+    const Addr page_bytes = state.limits.boundaries.pageBytes;
+    const auto &elements = task.task.elements;
+    Addr address = (task.memory.base +
+                    Addr{elements.firstElement} * state.elementBytes) &
+                   addressMask;
+    uint64_t remaining = uint64_t{elements.elementCount} * state.elementBytes;
+    while (remaining) {
+        uint64_t bytes =
+            std::min<uint64_t>(remaining, page_bytes - address % page_bytes);
+        if (addressMask - address < bytes - 1) {
+            bytes = addressMask - address + 1;
+        }
+        probe.pages.push_back({address, static_cast<uint32_t>(bytes)});
+        remaining -= bytes;
+        address = (address + bytes) & addressMask;
+    }
+    return probe;
+}
+
+void
+AraVLSU::recvProbe(const TaskKey &task, bool clean)
+{
+    auto *state = findTask(task.command);
+    // La tarea no termina con su prueba pendiente.
+    panic_if(!state || state->task.task.key != task || !state->probePending,
+             "Early address check result for an unknown VLSU task");
+    state->probePending = false;
+    state->probeClean = clean;
+    if (clean) {
+        ++earlyAddressChecks;
+        earlyAddressCheckTicks += curTick() - state->probeSince;
+    } else {
+        ++earlyAddressCheckFallbacks;
+    }
+    wakeup();
 }
 
 AraVLSU::TaskState *
@@ -789,7 +859,8 @@ AraVLSU::canFinish(const TaskState &state) const
 {
     // Todos los predicados que MaskUnit debía entregar han llegado (los de
     // una tarea con fault o cancelada se descartan al recibirlos).
-    if (state.predicatesReceived != state.predicateWords) {
+    if (state.predicatesReceived != state.predicateWords ||
+        state.probePending) {
         return false;
     }
     if (state.cancelled) {
@@ -807,8 +878,15 @@ AraVLSU::canFinish(const TaskState &state) const
 bool
 AraVLSU::addressesReady(const TaskState &state)
 {
-    if (state.addressesReported || state.fault || state.cancelled ||
-        state.nextElement != state.task.task.elements.end()) {
+    if (state.addressesReported || state.fault || state.cancelled) {
+        return false;
+    }
+    // Comprobación anticipada limpia (fase 4.0-A): ningún bloque, planificado
+    // o no, puede fallar por traducción.
+    if (state.probeClean) {
+        return true;
+    }
+    if (state.nextElement != state.task.task.elements.end()) {
         return false;
     }
     // Los bloques ya cerrados se tradujeron antes de enviarse a memoria.

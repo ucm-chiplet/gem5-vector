@@ -81,6 +81,14 @@ namespace gem5::vector_engine
  * cancelada no avisa. El aviso se emite dentro de la respuesta de la MMU:
  * el receptor sólo registra el estado y programa su progreso.
  *
+ * Comprobación anticipada (fase 4.0-A). acceptProbe recibe las páginas de
+ * una tarea entera y las traduce con la MMU, una por evento y en orden de
+ * llegada, con prioridad sobre las traducciones de los bloques. No crea
+ * paquetes ni registra faults: al terminar avisa con notifyProbe de si
+ * todas pasaron (o en la primera que falla). No hay límite de pruebas:
+ * la VLSU envía como mucho una por tarea aceptada. Cada bloque se sigue
+ * traduciendo por fragmento, porque necesita su dirección física.
+ *
  * El propietario conecta getPort(), resuelve ContextID a ThreadContext y
  * proporciona la función que construye los faults de acceso del objetivo.
  * Los faults de traducción proceden directamente de la MMU del contexto.
@@ -106,13 +114,16 @@ class VectorMemoryBackend
     using ResponseSender = std::function<void(const VectorMemoryResponse &)>;
     using TranslationNotifier =
         std::function<void(const TaskKey &, RequestId)>;
+    // Resultado de una comprobación anticipada: true si no falla ninguna.
+    using ProbeNotifier = std::function<void(const TaskKey &, bool)>;
 
     VectorMemoryBackend(ClockedObject &owner,
                         const MemoryBackendParameters &parameters,
                         ContextResolver resolve_context,
                         AccessFaultFactory access_fault,
                         ResponseSender send_response,
-                        TranslationNotifier notify_translated);
+                        TranslationNotifier notify_translated,
+                        ProbeNotifier notify_probe);
     ~VectorMemoryBackend();
 
     VectorMemoryBackend(const VectorMemoryBackend &) = delete;
@@ -121,6 +132,9 @@ class VectorMemoryBackend
     // Accepted copia petición y datos; obliga a emitir una respuesta terminal.
     // Sin entrada libre, Retry deja la petición en manos de la VLSU.
     TransferResult acceptRequest(const VectorMemoryRequest &request);
+
+    // Copia la prueba; siempre la acepta y emite un único notifyProbe.
+    void acceptProbe(const AddressProbe &probe);
 
     // Línea de caché y página del contexto, para formar bloques en la VLSU.
     // No reserva recursos ni depende de una transacción activa.
@@ -136,7 +150,8 @@ class VectorMemoryBackend
     bool
     isIdle() const
     {
-        return transactions.empty() && !progressEvent.scheduled();
+        return transactions.empty() && probes.empty() &&
+               !progressEvent.scheduled();
     }
 
   private:
@@ -225,6 +240,28 @@ class VectorMemoryBackend
         bool packetInFlight = false;
     };
 
+    /**
+     * Comprobación anticipada en curso (fase 4.0-A) y su callback de la MMU.
+     * Se elimina en un evento posterior a su último resultado, cuando la
+     * MMU ya no está dentro de finish().
+     */
+    struct ProbeState : public BaseMMU::Translation
+    {
+        VectorMemoryBackend &backend;
+        AddressProbe probe;
+        ThreadContext *context = nullptr;
+        RequestPtr request;
+        std::size_t nextPage = 0;
+        bool translating = false;
+        bool done = false;
+
+        ProbeState(VectorMemoryBackend &backend, const AddressProbe &probe,
+                   ThreadContext *context);
+        void markDelayed() override;
+        void finish(const Fault &fault, const RequestPtr &request,
+                    ThreadContext *context, BaseMMU::Mode mode) override;
+    };
+
     // Viaja en el paquete para recuperar transacción y fragmento al volver.
     // No apunta a una instrucción de CPU ni crea otro requestId lógico.
     struct ReturnState : public Packet::SenderState
@@ -256,6 +293,9 @@ class VectorMemoryBackend
     statistics::Scalar peakTransactions;
     statistics::Scalar orderWaits;
     statistics::Scalar orderWaitTicks;
+    statistics::Scalar probeRequests;
+    statistics::Scalar probeTranslations;
+    statistics::Scalar probeFaults;
     ClockedObject &owner;
     const MemoryBackendParameters &parameters;
     Addr addressMask;
@@ -263,9 +303,12 @@ class VectorMemoryBackend
     AccessFaultFactory accessFault;
     ResponseSender sendResponse;
     TranslationNotifier notifyTranslated;
+    ProbeNotifier notifyProbe;
     MemoryPort port;
     // En orden de aceptación, que es el orden de programa de los bloques.
     std::deque<std::unique_ptr<TransactionState>> transactions;
+    // Comprobaciones anticipadas, en orden de llegada (fase 4.0-A).
+    std::deque<std::unique_ptr<ProbeState>> probes;
     // Paquetes enviados sin respuesta, entre todas las transacciones.
     uint32_t packetsInFlight = 0;
     // Fragmento cuyo paquete rechazó el puerto; bloquea nuevos envíos
@@ -305,6 +348,12 @@ class VectorMemoryBackend
     bool hasReadyWork() const;
     void evaluate();
     void startTranslation(TransactionState &transaction);
+    // Prueba con una página por traducir, si ninguna anterior traduce.
+    ProbeState *nextProbe() const;
+    void startProbe(ProbeState &probe);
+    void finishProbe(ProbeState &probe, const Fault &fault,
+                     const RequestPtr &request, ThreadContext *context,
+                     BaseMMU::Mode mode);
     void finishTranslation(FragmentState &fragment, const Fault &fault,
                            const RequestPtr &request, ThreadContext *context,
                            BaseMMU::Mode mode);

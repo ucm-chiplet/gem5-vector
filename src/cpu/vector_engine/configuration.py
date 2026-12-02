@@ -211,6 +211,11 @@ class VlsuConfiguration:
     a la vez (fases 3.4-B y 3.4-C); sus bloques se planifican en orden de
     programa y comparten active_blocks. El backend ordena los accesos que
     se solapan en direcciones físicas cuando uno de ellos es un store.
+    load_block_bytes y store_block_bytes recortan, si no son cero, los
+    bloques de cada sentido por debajo de max_block_bytes (experimentos de
+    temporización). early_address_check (fase 4.0-A) comprueba las páginas
+    de un acceso unit-stride al aceptarlo y, si ninguna falla, da sus
+    direcciones por comprobadas sin esperar a traducir cada bloque.
     """
 
     max_block_bytes: int = 64
@@ -220,6 +225,7 @@ class VlsuConfiguration:
     task_entries: int = 4
     load_block_bytes: int = 0
     store_block_bytes: int = 0
+    early_address_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -418,6 +424,7 @@ class VpuConfiguration:
             "memory_max_block_bytes": self.vlsu.max_block_bytes,
             "memory_load_block_bytes": self.vlsu.load_block_bytes,
             "memory_store_block_bytes": self.vlsu.store_block_bytes,
+            "memory_early_address_check": self.vlsu.early_address_check,
             "memory_active_blocks": self.vlsu.active_blocks,
             "memory_vrf_inputs_per_lane": self.vlsu.vrf_inputs_per_lane,
             "memory_predicate_entries": self.vlsu.predicate_entries,

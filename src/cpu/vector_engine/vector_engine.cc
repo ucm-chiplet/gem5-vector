@@ -172,7 +172,8 @@ VectorEngine::makeConfiguration(const Params &params)
                    params.memory_vrf_inputs_per_lane,
                    params.memory_predicate_entries,
                    params.memory_task_entries, params.memory_load_block_bytes,
-                   params.memory_store_block_bytes};
+                   params.memory_store_block_bytes,
+                   params.memory_early_address_check};
     // Un bloque de maxBlockBytes que empieza a mitad de palabra abarca como
     // mucho ceil(maxBlockBytes / palabra) + 1 palabras, y necesita todos
     // sus predicados a la vez. Cero se resuelve a ese mínimo.
@@ -499,6 +500,10 @@ VectorEngine::VectorEngine(const Params &params)
         [this](CommandKey command) {
             sequencer->recvAddressesChecked(command);
         },
+        // Comprobación anticipada de las páginas de una tarea (4.0-A).
+        [this](const AddressProbe &probe) {
+            memoryBackend->acceptProbe(probe);
+        },
         // Disponibilidad por palabras de cargas y stores (3.5-B).
         availability,
         // Grupo de cada lane, para los bytes del VRF por grupo (3.7-C).
@@ -523,6 +528,10 @@ VectorEngine::VectorEngine(const Params &params)
         // Avisa a la VLSU del bloque traducido sin fault (fase 3.5-A).
         [this](const TaskKey &task, RequestId request_id) {
             vlsu->recvTranslated(task, request_id);
+        },
+        // Y del resultado de su comprobación anticipada (fase 4.0-A).
+        [this](const TaskKey &task, bool clean) {
+            vlsu->recvProbe(task, clean);
         });
 
     // Bind every persistent input before any module can receive work.

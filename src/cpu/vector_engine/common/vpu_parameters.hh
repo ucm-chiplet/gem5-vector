@@ -309,6 +309,9 @@ struct VlsuParameters
     // Optional, smaller unit-stride blocks for timing experiments.
     uint32_t loadBlockBytes = 0;
     uint32_t storeBlockBytes = 0;
+    // Fase 4.0-A: comprobar al aceptar la tarea las páginas de un acceso
+    // unit-stride y, si ninguna falla, informar enseguida al sequencer.
+    bool earlyAddressCheck = false;
 };
 
 /**
