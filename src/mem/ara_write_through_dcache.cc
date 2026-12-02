@@ -24,7 +24,15 @@ AraWriteThroughDCache::Stats::Stats(statistics::Group *parent)
       ADD_STAT(vectorInvalidations, statistics::units::Count::get(),
                "Line indices invalidated by vector stores"),
       ADD_STAT(invalidatedWays, statistics::units::Count::get(),
-               "Valid ways removed by vector invalidations")
+               "Valid ways removed by vector invalidations"),
+      ADD_STAT(scalarIssueWait, statistics::units::Tick::get(),
+               "Scalar ticks from lookup readiness to successful issue"),
+      ADD_STAT(vectorIssueWait, statistics::units::Tick::get(),
+               "Vector ticks from ingress readiness to successful issue"),
+      ADD_STAT(bypasses, statistics::units::Count::get(),
+               "Accesses issued ahead of an older queued access"),
+      ADD_STAT(invalidationsBeforeMemoryReply, statistics::units::Count::get(),
+               "Store packets with invalidation done before memory arrival")
 {
 }
 
@@ -37,6 +45,8 @@ AraWriteThroughDCache::AraWriteThroughDCache(
       maxEntries(params.entries), maxScalarWrites(params.write_buffer_entries),
       lookupLatency(params.lookup_latency),
       invalidateLatency(params.invalidate_latency),
+      relaxedIssue(params.relaxed_issue),
+      earlyInvalidation(params.early_invalidation),
       pumpEvent([this] { pump(); }, name()), stats(this)
 {
     fatal_if(!maxEntries || !maxScalarWrites || maxScalarWrites > maxEntries ||
@@ -203,14 +213,16 @@ void
 AraWriteThroughDCache::fillLine(Addr address, PacketPtr data)
 {
     auto &set = lines[(address / LineBytes) % Sets];
-    auto &line = *std::min_element(set.begin(), set.end(),
-        [](const Line &a, const Line &b) {
-            return a.valid == b.valid ? a.lastUse < b.lastUse : !a.valid;
-        });
-    std::copy_n(data->getConstPtr<uint8_t>(), LineBytes, line.data.begin());
-    line.address = address;
-    line.lastUse = ++useSequence;
-    line.valid = true;
+    auto *line = findLine(address);
+    if (!line)
+        line = &*std::min_element(set.begin(), set.end(),
+            [](const Line &a, const Line &b) {
+                return a.valid == b.valid ? a.lastUse < b.lastUse : !a.valid;
+            });
+    std::copy_n(data->getConstPtr<uint8_t>(), LineBytes, line->data.begin());
+    line->address = address;
+    line->lastUse = ++useSequence;
+    line->valid = true;
 }
 
 void
@@ -229,6 +241,7 @@ AraWriteThroughDCache::dispatch(Access &access)
                 pkt->makeResponse();
                 pkt->setDataFromBlock(line->data.data(), LineBytes);
                 access.phase = Phase::Response;
+                stats.scalarIssueWait += curTick() - access.ready;
                 return;
             }
             ++stats.readMisses;
@@ -244,7 +257,14 @@ AraWriteThroughDCache::dispatch(Access &access)
     if (!memoryPort.sendTimingReq(access.memoryPacket)) {
         access.phase = Phase::Queued;
         waitingMemoryRetry = true;
+        retryAccess = &access;
+        return;
     }
+    retryAccess = nullptr;
+    (access.port.scalar ? stats.scalarIssueWait : stats.vectorIssueWait) +=
+        curTick() - access.ready;
+    if (earlyInvalidation && access.write && !access.port.scalar)
+        scheduleInvalidation(access, curTick());
 }
 
 void
@@ -311,15 +331,21 @@ AraWriteThroughDCache::completeMemory(Access &access)
         if (access.port.scalar) {
             updateScalarLine(access);
             ++stats.writeThroughStores;
-        } else {
-            const auto count =
-                (access.lastLine - access.firstLine) / LineBytes + 1;
-            nextInvalidation = std::max(nextInvalidation, access.ready) +
-                cyclesToTicks(invalidateLatency) * count;
-            access.ready = nextInvalidation;
-            access.phase = Phase::Invalidating;
+        } else if (!earlyInvalidation) {
+            scheduleInvalidation(access, access.ready);
         }
     }
+    if (access.invalidateAt)
+        access.phase = Phase::Invalidating;
+}
+
+void
+AraWriteThroughDCache::scheduleInvalidation(Access &access, Tick start)
+{
+    const auto count = (access.lastLine - access.firstLine) / LineBytes + 1;
+    nextInvalidation = std::max(nextInvalidation, start) +
+        cyclesToTicks(invalidateLatency) * count;
+    access.invalidateAt = nextInvalidation;
 }
 
 void
@@ -368,15 +394,33 @@ AraWriteThroughDCache::pump()
     for (auto &access : accesses) {
         if (access.phase == Phase::Arriving && access.ready <= curTick())
             completeMemory(access);
-        if (access.phase != Phase::Arriving &&
-            access.phase != Phase::Invalidating)
-            continue;
-        if (access.ready > curTick()) {
+        if (access.phase == Phase::Arriving)
             wakeup(access.ready);
-            continue;
+        if (access.invalidateAt && access.invalidateAt <= curTick()) {
+            invalidate(access.firstLine, access.lastLine, true);
+            if (earlyInvalidation) {
+                // An index-wide invalidation also discards outstanding
+                // fills for other tags in that index.
+                for (auto &fill : accesses) {
+                    if (!fill.refill || (fill.phase != Phase::InFlight &&
+                                         fill.phase != Phase::Arriving))
+                        continue;
+                    const auto set = fill.firstLine / LineBytes % Sets;
+                    for (Addr line = access.firstLine; line <= access.lastLine;
+                         line += LineBytes) {
+                        if (line / LineBytes % Sets == set)
+                            fill.allowFill = false;
+                    }
+                }
+            }
+            if (access.phase != Phase::Invalidating)
+                ++stats.invalidationsBeforeMemoryReply;
+            else
+                access.phase = Phase::Response;
+            access.invalidateAt = 0;
         }
-        invalidate(access.firstLine, access.lastLine, true);
-        access.phase = Phase::Response;
+        if (access.invalidateAt)
+            wakeup(access.invalidateAt);
     }
 
     for (auto it = accesses.begin(); it != accesses.end();) {
@@ -405,24 +449,7 @@ AraWriteThroughDCache::pump()
         it = accesses.erase(it);
     }
 
-    // A FIFO at ingress limits issue to one access per cycle. Non-overlapping
-    // accesses can be in memory together. A consumer of a line waits for
-    // older accesses to the same line, including pending invalidations.
-    const auto next = std::find_if(accesses.begin(), accesses.end(),
-        [](const Access &access) { return access.phase == Phase::Queued; });
-    if (next != accesses.end() && !waitingMemoryRetry) {
-        const auto conflicts = [&next](const Access &older) {
-            return older.phase != Phase::Response &&
-                older.firstLine <= next->lastLine &&
-                next->firstLine <= older.lastLine;
-        };
-        if (next->ready > curTick()) {
-            wakeup(next->ready);
-        } else if (std::none_of(accesses.begin(), next, conflicts)) {
-            dispatch(*next);
-            wakeup(nextCycle());
-        }
-    }
+    issueNext();
 
     if (accesses.size() < maxEntries) {
         if (cpuPort.requestRetry && scalarWrites < maxScalarWrites) {
@@ -437,6 +464,41 @@ AraWriteThroughDCache::pump()
     if (accesses.empty() && !pumpEvent.scheduled() &&
         drainState() == DrainState::Draining)
         signalDrainDone();
+}
+
+void
+AraWriteThroughDCache::issueNext()
+{
+    if (waitingMemoryRetry)
+        return;
+    bool older_queued = false;
+    for (auto next = accesses.begin(); next != accesses.end(); ++next) {
+        if (next->phase != Phase::Queued)
+            continue;
+        // Retry the exact downstream packet that was rejected, even if
+        // another request has become eligible in the meantime.
+        if (retryAccess && retryAccess != &*next)
+            continue;
+        const auto &candidate = *next;
+        const auto conflicts = [this, &candidate](const Access &older) {
+            return older.phase != Phase::Response &&
+                (!relaxedIssue || older.write || candidate.write) &&
+                older.firstLine <= candidate.lastLine &&
+                candidate.firstLine <= older.lastLine;
+        };
+        if (next->ready > curTick()) {
+            wakeup(next->ready);
+        } else if (std::none_of(accesses.begin(), next, conflicts)) {
+            dispatch(*next);
+            if (older_queued && !waitingMemoryRetry)
+                ++stats.bypasses;
+            wakeup(nextCycle());
+            return;
+        }
+        if (!relaxedIssue || retryAccess)
+            return;
+        older_queued = true;
+    }
 }
 
 } // namespace gem5

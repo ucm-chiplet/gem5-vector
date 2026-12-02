@@ -99,16 +99,19 @@ class AraWriteThroughDCache : public ClockedObject
         PacketPtr memoryPacket = nullptr;
         bool refill = false;
         bool allowFill = true;
+        Tick invalidateAt = 0;
     };
 
     bool accept(UpstreamPort &port, PacketPtr pkt);
     void dispatch(Access &access);
+    void issueNext();
     void memoryResponse(PacketPtr pkt);
     void completeMemory(Access &access);
     void pump();
     void wakeup(Tick when);
     void externalWrite(PacketPtr pkt);
     void invalidate(Addr first, Addr last, bool all_ways);
+    void scheduleInvalidation(Access &access, Tick start);
     void updateScalarLine(const Access &access);
     Line *findLine(Addr address);
     void fillLine(Addr address, PacketPtr data);
@@ -122,10 +125,13 @@ class AraWriteThroughDCache : public ClockedObject
     const unsigned maxScalarWrites;
     const Cycles lookupLatency;
     const Cycles invalidateLatency;
+    const bool relaxedIssue;
+    const bool earlyInvalidation;
     EventFunctionWrapper pumpEvent;
     uint64_t useSequence = 0;
     unsigned scalarWrites = 0;
     bool waitingMemoryRetry = false;
+    Access *retryAccess = nullptr;
     Tick nextInvalidation = 0;
 
     struct Stats : public statistics::Group
@@ -136,6 +142,10 @@ class AraWriteThroughDCache : public ClockedObject
         statistics::Scalar writeThroughStores;
         statistics::Scalar vectorInvalidations;
         statistics::Scalar invalidatedWays;
+        statistics::Scalar scalarIssueWait;
+        statistics::Scalar vectorIssueWait;
+        statistics::Scalar bypasses;
+        statistics::Scalar invalidationsBeforeMemoryReply;
     } stats;
 };
 

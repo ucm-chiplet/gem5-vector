@@ -84,6 +84,12 @@ data_cache.add_argument(
     action="store_true",
     help="Use experimental Ara-style write-through L1D and vector invalidations",
 )
+parser.add_argument(
+    "--ara-wt-timing",
+    choices=("baseline", "relaxed-issue", "early-invalidation", "both"),
+    default="baseline",
+    help="Select timing experiments for --ara-wt-l1d",
+)
 # Perfil de valores por defecto (fase 3.8 del hito 3). "ara" usa los de
 # VpuConfiguration y BaseMinorCPU, que siguen a Ara y CVA6; "hito2"
 # reproduce los anteriores, registrados en documentacion/hito3/Valores por
@@ -399,6 +405,8 @@ profile_args, _ = parser.parse_known_args()
 if profile_args.profile == "hito2":
     parser.set_defaults(**HITO2_OPTION_DEFAULTS)
 args = parser.parse_args()
+if args.ara_wt_timing != "baseline" and not args.ara_wt_l1d:
+    parser.error("--ara-wt-timing requires --ara-wt-l1d")
 if args.ara_wt_l1d and args.no_offload:
     parser.error("--ara-wt-l1d requires VPU offload")
 if args.profile == "hito2":
@@ -505,7 +513,11 @@ if args.cpu_l1i:
 else:
     system.cpu.icache_port = system.membus.cpu_side_ports
 if args.ara_wt_l1d:
-    system.cpu.dcache = AraWriteThroughDCache()
+    system.cpu.dcache = AraWriteThroughDCache(
+        relaxed_issue=args.ara_wt_timing in ("relaxed-issue", "both"),
+        early_invalidation=args.ara_wt_timing
+        in ("early-invalidation", "both"),
+    )
     system.cpu.dcache_port = system.cpu.dcache.cpu_side
     system.cpu.dcache.mem_side = system.membus.cpu_side_ports
 elif args.coherent_l1d:

@@ -20,3 +20,7 @@ class AraWriteThroughDCache(ClockedObject):
     write_buffer_entries = Param.Unsigned(8, "Outstanding scalar writes")
     lookup_latency = Param.Cycles(1, "Scalar lookup or vector ingress latency")
     invalidate_latency = Param.Cycles(1, "Service cycles per vector line")
+    relaxed_issue = Param.Bool(
+        False, "Overlap reads and bypass blocked accesses"
+    )
+    early_invalidation = Param.Bool(False, "Invalidate once a store is sent")
