@@ -519,6 +519,13 @@ VectorEngine::VectorEngine(const Params &params)
                const ByteBuffer &data) {
             memoryBackend->supplyStoreData(task, request_id, data);
         },
+        // Reserva de orden de un bloque de store que reúne su dato (4.0-E).
+        [this](const VectorMemoryRequest &request) {
+            memoryBackend->reserveStore(request);
+        },
+        [this](const TaskKey &task, RequestId request_id) {
+            memoryBackend->releaseStore(task, request_id);
+        },
         // Disponibilidad por palabras de cargas y stores (3.5-B).
         availability,
         // Grupo de cada lane, para los bytes del VRF por grupo (3.7-C).

@@ -104,6 +104,20 @@ namespace gem5::vector_engine
  * cancelación también espera al dato, porque la VLSU sólo las recibe con
  * el bloque reunido.
  *
+ * Reservas de stores (fase 4.0-E). La regla anterior sólo ordena frente a
+ * las transacciones ya aceptadas, pero un bloque de store planificado
+ * sigue reuniendo su dato del VRF fuera del backend, y entretanto un
+ * acceso posterior de otra instrucción podía adelantarlo (una carga leía
+ * el valor viejo). Al planificar el bloque, la VLSU lo reserva con
+ * reserveStore; acceptRequest rechaza con Retry todo acceso de una
+ * instrucción posterior que se solape con una reserva anterior, y la
+ * reserva se borra al aceptar su bloque o con releaseStore si se
+ * descarta. El rechazo, y no una espera dentro del backend, evita que
+ * los accesos retenidos ocupen las entradas que necesitará el store. Las
+ * direcciones físicas se obtienen de la tabla de páginas del proceso, sin
+ * pasar por la MMU, así que no cambian la temporización; una página aún
+ * sin traducción cuenta como solape. Sin solape no cambia nada.
+ *
  * Comprobación anticipada (fase 4.0-A). acceptProbe recibe las páginas de
  * una tarea entera y las traduce con la MMU, una por evento y en orden de
  * llegada, con prioridad sobre las traducciones de los bloques. No crea
@@ -134,7 +148,9 @@ namespace gem5::vector_engine
  * en cuanto no queda ninguna transacción suya. Los bloques de un store
  * reúnen sus datos del VRF en paralelo y uno posterior puede llegar antes
  * que el primero de su ráfaga: entonces no se conoce su ráfaga y se
- * traduce con la MMU (burstFallbackTranslations), como sin ráfagas.
+ * traduce con la MMU (burstFallbackTranslations), como sin ráfagas. La
+ * decisión se toma al aceptarlo y no cambia aunque el primero llegue
+ * mientras espera su traducción (fase 4.0-E).
  *
  *
  * El propietario debe ordenar el offload respecto a la memoria escalar y
@@ -171,6 +187,12 @@ class VectorMemoryBackend
     // Accepted copia petición y datos; obliga a emitir una respuesta terminal.
     // Sin entrada libre, Retry deja la petición en manos de la VLSU.
     TransferResult acceptRequest(const VectorMemoryRequest &request);
+
+    // Fase 4.0-E: reserva de orden de un bloque de store planificado que
+    // aún no se ha entregado; releaseStore la borra si no llega a
+    // entregarse (no hace nada si ya no existe).
+    void reserveStore(const VectorMemoryRequest &request);
+    void releaseStore(const TaskKey &task, RequestId request_id);
 
     // Copia la prueba; siempre la acepta y emite un único notifyProbe.
     void acceptProbe(const AddressProbe &probe);
@@ -295,6 +317,10 @@ class VectorMemoryBackend
         bool awaitingData = false;
         Tick dataAt = 0;
         Tick completeAt = 0;
+        // Bloque no inicial que llegó antes que el primero de su ráfaga: se
+        // traduce con la MMU aunque la ráfaga se conozca después, porque la
+        // traducción va en orden y el primero quedó detrás (fase 4.0-E).
+        bool ownTranslation = false;
     };
 
     /**
@@ -317,6 +343,15 @@ class VectorMemoryBackend
         void markDelayed() override;
         void finish(const Fault &fault, const RequestPtr &request,
                     ThreadContext *context, BaseMMU::Mode mode) override;
+    };
+
+    // Bloque de store planificado y aún no entregado (fase 4.0-E).
+    struct StoreReservation
+    {
+        TaskKey taskKey;
+        RequestId requestId = InvalidRequestId;
+        Addr virtualAddress = 0;
+        uint32_t size = 0;
     };
 
     // Traducción de una ráfaga (fase 4.0-B), compartida por sus bloques.
@@ -370,6 +405,7 @@ class VectorMemoryBackend
     statistics::Scalar probeRequests;
     statistics::Scalar probeTranslations;
     statistics::Scalar probeFaults;
+    statistics::Scalar reservationRetries;
     ClockedObject &owner;
     const MemoryBackendParameters &parameters;
     Addr addressMask;
@@ -383,6 +419,8 @@ class VectorMemoryBackend
     std::deque<std::unique_ptr<TransactionState>> transactions;
     // Ráfagas recibidas aún necesarias, la última al final (fase 4.0-B).
     std::deque<BurstTranslation> bursts;
+    // Bloques de store reservados, en orden de planificación (fase 4.0-E).
+    std::deque<StoreReservation> reservations;
     // Comprobaciones anticipadas, en orden de llegada (fase 4.0-A).
     std::deque<std::unique_ptr<ProbeState>> probes;
     // Paquetes enviados sin respuesta, entre todas las transacciones.
@@ -397,6 +435,10 @@ class VectorMemoryBackend
 
     MemoryBoundaries contextBoundaries(ThreadContext &context) const;
     void validateRequest(const VectorMemoryRequest &request) const;
+    // Fase 4.0-E: si request pertenece a una instrucción posterior a la de
+    // un bloque reservado y puede solaparse con él en memoria física.
+    bool blockedByReservation(const VectorMemoryRequest &request,
+                              ThreadContext &context) const;
     void makeFragments(TransactionState &transaction);
     static BaseMMU::Mode translationMode(const TransactionState &transaction);
     // Transacción con un fragmento por traducir, si el orden lo permite.

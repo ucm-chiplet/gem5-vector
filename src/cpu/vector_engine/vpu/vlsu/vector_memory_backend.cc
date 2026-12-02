@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "base/intmath.hh"
 #include "base/logging.hh"
@@ -172,6 +174,11 @@ VectorMemoryBackend::VectorMemoryBackend(
       probeFaults(&stats, "probeFaults", statistics::units::Count::get(),
                   "Early address checks that found a translation fault; "
                   "the task falls back to per-block checks"),
+      reservationRetries(&stats, "reservationRetries",
+                         statistics::units::Count::get(),
+                         "Requests rejected because they may overlap an "
+                         "older store block still gathering its data "
+                         "(phase 4.0-E)"),
       owner(owner),
       parameters(parameters),
       resolveContext(std::move(resolve_context)),
@@ -286,6 +293,11 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
              "Vector memory request has no matching SE context");
     fatal_if(!context->getSystemPtr()->isTimingMode() || !port.isConnected(),
              "Vector memory requires a connected timing memory port");
+    // Fase 4.0-E: no adelantar a un store anterior que aún reúne su dato.
+    if (blockedByReservation(request, *context)) {
+        ++reservationRetries;
+        return TransferResult::Retry;
+    }
     // Reservar el estado y copiar los buffers antes de aceptar. El emisor
     // puede reutilizar sus objetos al volver de esta llamada.
     auto transaction = std::make_unique<TransactionState>();
@@ -310,17 +322,107 @@ VectorMemoryBackend::acceptRequest(const VectorMemoryRequest &request)
         // Un bloque de ráfaga cabe en un paquete y una página.
         panic_if(transaction->fragments.size() != 1,
                  "A vector burst block needs more than one packet");
+        // Decidir ahora, y no al traducir, si comparte la traducción: si el
+        // primero de su ráfaga llega después, quedará detrás en la cola de
+        // traducción y esperarlo la bloquearía (fase 4.0-E).
+        transaction->ownTranslation =
+            !request.burstFirst && !burstOf(*transaction);
         if (request.burstFirst) {
             bursts.push_back({request.taskKey, request.burstId,
                               request.virtualAddress, 0, false});
         }
     }
     transactions.push_back(std::move(transaction));
+    // Desde aquí lo ordena overlapsOlder, como al resto de transacciones.
+    releaseStore(request.taskKey, request.requestId);
     if (transactions.size() > peakTransactions.value()) {
         peakTransactions = transactions.size();
     }
     wakeup();
     return TransferResult::Accepted;
+}
+
+void
+VectorMemoryBackend::reserveStore(const VectorMemoryRequest &request)
+{
+    panic_if(request.direction != MemoryDirection::Store ||
+                 !request.taskKey.valid() ||
+                 request.requestId == InvalidRequestId || !request.size,
+             "Invalid vector store reservation");
+    for (const auto &reservation : reservations) {
+        panic_if(reservation.taskKey == request.taskKey &&
+                     reservation.requestId == request.requestId,
+                 "Duplicate vector store reservation");
+    }
+    reservations.push_back({request.taskKey, request.requestId,
+                            request.virtualAddress, request.size});
+}
+
+void
+VectorMemoryBackend::releaseStore(const TaskKey &task, RequestId request_id)
+{
+    reservations.erase(
+        std::remove_if(reservations.begin(), reservations.end(),
+                       [&](const StoreReservation &reservation) {
+                           return reservation.taskKey == task &&
+                                  reservation.requestId == request_id;
+                       }),
+        reservations.end());
+}
+
+bool
+VectorMemoryBackend::blockedByReservation(const VectorMemoryRequest &request,
+                                          ThreadContext &context) const
+{
+    using Ranges = std::vector<std::pair<Addr, Addr>>;
+    auto *table = context.getProcessPtr()->pTable;
+    const Addr page_bytes = table->pageSize();
+    // Rangos físicos [inicio, fin) de los bytes; nada si alguna página aún
+    // no tiene traducción (cuenta como solape).
+    auto physical = [&](Addr address, uint32_t size) -> std::optional<Ranges> {
+        Ranges ranges;
+        uint64_t offset = 0;
+        while (offset < size) {
+            const Addr virtual_address = (address + offset) & addressMask;
+            const uint64_t bytes =
+                std::min<uint64_t>(size - offset,
+                                   page_bytes - virtual_address % page_bytes);
+            Addr physical_address = 0;
+            if (!table->translate(virtual_address, physical_address)) {
+                return std::nullopt;
+            }
+            ranges.emplace_back(physical_address, physical_address + bytes);
+            offset += bytes;
+        }
+        return ranges;
+    };
+    const auto &command = request.taskKey.command;
+    std::optional<std::optional<Ranges>> mine;
+    for (const auto &reservation : reservations) {
+        // Sólo bloquean las reservas de instrucciones anteriores: los
+        // bloques de una misma instrucción son disjuntos.
+        const auto &older = reservation.taskKey.command;
+        if (older.contextId != command.contextId ||
+            older.commandId >= command.commandId) {
+            continue;
+        }
+        if (!mine) {
+            mine = physical(request.virtualAddress, request.size);
+        }
+        const auto theirs =
+            physical(reservation.virtualAddress, reservation.size);
+        if (!*mine || !theirs) {
+            return true;
+        }
+        for (const auto &[first, end] : **mine) {
+            for (const auto &[other_first, other_end] : *theirs) {
+                if (first < other_end && other_first < end) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void
@@ -538,7 +640,8 @@ bool
 VectorMemoryBackend::sharesTranslation(
     const TransactionState &transaction) const
 {
-    return !transaction.request.burstFirst && burstOf(transaction);
+    return !transaction.request.burstFirst && !transaction.ownTranslation &&
+           burstOf(transaction);
 }
 
 void

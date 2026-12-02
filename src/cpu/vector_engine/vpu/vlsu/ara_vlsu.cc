@@ -21,6 +21,8 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
                  VrfWakeup wake_vrf, CompletionSender send_completion,
                  AddressCheckSender send_address_check,
                  ProbeSender send_probe, StoreDataSender send_store_data,
+                 StoreReservationSender send_store_reservation,
+                 StoreReleaseSender send_store_release,
                  AvailabilityDirectory &availability,
                  const LanePlacement &placement)
     : stats(&owner, "vlsu", "memory tasks"),
@@ -129,6 +131,8 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
       sendAddressCheck(std::move(send_address_check)),
       sendProbe(std::move(send_probe)),
       sendStoreData(std::move(send_store_data)),
+      sendStoreReservation(std::move(send_store_reservation)),
+      sendStoreRelease(std::move(send_store_release)),
       availability(availability),
       placement(placement),
       predicateInput(*this),
@@ -150,9 +154,10 @@ AraVLSU::AraVLSU(ClockedObject &owner, const AddressMapper &mapper,
     addressMask = address_bits == 64 ? std::numeric_limits<Addr>::max()
                                      : Addr{0xffffffff};
     fatal_if(!sendMemory || !queryBoundaries || !wakeVrf || !sendCompletion ||
-                 !sendAddressCheck || !sendProbe || !sendStoreData,
+                 !sendAddressCheck || !sendProbe || !sendStoreData ||
+                 !sendStoreReservation || !sendStoreRelease,
              "VLSU requires memory, boundary, VRF, completion, address "
-             "check and probe endpoints");
+             "check, probe and store reservation endpoints");
 
     // Atribución por grupo (fase 3.7-C): la VLSU sigue siendo global y
     // llega al LRF de cada lane por su grupo; aquí sólo se cuenta cuántos
@@ -687,6 +692,9 @@ AraVLSU::prepareBlock(TaskState &state)
     } else {
         request.storeData.assign(plan.bytes, 0);
         block.phase = Phase::PublishReads;
+        // Fase 4.0-E: ningún acceso posterior que se solape lo adelanta
+        // mientras reúne su dato.
+        sendStoreReservation(request);
     }
     // El siguiente bloque empieza tras éste aunque aún no haya terminado:
     // los bloques de una tarea son disjuntos.
@@ -1072,6 +1080,11 @@ AraVLSU::evaluate()
                 continue;
             }
             if (block.phase == Phase::Discard) {
+                // Fase 4.0-E: sin efecto si el backend ya lo aceptó.
+                if (block.request.direction == MemoryDirection::Store) {
+                    sendStoreRelease(block.request.taskKey,
+                                     block.request.requestId);
+                }
                 it = state.blocks.erase(it);
                 continue;
             }

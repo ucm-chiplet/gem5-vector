@@ -60,6 +60,10 @@ namespace gem5::vector_engine
  * pendiente se solapa con él en direcciones físicas (load→store,
  * store→load y store→store; véase VectorMemoryBackend). Esta VLSU no
  * compara direcciones: las virtuales no bastan para probar independencia.
+ * Como el bloque reúne su dato fuera del backend, al planificarlo la VLSU
+ * lo reserva allí (fase 4.0-E, sendStoreReservation): hasta entregarlo,
+ * el backend rechaza los accesos posteriores que se le solapen. Si el
+ * bloque se descarta sin entregarse, la VLSU libera la reserva.
  *
  * Direcciones comprobadas (fase 3.5-A). El backend avisa cuando un bloque
  * entregado queda traducido sin fault. Cuando una tarea ya ha planificado
@@ -175,6 +179,11 @@ class AraVLSU
     // Fase 4.0-D2: dato de un store enviado con su primer beat.
     using StoreDataSender = std::function<void(
         const TaskKey &, RequestId, const ByteBuffer &)>;
+    // Fase 4.0-E: reserva de orden de un bloque de store planificado y su
+    // liberación si se descarta sin entregarse.
+    using StoreReservationSender =
+        std::function<void(const VectorMemoryRequest &)>;
+    using StoreReleaseSender = std::function<void(const TaskKey &, RequestId)>;
 
     // availability puede no tener slices (sin riesgos por rangos); debe
     // sobrevivir a la VLSU, como placement, que sólo atribuye bytes del
@@ -185,6 +194,8 @@ class AraVLSU
             VrfWakeup wake_vrf, CompletionSender send_completion,
             AddressCheckSender send_address_check, ProbeSender send_probe,
             StoreDataSender send_store_data,
+            StoreReservationSender send_store_reservation,
+            StoreReleaseSender send_store_release,
             AvailabilityDirectory &availability,
             const LanePlacement &placement);
     ~AraVLSU();
@@ -419,6 +430,8 @@ class AraVLSU
     AddressCheckSender sendAddressCheck;
     ProbeSender sendProbe;
     StoreDataSender sendStoreData;
+    StoreReservationSender sendStoreReservation;
+    StoreReleaseSender sendStoreRelease;
     AvailabilityDirectory &availability;
     const LanePlacement &placement;
     // Tareas aceptadas, en orden de programa.
