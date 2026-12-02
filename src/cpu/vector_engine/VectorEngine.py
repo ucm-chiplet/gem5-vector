@@ -273,6 +273,16 @@ class VectorEngine(ClockedObject):
     slide_assembly_buffers_per_lane = Param.UInt32(
         2, "Destination words per lane until WriteAck; at least two"
     )
+    slide_row_steps = Param.Bool(
+        False,
+        "Pace destination rows like Ara's SLDU: one step per cycle and as "
+        "many steps per row as source rows feed it (phase 4.0-D)",
+    )
+    slide_release_on_grant = Param.Bool(
+        False,
+        "Free an assembly buffer when the LRF grants its write, as Ara's "
+        "result queue, instead of at its WriteAck (phase 4.0-D)",
+    )
     # MaskUnit (fase 3.2): lectura de v0 y reparto de sus bits a las lanes.
     mask_vrf_inputs_per_lane = Param.UInt32(
         1, "Persistent mask v0-read inputs per lane register file"

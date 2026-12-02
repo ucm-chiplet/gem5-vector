@@ -133,6 +133,18 @@ namespace gem5::vector_engine
  * recursos de esta unidad, y el buffer de ensamblado sigue reservándose
  * en orden.
  *
+ * Ritmo de la SLDU de Ara (fase 4.0-D, rowSteps). Ara procesa una fila de
+ * palabras (los bytes [r·L·W, (r+1)·L·W) del grupo, una palabra por lane)
+ * en cada paso, y cada paso copia hasta cerrar la fila fuente o la
+ * destino. Una fila destino gasta así un paso por cada fila fuente que la
+ * alimenta: 2 en una slide de un elemento. Con rowSteps las filas destino
+ * se forman en orden, cuando todas sus piezas han llegado, a razón de un
+ * paso por ciclo de la VPU; ninguna escritura de la fila se publica antes.
+ * Con releaseOnGrant el buffer de ensamblado se libera al conceder el LRF
+ * la escritura, como la cola de resultados de Ara cuando la lane la
+ * acepta; la tarea sigue terminando con el último WriteAck, como el
+ * final_gnt de Ara.
+ *
  * Identidades: VrfAccessKey usa requester Slide y accessId 2k para leer la
  * fuente k y 2j+1 para escribir el destino j, únicos en la tarea. Las
  * respuestas y entregas se localizan por clave, nunca por orden.
@@ -265,6 +277,16 @@ class SlideUnit
         bool predicateReserved = false;
         bool predicateReady = false;
         ByteEnable writeEnable;
+        // Fase 4.0-D: fila de la SLDU y ensamblado ya liberado al conceder.
+        std::size_t row = 0;
+        bool assemblyReleased = false;
+    };
+    /** Fila destino de la SLDU (fase 4.0-D). */
+    struct Row
+    {
+        std::vector<std::size_t> destinations;
+        uint32_t steps = 1;
+        std::optional<Tick> formedAt;
     };
     struct Piece
     {
@@ -302,6 +324,11 @@ class SlideUnit
         std::vector<std::deque<Offer>> offers;
         // Piezas remotas listas para enviar, en orden de captura.
         std::deque<std::size_t> readyRemote;
+        // Fase 4.0-D: filas destino, siguiente por formar y fin del último
+        // paso de la SLDU.
+        std::vector<Row> rows;
+        std::size_t nextRow = 0;
+        Tick lastStepAt = 0;
     };
 
     ModuleStats stats;
@@ -322,6 +349,8 @@ class SlideUnit
     statistics::Scalar inactiveElements;
     statistics::Scalar rangeReadStalls;
     statistics::Scalar rangeWriteStalls;
+    statistics::Scalar rowSteps;
+    statistics::Scalar rowStepWaits;
     ClockedObject &owner;
     const AddressMapper &mapper;
     const SlideParameters &parameters;
@@ -354,6 +383,11 @@ class SlideUnit
     // La disponibilidad por palabras permite ya ese acceso (fase 3.6-A).
     bool accessAllowed(bool write, std::size_t index) const;
     bool aliasReady(const DestinationWord &word) const;
+    void planRows(TaskState &state) const;
+    // Forma las filas completas; paced indica que alguna espera su paso.
+    bool formRows(bool &paced);
+    bool rowFormed(const DestinationWord &word) const;
+    void releaseAssembly(DestinationWord &word);
     void deliverPiece(std::size_t piece, const ByteBuffer &bytes);
     void releaseSourceIfDone(std::size_t source);
     bool reserveReception(LaneId lane, const TransferKey &key, uint32_t bytes);

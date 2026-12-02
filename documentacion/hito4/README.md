@@ -7,7 +7,7 @@ fase según avance.
 
 | Fase | Contenido | Estado |
 | --- | --- | --- |
-| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | En curso: [4.0-A][f40a], [4.0-B][f40b] y [4.0-C][f40c] hechas; sigue 4.0-D (SlideUnit) |
+| 4.0 | Fidelidad temporal frente a Ara (sensibilidad pareada) | En curso: [4.0-A][f40a] a [4.0-D][f40d] hechas; quedan los stores por beats y la 4.0-E (latencias) |
 | 4.1 | Casos, perfil RAVE por ROI y formatos (incluidos los de IME) | Sin empezar |
 | 4.2 | Geometría por operando genérica (factor 2 y 4) | Sin empezar |
 | 4.3 | Perfil FP64/FP32 usado por las cargas | Sin empezar |
@@ -185,3 +185,4 @@ nueva las usa):
 [f40a]: <Fase 4.0-A - Comprobación de direcciones al inicio.md>
 [f40b]: <Fase 4.0-B - Memoria en ráfagas.md>
 [f40c]: <Fase 4.0-C - Ruta de memoria y entrega por beats.md>
+[f40d]: <Fase 4.0-D - SlideUnit al ritmo de Ara.md>

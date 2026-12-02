@@ -364,6 +364,10 @@ struct SlideParameters
     uint32_t vrfInputsPerLane = 1;
     uint32_t sourceBuffersPerLane = 1;
     uint32_t assemblyBuffersPerLane = 2;
+    // Fase 4.0-D: pasos de la SLDU de Ara por fila destino y liberación del
+    // ensamblado al conceder la escritura.
+    bool rowSteps = false;
+    bool releaseOnGrant = false;
 
     bool
     currentProfile() const

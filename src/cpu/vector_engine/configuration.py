@@ -286,11 +286,18 @@ class SlideConfiguration:
     source_buffers_per_lane son palabras fuente leídas hasta copiar o
     entregar a la red sus bytes. assembly_buffers_per_lane son palabras
     destino en construcción hasta su WriteAck; hacen falta al menos dos.
+    row_steps (fase 4.0-D) da a las filas destino el ritmo de la SLDU de
+    Ara: un paso por ciclo y tantos pasos por fila como filas fuente la
+    alimentan (2 en una slide de un elemento). release_on_grant libera el
+    ensamblado al conceder el LRF la escritura, como la cola de resultados
+    de Ara; la tarea sigue cerrándose con el último WriteAck.
     """
 
     vrf_inputs_per_lane: int = 1
     source_buffers_per_lane: int = 1
     assembly_buffers_per_lane: int = 2
+    row_steps: bool = False
+    release_on_grant: bool = False
 
 
 @dataclass(frozen=True)

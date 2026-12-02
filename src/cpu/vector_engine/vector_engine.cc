@@ -211,7 +211,8 @@ VectorEngine::makeConfiguration(const Params &params)
              "Invalid interconnect capacity contract");
     config.slide = {params.slide_vrf_inputs_per_lane,
                     params.slide_source_buffers_per_lane,
-                    params.slide_assembly_buffers_per_lane};
+                    params.slide_assembly_buffers_per_lane,
+                    params.slide_row_steps, params.slide_release_on_grant};
     fatal_if(!config.slide.currentProfile(),
              "Slide unit requires positive VRF inputs and source buffers "
              "and at least two assembly buffers per lane");

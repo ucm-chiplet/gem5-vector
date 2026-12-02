@@ -114,6 +114,11 @@ SlideUnit::SlideUnit(ClockedObject &owner, const AddressMapper &mapper,
                        statistics::units::Count::get(),
                        "Complete destination words held until older reads "
                        "and writes of their VRF word completed (WAR/WAW)"),
+      rowSteps(&stats, "rowSteps", statistics::units::Count::get(),
+               "SLDU steps spent forming destination rows (phase 4.0-D)"),
+      rowStepWaits(&stats, "rowStepWaits", statistics::units::Count::get(),
+                   "Complete destination words held until their row was "
+                   "formed by the SLDU steps (phase 4.0-D)"),
       owner(owner),
       mapper(mapper),
       parameters(parameters),
@@ -463,6 +468,92 @@ SlideUnit::buildPlan(TaskState &state) const
             word.aliasEnd = overlap_end;
         }
     }
+    if (parameters.rowSteps) {
+        planRows(state);
+    }
+}
+
+void
+SlideUnit::planRows(TaskState &state) const
+{
+    // Una fila de la SLDU son L·W bytes consecutivos del grupo, una palabra
+    // por lane. Una fila destino gasta un paso por cada fila fuente
+    // distinta que la alimenta, y al menos uno (la del escalar solo).
+    const auto &geometry = mapper.geometry();
+    const uint64_t row_bytes =
+        uint64_t{geometry.laneWordBytes} * geometry.numLanes;
+    for (std::size_t j = 0; j < state.destinations.size(); ++j) {
+        auto &word = state.destinations[j];
+        const auto row = word.access.range.offset / row_bytes;
+        if (state.rows.empty() ||
+            state.destinations[state.rows.back().destinations.front()]
+                    .access.range.offset / row_bytes != row) {
+            state.rows.emplace_back();
+        }
+        word.row = state.rows.size() - 1;
+        state.rows.back().destinations.push_back(j);
+    }
+    std::vector<std::vector<uint64_t>> sources(state.rows.size());
+    for (const auto &piece : state.pieces) {
+        auto &rows = sources[state.destinations[piece.destination].row];
+        const auto row = piece.sourceRange.offset / row_bytes;
+        if (std::find(rows.begin(), rows.end(), row) == rows.end()) {
+            rows.push_back(row);
+        }
+    }
+    for (std::size_t r = 0; r < state.rows.size(); ++r) {
+        state.rows[r].steps =
+            std::max<uint32_t>(1, static_cast<uint32_t>(sources[r].size()));
+    }
+}
+
+bool
+SlideUnit::formRows(bool &paced)
+{
+    // Las filas se forman en orden, cuando todas sus palabras tienen sus
+    // piezas (y su predicado), a razón de un paso de la SLDU por ciclo.
+    auto &state = *active;
+    bool progress = false;
+    while (state.nextRow < state.rows.size()) {
+        auto &row = state.rows[state.nextRow];
+        const bool complete = std::all_of(
+            row.destinations.begin(), row.destinations.end(),
+            [&](std::size_t j) {
+                const auto &word = state.destinations[j];
+                return word.allocated && !word.missingPieces &&
+                       (!state.task.config.masked || word.predicateReady);
+            });
+        if (!complete) {
+            break;
+        }
+        const Tick start = std::max(curTick(), state.lastStepAt);
+        row.formedAt = start + row.steps * owner.clockPeriod();
+        state.lastStepAt = *row.formedAt;
+        rowSteps += row.steps;
+        ++state.nextRow;
+        progress = true;
+    }
+    if (state.lastStepAt > curTick()) {
+        paced = true;
+    }
+    return progress;
+}
+
+bool
+SlideUnit::rowFormed(const DestinationWord &word) const
+{
+    const auto &formed = active->rows[word.row].formedAt;
+    return formed && *formed <= curTick();
+}
+
+void
+SlideUnit::releaseAssembly(DestinationWord &word)
+{
+    if (word.assemblyReleased) {
+        return;
+    }
+    word.assemblyReleased = true;
+    --active->assemblyInUse[word.access.lane];
 }
 
 TransferResult
@@ -580,6 +671,12 @@ SlideUnit::recvVrfGrant(const VrfAccessKey &key)
         });
     panic_if(found == offers.end(), "Granted slide access was not offered");
     offers.erase(found);
+    if (write && parameters.releaseOnGrant) {
+        // Fase 4.0-D: el LRF ya tiene el dato, como la lane de Ara cuando
+        // acepta la fila de la cola de resultados.
+        releaseAssembly(active->destinations[index]);
+        wakeup();
+    }
     if (write) {
         ++destinationWrites;
     } else {
@@ -790,6 +887,12 @@ SlideUnit::publishWrites(std::vector<bool> &woken, bool &held)
             held = true;
             continue;
         }
+        // Fase 4.0-D: la fila aún no ha gastado sus pasos de la SLDU.
+        if (parameters.rowSteps && !rowFormed(word)) {
+            ++rowStepWaits;
+            held = true;
+            continue;
+        }
         publish(true, j, word.data, woken);
         progress = true;
     }
@@ -889,7 +992,7 @@ SlideUnit::recvVrfWriteAck(const WriteAck &ack)
     word.access.request.reset();
     word.data.clear();
     word.data.shrink_to_fit();
-    --active->assemblyInUse[word.access.lane];
+    releaseAssembly(word);
     ++active->writesDone;
     wakeup();
 }
@@ -961,6 +1064,9 @@ SlideUnit::evaluate()
     bool progress = allocateDestinations();
     progress = publishReads(woken, held) || progress;
     progress = sendRemotePieces() || progress;
+    if (parameters.rowSteps) {
+        progress = formRows(held) || progress;
+    }
     progress = publishWrites(woken, held) || progress;
     for (LaneId lane = 0; lane < woken.size(); ++lane) {
         if (woken[lane]) {
